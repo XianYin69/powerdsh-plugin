@@ -1,0 +1,211 @@
+/**
+ * HTTP face (`/pdsh/api`): the client component talks to the host only through
+ * these actions, so this file is the contract test for the board/settings UI.
+ */
+import { after, before, describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { Readable } from 'node:stream'
+
+import { createHandler } from '../host/surface.js'
+import { authorizeProject } from '../host/project.js'
+import { MEMORY_BRANCH } from '../host/core.js'
+import { cleanupAll, isolateHome, makeRepo, readJsonFile } from './helpers.mjs'
+
+let home
+let handler
+const ctx = { logger: { warn() {} } }
+
+before(async () => {
+  home = await isolateHome()
+  handler = createHandler(ctx, {})
+})
+after(cleanupAll)
+
+/** Call one action the way the GUI does. */
+async function call(action, { method = 'GET', body, headers = {}, session } = {}) {
+  const qs = new URLSearchParams({ action })
+  if (session) qs.set('session', session)
+  const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
+  req.method = method
+  req.url = `/pdsh/api?${qs.toString()}`
+  req.headers = { host: '127.0.0.1:5544', ...headers }
+  const captured = { status: 0, headers: {}, text: '' }
+  const res = {
+    writeHead(status, hdrs) {
+      captured.status = status
+      captured.headers = hdrs ?? {}
+    },
+    end(text) {
+      captured.text = text ?? ''
+    },
+  }
+  await handler(req, res)
+  captured.json = captured.text ? JSON.parse(captured.text) : undefined
+  return captured
+}
+
+describe('surface guards', () => {
+  test('cross-origin requests are refused', async () => {
+    const res = await call('state', { headers: { origin: 'http://evil.example' } })
+    assert.equal(res.status, 403)
+    assert.match(res.json.error, /cross-origin/)
+  })
+
+  test('same-origin (or no origin) is accepted', async () => {
+    assert.equal((await call('state', { headers: { origin: 'http://127.0.0.1:5544' } })).status, 200)
+    assert.equal((await call('state')).status, 200)
+  })
+
+  test('an unknown action answers 404 and names it', async () => {
+    const res = await call('nope.nothing')
+    assert.equal(res.status, 404)
+    assert.equal(res.json.ok, false)
+    assert.match(res.json.error, /nope\.nothing/)
+  })
+
+  test('JSON responses are no-store', async () => {
+    const res = await call('projects')
+    assert.equal(res.headers['Cache-Control'], 'no-store')
+    assert.match(res.headers['Content-Type'], /application\/json/)
+  })
+})
+
+describe('state', () => {
+  test('an empty install reports no project instead of failing', async () => {
+    const res = await call('state', { session: 's-empty' })
+    assert.equal(res.status, 200)
+    assert.equal(res.json.ok, true)
+    assert.deepEqual(res.json.projects, [])
+    assert.equal(res.json.status.ok, false)
+    assert.deepEqual(res.json.status.issues, ['no-project-root'])
+    assert.equal(res.json.continue, null)
+    assert.deepEqual(res.json.session, { id: 's-empty', enabled: true })
+    assert.ok(res.json.inject && Array.isArray(res.json.inject.cacheKeys))
+    assert.equal(typeof res.json.auto.fired, 'number')
+  })
+})
+
+describe('authorize -> memory -> config over HTTP', () => {
+  test('authorize, then state reflects the project', async () => {
+    const { root } = await makeRepo({ name: 'http' })
+    const authorized = await call('authorize', { method: 'POST', body: { root } })
+    assert.equal(authorized.status, 200)
+    assert.equal(authorized.json.ok, true)
+    assert.ok(authorized.json.snapshot.commit)
+    assert.equal(await readJsonFile(path.join(root, '.pdsh', 'config.json')).then((c) => c.enabled), true)
+
+    const state = await call('state')
+    assert.equal(state.json.projects.length, 1)
+    assert.equal(state.json.status.authorized, true)
+    assert.ok(state.json.status.git.memoryTip)
+  })
+
+  test('memory.save / memory.list / memory.get round-trip', async () => {
+    const { root } = await makeRepo({ name: 'http-mem' })
+    await authorizeProject(root)
+
+    const saved = await call('memory.save', {
+      method: 'POST',
+      body: { root, title: '接口测试记忆', summary: '通过 HTTP 求写入', tags: ['http', 'probe'], body: '正文' },
+    })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.json.ok, true)
+    assert.ok(saved.json.node.id)
+    assert.equal(saved.json.commit.changed, true, 'saving a node snapshots .pdsh onto PowerDSH')
+
+    const listed = await call('memory.list', { method: 'POST', body: { root } })
+    assert.equal(listed.status, 200)
+    assert.equal(listed.json.nodes.length, 1)
+    assert.equal(listed.json.nodes[0].title, '接口测试记忆')
+
+    const searched = await call('memory.list', { method: 'POST', body: { root, q: '测试' } })
+    assert.equal(searched.json.nodes.length, 1, 'the same route serves BM25 search')
+
+    const got = await call('memory.get', { method: 'POST', body: { root, id: saved.json.node.id } })
+    assert.equal(got.status, 200)
+    assert.match(got.json.node.text, /正文/)
+
+    const missing = await call('memory.get', { method: 'POST', body: { root, id: 'no-such-node' } })
+    assert.equal(missing.status, 404)
+  })
+
+  test('memory.list validates its input and memory.save rejects an empty root', async () => {
+    const bad = await call('memory.list', { method: 'POST', body: {} })
+    assert.equal(bad.status, 400)
+    assert.match(bad.json.error, /root/)
+    const badSave = await call('memory.save', { method: 'POST', body: { title: 'x' } })
+    assert.equal(badSave.status, 400)
+  })
+
+  test('config.save clamps a nonsensical token cap and snapshots the change', async () => {
+    const { root } = await makeRepo({ name: 'http-config' })
+    await authorizeProject(root)
+    const ok = await call('config.save', { method: 'POST', body: { root, injectTokenCap: 900, autoContinue: true } })
+    assert.equal(ok.status, 200)
+    assert.equal(ok.json.config.injectTokenCap, 900)
+    assert.equal(ok.json.config.autoContinue, true)
+    assert.equal(ok.json.commit.ok, true)
+
+    const clamped = await call('config.save', { method: 'POST', body: { root, injectTokenCap: 5 } })
+    assert.equal(clamped.status, 200)
+    assert.equal(clamped.json.config.injectTokenCap, 900, 'a cap below 200 is ignored, not persisted')
+  })
+})
+
+describe('session switch', () => {
+  test('toggling one session off persists and is reported back', async () => {
+    const on = await call('session.toggle', { method: 'POST', body: { session: 'ses-x', enabled: false } })
+    assert.equal(on.status, 200)
+    assert.deepEqual(on.json.session, { id: 'ses-x', enabled: false })
+    const prefs = await readJsonFile(path.join(home, 'powerdsh', 'sessions.json'))
+    assert.equal(prefs.sessions['ses-x'].enabled, false)
+
+    const state = await call('state', { session: 'ses-x' })
+    assert.equal(state.json.session.enabled, false)
+    // a different session stays on
+    assert.equal((await call('state', { session: 'ses-y' })).json.session.enabled, true)
+
+    const missing = await call('session.toggle', { method: 'POST', body: {} })
+    assert.equal(missing.status, 400)
+  })
+})
+
+describe('task routes', () => {
+  test('task.start then task.done over HTTP lands memory on the branch', async () => {
+    const { root } = await makeRepo({ name: 'http-task' })
+    await authorizeProject(root)
+    const started = await call('task.start', { method: 'POST', body: { root, goal: 'HTTP 建任务', worktree: false } })
+    assert.equal(started.status, 200)
+    assert.equal(started.json.task.id, 'task-001')
+
+    const busy = await call('task.start', { method: 'POST', body: { root, goal: 'again' } })
+    assert.equal(busy.status, 409)
+
+    const done = await call('task.done', {
+      method: 'POST',
+      body: { root, summary: '收尾', nodes: [{ title: 'HTTP 节点', summary: '通过路由写' }] },
+    })
+    assert.equal(done.status, 200)
+    assert.equal(done.json.nodes.length, 1)
+    assert.equal(done.json.merge.note, 'no-task-branch')
+
+    const missing = await call('task.done', { method: 'POST', body: { root } })
+    assert.equal(missing.status, 409)
+    assert.match(missing.json.reason, /no active task/)
+    assert.ok(await fs.stat(path.join(root, '.pdsh', 'nodes')).then(() => true))
+
+    const commit = await call('commit', { method: 'POST', body: { root, message: 'pdsh: manual' } })
+    assert.equal(commit.status, 200)
+    assert.equal(commit.json.ok, true)
+    assert.ok(await gitBranchExists(root))
+  })
+})
+
+// -- small utilities that keep the action calls above one-liners -------------
+
+async function gitBranchExists(root) {
+  const { git } = await import('../host/core.js')
+  return (await git(root, 'rev-parse', '--verify', '--quiet', `refs/heads/${MEMORY_BRANCH}`)).ok
+}

@@ -358,31 +358,41 @@ export async function finishTask(root, { summary = '', nodes = [], merge = true,
   report.commits.memory = memory
   if (!memory.ok) report.warnings.push(`memory commit failed: ${memory.reason}`)
 
-  // 7. merge the task branch back into PowerDSH
+  // 7. merge the task branch back into PowerDSH. A task started with
+  // `worktree: false` never gets a branch, so there is nothing to merge: say so
+  // in the report instead of emitting a bogus "merge held" warning.
   if (merge) {
-    const merged = await mergeBranchInto(
-      root,
-      MEMORY_BRANCH,
-      task.branch,
-      `pdsh: merge ${task.branch}`,
-    )
-    report.merge = merged
-    if (!merged.ok) report.warnings.push(`merge held: ${merged.reason}`)
+    const taskTip = await revParse(root, `refs/heads/${task.branch}`)
+    if (!taskTip) {
+      report.merge = { ok: true, changed: false, note: 'no-task-branch' }
+    } else {
+      const merged = await mergeBranchInto(
+        root,
+        MEMORY_BRANCH,
+        task.branch,
+        `pdsh: merge ${task.branch}`,
+      )
+      report.merge = merged
+      if (!merged.ok) report.warnings.push(`merge held: ${merged.reason}`)
+    }
   }
 
-  // 8. tag the delivered commit
+  // 8. close the task state, then tag what the branch actually points at: the
+  // tag must name the tree this task delivered, not the commit before the
+  // closing snapshot.
+  state.activeTask = null
+  state.lastCommit = report.commits.memory?.commit ?? (await revParse(root, `refs/heads/${MEMORY_BRANCH}`))
+  state.warnings = [...(state.warnings ?? []), ...report.warnings].slice(-20)
+  await saveState(root, state)
+  const closing = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh(${task.id}): close task state`)
+  if (!closing.ok) report.warnings.push(`state commit failed: ${closing.reason}`)
+
   const tip = await revParse(root, `refs/heads/${MEMORY_BRANCH}`)
   if (tip) {
     const tagged = await tagCommit(root, `pdsh/task/${task.id}`, tip, `PowerDSH ${task.id}: ${task.goal || ''}`.trim())
     report.tag = tagged.ok ? `pdsh/task/${task.id}` : null
     if (!tagged.ok) report.warnings.push(`tag failed: ${tagged.reason}`)
   }
-
-  state.activeTask = null
-  state.lastCommit = report.commits.memory?.commit ?? tip
-  state.warnings = [...(state.warnings ?? []), ...report.warnings].slice(-20)
-  await saveState(root, state)
-  await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh(${task.id}): close task state`)
 
   return report
 }

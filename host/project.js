@@ -71,18 +71,21 @@ export async function authorizeProject(root, options = {}) {
     await writeText(exclude, `${existing.replace(/\n*$/, '\n')}${marker}\n`)
   }
 
+  // state.json is written *before* the snapshot on purpose: otherwise the first
+  // commit of the branch would miss it and re-authorizing the same project
+  // would always produce a second "scaffold" commit.
+  const state = await loadState(root)
+  if (!state.createdAt) {
+    state.createdAt = nowIso()
+    await writeJson(path.join(pdshDir(root), 'state.json'), state)
+  }
+
   const snapshot = await commitPathsToBranch(
     root,
     MEMORY_BRANCH,
     [PDSH_DIR, 'README.md'],
     'pdsh: scaffold project (.pdsh/ + README)',
   )
-
-  const state = await loadState(root)
-  if (!state.createdAt) {
-    state.createdAt = nowIso()
-    await writeJson(path.join(pdshDir(root), 'state.json'), state)
-  }
 
   const entry = {
     root: path.resolve(root),

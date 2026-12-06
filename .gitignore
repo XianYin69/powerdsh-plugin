@@ -1,0 +1,8 @@
+node_modules/
+.pdsh/
+.pdsh-worktrees/
+.gen/
+.dsh/
+*.log
+.DS_Store
+Thumbs.db

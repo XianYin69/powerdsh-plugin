@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "title": "PowerDSH 长程编排",
+    "description": "以项目为单位的长程工作台：任务快照提交到 PowerDSH 分支，对话蒸馏成 markdown 记忆并带可检索索引。",
+    "detail": "docs/DETAIL.md"
+  },
+  "dock": {
+    "noProject": "未绑定项目",
+    "active": "任务进行中",
+    "idle": "空闲",
+    "finish": "完成任务",
+    "memory": "记忆"
+  },
+  "board": {
+    "title": "记忆看板",
+    "search": "检索记忆…",
+    "empty": "还没有记忆节点。跑完一个任务后会自动生成。",
+    "reindex": "重建索引",
+    "save": "保存",
+    "saved": "已保存",
+    "nodes": "节点",
+    "project": "项目",
+    "noProject": "尚未绑定任何项目。到「设置 → PowerDSH」指定项目根目录。",
+    "detail": "节点详情",
+    "back": "返回列表",
+    "health": "索引健康",
+    "healthOk": "一致",
+    "healthBad": "不一致"
+  },
+  "settings": {
+    "title": "PowerDSH 长程编排",
+    "root": "项目根目录",
+    "rootHint": "必须是 git 仓库根。授权后会在该目录写入 .pdsh/ 并创建 PowerDSH 分支。",
+    "authorize": "授权为项目",
+    "autoCommit": "每轮结束自动提交到 PowerDSH",
+    "inject": "注入记忆到系统上下文",
+    "cap": "注入上限（tokens）",
+    "projects": "已授权项目",
+    "ok": "已授权",
+    "refused": "被拒绝"
+  }
+}

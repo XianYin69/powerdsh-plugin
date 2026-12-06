@@ -1,0 +1,5 @@
+# PowerDSH bundle patch: one dual-face row (host services + web client face).
+- insert:
+    - id: powerdsh
+      name: powerdsh
+      config: {}

@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "title": "PowerDSH",
+    "description": "A project-scoped workbench for long-horizon work: task snapshots commit to the PowerDSH branch, and conversations distill into markdown memory with a searchable index.",
+    "detail": "docs/DETAIL.md"
+  },
+  "dock": {
+    "noProject": "No project",
+    "active": "Task running",
+    "idle": "Idle",
+    "finish": "Finish task",
+    "memory": "Memory"
+  },
+  "board": {
+    "title": "Memory board",
+    "search": "Search memory…",
+    "empty": "No memory nodes yet. They appear after a task finishes.",
+    "reindex": "Rebuild index",
+    "save": "Save",
+    "saved": "Saved",
+    "nodes": "Nodes",
+    "project": "Project",
+    "noProject": "No project yet. Pick a root in Settings → PowerDSH.",
+    "detail": "Node detail",
+    "back": "Back to list",
+    "health": "Index health",
+    "healthOk": "consistent",
+    "healthBad": "inconsistent"
+  },
+  "settings": {
+    "title": "PowerDSH",
+    "root": "Project root",
+    "rootHint": "Must be a git repository root. Authorizing writes .pdsh/ there and creates the PowerDSH branch.",
+    "authorize": "Authorize project",
+    "autoCommit": "Commit to PowerDSH at the end of each turn",
+    "inject": "Inject memory into the system context",
+    "cap": "Injection cap (tokens)",
+    "projects": "Authorized projects",
+    "ok": "Authorized",
+    "refused": "Refused"
+  }
+}

@@ -1,0 +1,1187 @@
+/** Host surface: HTTP routes (client face), agent tools, and Cordis wiring. */
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import {
+  MEMORY_BRANCH,
+  commitPathsToBranch,
+  configPath,
+  estimateTokens,
+  loadConfig,
+  loadState,
+  nowIso,
+  readSessionPrefs,
+  resolveSessionRoot,
+  writeJson,
+  writeSessionPref,
+} from './core.js'
+import { authorizeProject, projectStatus } from './project.js'
+import {
+  appendJournal,
+  buildIndex,
+  finishTask,
+  injectText,
+  loadIndex,
+  readNode,
+  search,
+  startTask,
+  writeNode,
+} from './memory.js'
+import { readRegistry } from './core.js'
+
+/** Host-side project policy: how the agent should treat the user and unknowns. */
+const UNIVERSAL_PROMPT = [
+  '## 全局工作准则（用户优先）',
+  '- 用户是决策者：明确的指令优先于你的偏好、惯例和模板；不要擅自改需求、扩大范围或替用户做产品决策。',
+  '- 有歧义时先问最关键的一个问题，或给出 2–3 个选项与推荐；能在不改变结论的前提下自行补齐的细节，不要反问。',
+  '- 自行思考：先形成判断再动手；主动指出方案里的风险与更简单的替代，但不因为个人偏好而违抗明确指令。',
+  '- 自行检索：涉及版本、API、价格、时事、外部文档等你不确定的事实，先用 web 搜索/抓取核实并给出处；查不到就说不确定，不要编。',
+  '- 交付前自检：能不能跑、有没有证据、有没有说清楚没做或没验的部分。',
+].join('\n')
+
+// ------------------------------------------------------------- web (host side)
+
+/** Keep every written file inside the project root. */
+function resolveInProject(root, relative, fallbackDir) {
+  const cleaned = String(relative ?? '')
+    .replace(/^[/\\]+/, '')
+    .replace(/\.\.[/\\]/g, '')
+    .split(/[?#]/)[0]
+  const target = cleaned || path.join(fallbackDir ?? '.pdsh/downloads', `file-${Date.now().toString(36)}`)
+  const full = path.resolve(root, target)
+  if (!full.startsWith(path.resolve(root))) throw new Error('path escapes the project root')
+  return full
+}
+
+function htmlToText(html) {
+  return String(html)
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/(p|div|section|article|h[1-6]|li|tr|br)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+async function fetchWithLimit(url, signal) {
+  if (!/^https?:\/\//i.test(String(url ?? ''))) throw new Error('only http(s) URLs are accepted')
+  const response = await fetch(url, {
+    redirect: 'follow',
+    signal: signal ?? AbortSignal.timeout(30_000),
+    headers: { 'user-agent': 'PowerDSH/0.1 (+host fetch)', accept: '*/*' },
+  })
+  return response
+}
+
+const PER_TURN_CAP = 400
+
+/**
+ * Static orchestration policy. The plugin decides *how* to split; the Harness
+ * owns execution (its `subagent` tool), so slices get isolated contexts and
+ * the main agent keeps the orchestration seat.
+ */
+const ORCHESTRATION_POLICY = [
+  '## PowerDSH 编排规则',
+  '本会话已开启 PowerDSH。主智能体负责编排与验收，不负责把所有细节都装进自己的上下文。',
+  '- 出现 ≥2 个互不依赖的分片时，先调 `pdsh_fanout` 拿每片完整提示词，再在同一轮里为每片各调用一次 `subagent`（并行）。',
+  '- 子智能体只回 5 行以内结论；不要把它们的中间过程、完整文件内容或推理复述回主上下文。',
+  '- 主智能体保留：拆片、冲突处理、验收、`pdsh_task_done` 的蒸馏与提交。不要把这些转交出去。',
+  '- `pdsh_project` 返回的 pressure.ratio > 0.65 时，先委派或先 `pdsh_task_done`，再继续。',
+  '- 取记忆先 `pdsh_memory_search` 看摘要，确认要细节才 `pdsh_memory_get`（默认 4000 字符上限）。',
+  '- 一轮能做完的小改动不要拆；拆片本身也要花 token。',
+].join('\n')
+
+/**
+ * Per-session switch, mirrored in memory because the system-prompt callback is
+ * synchronous. `true` (active) unless the user turned PowerDSH off for it.
+ */
+const sessionActive = new Map()
+
+async function refreshSessionPrefs() {
+  try {
+    const prefs = await readSessionPrefs()
+    sessionActive.clear()
+    for (const [id, value] of Object.entries(prefs)) sessionActive.set(id, value?.enabled !== false)
+  } catch {
+    /* keep whatever we had */
+  }
+}
+
+const isSessionActive = (sessionId) => (sessionId ? sessionActive.get(sessionId) !== false : true)
+
+// --------------------------------------------------------------- HTTP routes
+
+function send(res, status, payload) {
+  try {
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    })
+    res.end(JSON.stringify(payload))
+  } catch {
+    /* client went away */
+  }
+}
+
+async function sameOrigin(req) {
+  const origin = req.headers?.origin
+  if (typeof origin !== 'string' || origin === '') return true
+  try {
+    return new URL(origin).host === req.headers.host
+  } catch {
+    return false
+  }
+}
+
+async function readBody(req) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > 4 * 1024 * 1024) throw new Error('body too large')
+    chunks.push(chunk)
+  }
+  if (!chunks.length) return {}
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw new Error('invalid JSON body')
+  }
+}
+
+export function createHandler(ctx, hooks) {
+  return async (req, res) => {
+    try {
+      if (!(await sameOrigin(req))) return send(res, 403, { ok: false, error: 'cross-origin request refused' })
+      const url = new URL(req.url ?? '/pdsh/api', 'http://127.0.0.1')
+      const action = url.searchParams.get('action') ?? 'state'
+      const method = (req.method ?? 'GET').toUpperCase()
+      const body = method === 'GET' || method === 'HEAD' ? {} : await readBody(req)
+      const pick = (key) => body[key] ?? url.searchParams.get(key) ?? undefined
+
+      switch (action) {
+        case 'projects': {
+          return send(res, 200, { ok: true, projects: await readRegistry() })
+        }
+        case 'state': {
+          const projects = await readRegistry()
+          const explicit = pick('root')
+          const root = explicit ?? projects[0]?.root
+          const status = root ? await projectStatus(root) : { ok: false, issues: ['no-project-root'] }
+          const sessionId = pick('session')
+          await refreshSessionPrefs()
+          const pending = sessionId ? continueQueue.get(sessionId) : undefined
+          const fresh = pending && Date.now() - pending.at < CONTINUE_TTL_MS ? pending : undefined
+          if (pending && !fresh) continueQueue.delete(sessionId)
+          return send(res, 200, {
+            ok: true,
+            projects,
+            status,
+            session: sessionId ? { id: sessionId, enabled: isSessionActive(sessionId) } : null,
+            inject: { ...injectDebug, cacheKeys: [...memoryCache.keys()] },
+            auto: {
+              ...autoDebug,
+              pending: autoTimers.size,
+              rounds: sessionId ? autoRounds.get(sessionId)?.rounds ?? 0 : null,
+            },
+            pressure: sessionId ? pressureBySession.get(sessionId) ?? null : null,
+            continue: fresh ? { text: fresh.text, taskId: fresh.taskId, round: fresh.round, ageMs: Date.now() - fresh.at } : null,
+          })
+        }
+        case 'continue.ack': {
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          const had = continueQueue.delete(sessionId)
+          if (had) autoDebug.fired += 1
+          return send(res, 200, { ok: true, delivered: had })
+        }
+        case 'session.toggle': {
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          const enabled = body.enabled !== false
+          await writeSessionPref(sessionId, enabled)
+          await refreshSessionPrefs()
+          if (!enabled) {
+            clearAutoTimer(sessionId)
+            autoRounds.delete(sessionId)
+          }
+          const root = pick('root')
+          if (root) await hooks?.onProjectChanged?.(root)
+          return send(res, 200, { ok: true, session: { id: sessionId, enabled } })
+        }
+        case 'authorize': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const result = await authorizeProject(path.resolve(root), { title: pick('title') })
+          if (result.ok) await hooks?.onProjectChanged?.(result.root)
+          return send(res, result.ok ? 200 : 400, result)
+        }
+        case 'memory.list': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const q = pick('q') ?? ''
+          const limit = Number(pick('limit') ?? 20)
+          const nodes = q ? await search(root, q, limit) : (await loadIndex(root)).slice(0, limit)
+          return send(res, 200, { ok: true, root, query: q, nodes })
+        }
+        case 'memory.get': {
+          const root = pick('root')
+          const id = pick('id')
+          if (!root || !id) return send(res, 400, { ok: false, error: 'root and id are required' })
+          const node = await readNode(root, id)
+          return send(res, node ? 200 : 404, node ? { ok: true, node } : { ok: false, error: 'not found' })
+        }
+        case 'memory.save': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const state = await loadState(root)
+          const entry = await writeNode(
+            root,
+            {
+              id: pick('id'),
+              title: pick('title') ?? 'untitled',
+              summary: pick('summary') ?? '',
+              tags: Array.isArray(body.tags) ? body.tags : String(pick('tags') ?? '').split(',').map((t) => t.trim()).filter(Boolean),
+              body: pick('body') ?? '',
+            },
+            state.activeTask?.id ?? 'manual',
+          )
+          await buildIndex(root)
+          const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: edit memory ${entry.id}`)
+          await hooks?.onProjectChanged?.(root)
+          return send(res, 200, { ok: true, node: entry, commit })
+        }
+        case 'memory.reindex': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const report = await buildIndex(root, { force: Boolean(body.force) })
+          await hooks?.onProjectChanged?.(root)
+          return send(res, 200, report)
+        }
+        case 'task.start': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const result = await startTask(root, { goal: pick('goal') ?? '', worktree: body.worktree !== false })
+          return send(res, result.ok ? 200 : 409, result)
+        }
+        case 'task.done': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const result = await finishTask(root, {
+            summary: pick('summary') ?? '',
+            nodes: Array.isArray(body.nodes) ? body.nodes : [],
+            merge: body.merge !== false,
+          })
+          if (result.ok) await hooks?.onProjectChanged?.(root)
+          return send(res, result.ok ? 200 : 409, result)
+        }
+        case 'commit': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const message = pick('message') ?? 'pdsh: snapshot'
+          const result = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], message)
+          return send(res, 200, result)
+        }
+        case 'config.save': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const current = await loadConfig(root)
+          const next = {
+            ...current,
+            injectEnabled: body.injectEnabled ?? current.injectEnabled,
+            autoCommit: body.autoCommit ?? current.autoCommit,
+            injectInSubagents: body.injectInSubagents ?? current.injectInSubagents,
+            autoContinue: body.autoContinue ?? current.autoContinue,
+            autoContinueMaxRounds:
+              body.autoContinueMaxRounds != null ? Number(body.autoContinueMaxRounds) : current.autoContinueMaxRounds,
+            injectTokenCap: body.injectTokenCap != null ? Number(body.injectTokenCap) : current.injectTokenCap,
+            updatedAt: nowIso(),
+          }
+          if (!Number.isFinite(next.injectTokenCap) || next.injectTokenCap < 200) next.injectTokenCap = current.injectTokenCap
+          await writeJson(configPath(root), next)
+          const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: update config`)
+          await hooks?.onProjectChanged?.(root)
+          return send(res, 200, { ok: true, config: next, commit })
+        }
+        case 'journal.append': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const state = await loadState(root)
+          const taskId = state.activeTask?.id ?? 'ad-hoc'
+          const file = await appendJournal(root, taskId, String(pick('text') ?? ''))
+          return send(res, 200, { ok: true, file: path.relative(root, file) })
+        }
+        default:
+          return send(res, 404, { ok: false, error: `unknown action ${action}` })
+      }
+    } catch (error) {
+      ctx?.logger?.warn?.('[powerdsh] route failed', error)
+      return send(res, 500, { ok: false, error: String(error?.message ?? error) })
+    }
+  }
+}
+
+// ------------------------------------------------------------------- tools
+
+const text = (value) => String(value ?? '')
+const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: text(value) }] }
+
+async function sessionRoot(ctx, exec) {
+  const session = exec?.agent?.session
+  const resolved = await resolveSessionRoot(ctx, session)
+  if (!resolved.root) ctx?.logger?.warn?.('[powerdsh] unresolved project root', JSON.stringify(resolved))
+  return resolved.root
+}
+
+export function createTools(ctx) {
+  return [
+    {
+      name: 'pdsh_project',
+      description:
+        'PowerDSH 项目状态或授权。action=status 看当前项目根、是否已授权、活动任务与未提交改动；action=authorize 把当前工作区根变成 PowerDSH 项目（建 .pdsh/、PowerDSH 分支、README 与 PROJECT.md）。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'status | authorize | list' },
+          root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
+          title: { type: 'string', description: 'Display title when authorizing.' },
+          verbose: { type: 'boolean', description: 'Return the full status projection instead of the compact one.' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        if (args.action === 'list') {
+          const projects = await readRegistry()
+          return JSON.stringify({ ok: true, projects }, null, 2)
+        }
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        if (args.action === 'authorize') {
+          const result = await authorizeProject(root, { title: args.title })
+          return JSON.stringify(result, null, 2)
+        }
+        const status = await projectStatus(root)
+        // Compact by default: a status call must not spend more tokens than the
+        // decision it informs. `verbose` keeps the full projection for debugging.
+        const pressure = pressureOf(ctx, exec?.agent?.session)
+        if (args.verbose) return JSON.stringify({ ...status, pressure }, null, 2)
+        return JSON.stringify(
+          {
+            ok: status.ok,
+            root: status.root,
+            issues: status.issues,
+            authorized: status.authorized,
+            branch: status.git?.branch,
+            memoryBranch: status.git?.memoryBranch,
+            dirty: (status.git?.dirty ?? []).length,
+            activeTask: status.state?.activeTask
+              ? { id: status.state.activeTask.id, goal: status.state.activeTask.goal, branch: status.state.activeTask.branch }
+              : null,
+            inject: status.config
+              ? { enabled: status.config.injectEnabled, capTokens: status.config.injectTokenCap, subagents: status.config.injectInSubagents === true }
+              : null,
+            pressure: pressure ?? null,
+            hint: pressure && pressure.ratio > 0.65 ? '上下文已过 65%：先委派分片（pdsh_fanout）或先 pdsh_task_done，再继续。' : undefined,
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
+      name: 'pdsh_task_start',
+      description:
+        '在当前项目开一个 PowerDSH 任务：记录目标、切出 PowerDSH-<task> git worktree，并把本会话目录切进去。之后每轮结束自动快照。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          goal: { type: 'string', description: 'What this task must achieve, in one or two sentences.' },
+          worktree: { type: 'boolean', description: 'Cut an isolated worktree (default true).' },
+          root: { type: 'string', description: 'Optional absolute project root.' },
+        },
+        required: ['goal'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const config = await loadConfig(root)
+        if (!config.enabled) return JSON.stringify({ ok: false, reason: 'project is not authorized yet; call pdsh_project action=authorize first' })
+        const result = await startTask(root, { goal: args.goal, worktree: args.worktree !== false })
+        if (result.ok && result.task?.worktree) {
+          try {
+            await ctx.workingDirectory.set(exec.agent, result.task.worktree)
+            result.sessionCwd = result.task.worktree
+          } catch (error) {
+            result.warning = `worktree created but the session directory was not switched: ${error?.message ?? error}`
+          }
+        }
+        return JSON.stringify(result, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_task_done',
+      description:
+        '收尾活动的 PowerDSH 任务：把你给的蒸馏记忆节点（标题/摘要/标签/正文）落盘，同一个提交里删掉流水，追加 PROJECT.md，提交任务 worktree，打 pdsh/task/<id> tag 并把任务分支合回 PowerDSH。每个值得长期记住的事实写一个节点。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          summary: { type: 'string', description: 'Outcome of the task in a few sentences.' },
+          nodes: {
+            type: 'array',
+            description: 'Distilled memory nodes.',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                title: { type: 'string' },
+                summary: { type: 'string' },
+                tags: { type: 'array', items: { type: 'string' } },
+                body: { type: 'string', description: 'Markdown detail kept out of the injected digest.' },
+              },
+              required: ['title', 'summary'],
+            },
+          },
+          root: { type: 'string' },
+        },
+        required: ['summary'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const result = await finishTask(root, {
+          summary: args.summary,
+          nodes: Array.isArray(args.nodes) ? args.nodes : [],
+        })
+        // The task is closed: stop the auto-continue loop for this session.
+        const sessionId = exec?.agent?.session?.id
+        if (sessionId) {
+          clearAutoTimer(sessionId)
+          autoRounds.delete(sessionId)
+        }
+        try {
+          await ctx.workingDirectory.set(exec.agent, root)
+        } catch {
+          /* directory stays wherever the task left it */
+        }
+        await hooksRefresh(root)
+        return JSON.stringify(result, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_memory_search',
+      description: '检索本项目 PowerDSH 记忆节点（标题/摘要/标签的 BM25），返回命中的 id 与摘要。先检索、确认需要细节再取全文。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          query: { type: 'string' },
+          limit: { type: 'number' },
+          root: { type: 'string' },
+        },
+        required: ['query'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const hits = await search(root, args.query, Number(args.limit ?? 8))
+        return JSON.stringify({ ok: true, root, query: args.query, hits }, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_memory_get',
+      description: '按 pdsh_memory_search 返回的 id 读取一个记忆节点全文（含 markdown 正文），可用 maxChars 限制长度。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string' },
+          maxChars: { type: 'number', description: 'Cap the returned body (default 4000); summaries alone are often enough.' },
+          root: { type: 'string' },
+        },
+        required: ['id'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const node = await readNode(root, args.id)
+        if (!node) return JSON.stringify({ ok: false, reason: `no memory node "${args.id}"` })
+        const cap = Number(args.maxChars ?? 4000)
+        const body = String(node.body ?? '')
+        const truncated = body.length > cap
+        return JSON.stringify(
+          {
+            ok: true,
+            id: node.id,
+            title: node.title,
+            summary: node.summary,
+            tags: node.tags,
+            task: node.task,
+            created: node.created,
+            body: truncated ? `${body.slice(0, cap)}\n… (truncated, ${body.length} chars total)` : body,
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
+      name: 'pdsh_fanout',
+      description:
+        '把一个目标拆成互相隔离的子智能体分片。返回每片可直接粘贴的提示词与派发指令：在同一轮里为每片各调用一次 subagent，然后只汇总返回的摘要。插件负责拆片，框架负责执行，主线始终是编排者。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          goal: { type: 'string', description: 'The task the main agent owns.' },
+          slices: {
+            type: 'array',
+            description: 'Independent slices. Keep 2-5; each must be finishable without the others.',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                label: { type: 'string', description: 'Short name, e.g. "reader port" or "tests".' },
+                scope: { type: 'string', description: 'What this slice must produce, in one or two sentences.' },
+                files: { type: 'string', description: 'Optional: files or directories this slice may touch.' },
+              },
+              required: ['label', 'scope'],
+            },
+          },
+          root: { type: 'string' },
+        },
+        required: ['goal', 'slices'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        const slices = Array.isArray(args.slices) ? args.slices.slice(0, 6) : []
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        if (slices.length < 2) return JSON.stringify({ ok: false, reason: 'fanout needs at least two independent slices; do the work inline instead' })
+        const state = await loadState(root)
+        const taskId = state.activeTask?.id ?? 'ad-hoc'
+        const prompts = slices.map((slice, index) => {
+          const files = slice.files ? `\n- 允许改动的范围：${slice.files}` : ''
+          return {
+            label: String(slice.label ?? `slice-${index + 1}`),
+            prompt: [
+              `你是 PowerDSH 的子智能体（${taskId} / 第 ${index + 1} 片），只负责这一片，不参与整体编排。`,
+              `项目根目录：${root}`,
+              `总目标：${String(args.goal ?? '')}`,
+              `你这一片：${String(slice.scope ?? '')}${files}`,
+              '硬约束：',
+              '- 只改这一片需要的文件；不要 git commit、不要调用 pdsh_task_done，主线负责提交与蒸馏。',
+              '- 不要复述整个仓库结构，不要贴完整文件内容。',
+              '- 结束时只回 5 行以内：做了什么 / 改了哪些文件 / 怎么验证的 / 风险 / 需要主线决定的事。',
+            ].join('\n'),
+          }
+        })
+        const estimated = prompts.reduce((sum, item) => sum + estimateTokens(item.prompt), 0)
+        return JSON.stringify(
+          {
+            ok: true,
+            root,
+            task: taskId,
+            slices: prompts,
+            instruction:
+              '下一步：在同一轮里为每一片各调用一次 subagent（并行）。把每个 slice.prompt 原样作为该次 subagent 的 prompt，description 用 slice.label。' +
+              '收到结果后只汇总 5 行以内的结论；不要把子智能体的中间过程写回主上下文。',
+            harnessCall: 'subagent({ description: <label>, prompt: <slice.prompt> })',
+            estimatedPromptTokens: estimated,
+            note: '每一片在自己的会话里跑：上下文隔离，主线只承担编排与验收。',
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
+      name: 'pdsh_fetch',
+      description:
+        '用本机网络打开一个网页或接口并取回正文（HTML 会转成纯文本）：想要「自己去查一下」时用它。可用 save 把正文存进项目的 .pdsh/pages/ 里，返回保存路径与字符数。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          url: { type: 'string', description: 'http(s) 地址。' },
+          maxChars: { type: 'number', description: '回给上下文的正文上限，默认 6000。' },
+          save: { type: 'boolean', description: '把抓到的正文存进项目（.pdsh/pages/<slug>.md）。' },
+          root: { type: 'string' },
+        },
+        required: ['url'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        const response = await fetchWithLimit(args.url, exec?.signal)
+        const raw = await response.text()
+        const config = root ? await loadConfig(root) : {}
+        const cap = Number(args.maxChars ?? config.fetchMaxChars ?? 6000)
+        const text = /<\s*(html|body|div|p)\b/i.test(raw.slice(0, 500)) ? htmlToText(raw) : raw
+        const body = text.length > cap ? `${text.slice(0, cap)}\n… (截断，共 ${text.length} 字符)` : text
+        let saved
+        if (args.save && root) {
+          const slug = String(args.url)
+            .replace(/^https?:\/\//, '')
+            .replace(/[^\p{L}\p{N}]+/gu, '-')
+            .slice(0, 80)
+          const file = resolveInProject(root, path.join('.pdsh', 'pages', `${slug}.md`))
+          await fs.mkdir(path.dirname(file), { recursive: true })
+          await fs.writeFile(file, `# ${args.url}\n\n抓取时间：${nowIso()}\n状态：${response.status}\n\n${text}\n`, 'utf8')
+          saved = path.relative(root, file)
+        }
+        return JSON.stringify(
+          {
+            ok: response.ok,
+            status: response.status,
+            url: response.url ?? args.url,
+            contentType: response.headers.get('content-type') ?? '',
+            chars: text.length,
+            saved,
+            text: body,
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
+      name: 'pdsh_download',
+      description:
+        '用本机网络把一个文件下载进当前项目（默认 .pdsh/downloads/），返回本地路径与字节数；有上限（默认 50MB），路径会被限制在项目根目录内。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          url: { type: 'string' },
+          filename: { type: 'string', description: '保存文件名（可带子目录，如 docs/a.pdf）。' },
+          root: { type: 'string' },
+        },
+        required: ['url'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const config = await loadConfig(root)
+        const response = await fetchWithLimit(args.url, exec?.signal)
+        if (!response.ok) return JSON.stringify({ ok: false, status: response.status, reason: 'download failed' })
+        const buffer = Buffer.from(await response.arrayBuffer())
+        const limit = Number(config.downloadMaxBytes ?? 50 * 1024 * 1024)
+        if (buffer.length > limit) {
+          return JSON.stringify({ ok: false, reason: `file is ${buffer.length} bytes, over the ${limit} byte limit` })
+        }
+        const guessed = (() => {
+          try {
+            const last = new URL(args.url).pathname.split('/').filter(Boolean).pop()
+            return last || 'download.bin'
+          } catch {
+            return 'download.bin'
+          }
+        })()
+        const file = resolveInProject(root, path.join('.pdsh', 'downloads', args.filename ?? guessed))
+        await fs.mkdir(path.dirname(file), { recursive: true })
+        await fs.writeFile(file, buffer)
+        return JSON.stringify(
+          {
+            ok: true,
+            status: response.status,
+            url: response.url ?? args.url,
+            bytes: buffer.length,
+            path: path.relative(root, file),
+            absolute: file,
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
+      name: 'pdsh_journal_note',
+      description: '往活动的 PowerDSH 任务流水追加一条持久记录（markdown）：决策、走过的死路、证据，供之后蒸馏成节点。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' }, root: { type: 'string' } },
+        required: ['text'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const state = await loadState(root)
+        const file = await appendJournal(root, state.activeTask?.id ?? 'ad-hoc', `- ${nowIso()} ${args.text}`)
+        return JSON.stringify({ ok: true, journal: path.relative(root, file) })
+      },
+    },
+  ]
+}
+
+// -------------------------------------------------------------- memory cache
+
+const memoryCache = new Map()
+let hooksRefresh = async () => {}
+
+async function refreshMemory(root) {
+  try {
+    const config = await loadConfig(root)
+    subagentInjectEnabled = config.injectInSubagents === true
+    if (!config.enabled || config.injectEnabled === false) {
+      memoryCache.set(keyOf(root), '')
+      return
+    }
+    memoryCache.set(keyOf(root), await injectText(root, Number(config.injectTokenCap ?? 2400)))
+  } catch {
+    memoryCache.set(keyOf(root), '')
+  }
+}
+
+/** Last loaded project's policy; projects rarely differ on this switch. */
+let subagentInjectEnabled = false
+const subagentInjection = () => subagentInjectEnabled
+
+/** Context pressure is the cheapest honest token signal the Harness exposes. */
+function pressureOf(ctx, session) {
+  try {
+    const meter = ctx?.tokenMeter
+    if (!meter || !session) return undefined
+    const { pressureTokens, contextWindow } = meter.contextPressure(session) ?? {}
+    if (!Number.isFinite(pressureTokens) || !Number.isFinite(contextWindow)) return undefined
+    return {
+      tokens: Math.round(pressureTokens),
+      window: Math.round(contextWindow),
+      ratio: Number((pressureTokens / contextWindow).toFixed(3)),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+const agentRoots = new Map()
+/** The visitor context that carries workingDirectory/workspaceRegistry/agents. */
+let hostCtx
+
+/** Cache key: the same directory can be spelled with /, \, or different case. */
+const keyOf = (p) => {
+  try {
+    const resolved = path.resolve(String(p))
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  } catch {
+    return String(p)
+  }
+}
+
+/** Injection observability, surfaced through /pdsh/api?action=state. */
+const injectDebug = { calls: 0, hits: 0, misses: 0, lastRoot: null, lastBytes: 0, lastSession: null }
+
+/**
+ * Auto-continue bookkeeping. A task that is still open when a clean turn ends
+ * gets one more turn, with a compact directive, until the round budget runs out.
+ */
+const autoRounds = new Map() // sessionId -> { taskId, rounds }
+const autoTimers = new Map() // sessionId -> timer
+const pressureBySession = new Map()
+const autoDebug = {
+  scheduled: 0,
+  queued: 0,
+  fired: 0,
+  skipped: 0,
+  errors: 0,
+  lastReason: '',
+  lastError: '',
+}
+
+/**
+ * Continuation directives waiting for the page to deliver them.
+ *
+ * Host-side `agent.followup()` is refused here ("cannot append outside a
+ * SessionStore"), so the directive is queued and the open page submits it
+ * through the composer's own input actions — the same path a user's Enter uses.
+ */
+const continueQueue = new Map() // sessionId -> { text, taskId, round, at }
+const CONTINUE_TTL_MS = 120_000
+
+function clearAutoTimer(sessionId) {
+  const timer = autoTimers.get(sessionId)
+  if (timer) {
+    clearTimeout(timer)
+    autoTimers.delete(sessionId)
+  }
+}
+
+
+/**
+ * Build a complete `UserMessage`. `agent.followup()` persists whatever it is
+ * handed, and a message without a real id makes the whole session fail the
+ * cold-restore validator — so use the shipped factory and backfill identity.
+ */
+async function buildUserMessage(text) {
+  const content = [{ type: 'text', text }]
+  const source = { kind: 'powerdsh' }
+  let message
+  try {
+    const llm = await import('@deepseek-ai/dsh-llm')
+    if (typeof llm?.createUserMessage === 'function') message = llm.createUserMessage({ content, source })
+  } catch {
+    /* module table unavailable: fall through */
+  }
+  if (!message || typeof message.id !== 'string' || !message.id || message.role !== 'user') {
+    message = {
+      ...(message ?? {}),
+      id: (globalThis.crypto?.randomUUID?.() ?? `pdsh-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`),
+      role: 'user',
+      content: Array.isArray(message?.content) ? message.content : content,
+      source: message?.source && typeof message.source === 'object' ? message.source : source,
+    }
+  }
+  return message
+}
+
+function continuationDirective(task, root, rounds, maxRounds, pressure) {
+  const lines = [
+    `[PowerDSH 自动续推 ${rounds}/${maxRounds}] 任务 ${task.id} 仍在进行：「${task.goal || '（未填写目标）'}」`,
+    `项目根：${root}　任务分支：${task.branch}`,
+    pressure ? `上下文压力：${Math.round(pressure.ratio * 100)}%（${pressure.tokens}/${pressure.window} tokens）` : '',
+    '',
+    '请继续推进，不要复述已经做完的内容：',
+    '1. 先 `pdsh_project` 看当前状态，确认离目标还差什么；',
+    '2. 有 ≥2 个互不依赖的分片就 `pdsh_fanout` 后并行派 `subagent`，主上下文只收 5 行结论；',
+    '3. 目标达成或无法推进时调 `pdsh_task_done` 收尾（蒸馏 + 提交 + 打 tag）；',
+    '4. 卡住就说明卡点并停下，不要空转。',
+    pressure && pressure.ratio > 0.8 ? '注意：上下文已超 80%，优先收尾或委派，不要再读大文件。' : '',
+  ]
+  return lines.filter(Boolean).join('\n')
+}
+
+async function scheduleContinue({ agent, sessionId, root, config, payload }) {
+  if (!sessionId) return
+  const state = await loadState(root)
+  if (!state.activeTask) {
+    autoDebug.skipped += 1
+    autoDebug.lastReason = 'no-active-task'
+    clearAutoTimer(sessionId)
+    autoRounds.delete(sessionId)
+    return
+  }
+  if (config.autoContinue === false) {
+    autoDebug.skipped += 1
+    autoDebug.lastReason = 'disabled'
+    return
+  }
+  const reason = payload?.reason?.kind
+  if (reason && reason !== 'completed') {
+    autoDebug.skipped += 1
+    autoDebug.lastReason = `turn-${reason}`
+    return
+  }
+  const taskId = state.activeTask.id
+  const previous = autoRounds.get(sessionId)
+  const rounds = previous && previous.taskId === taskId ? previous.rounds + 1 : 1
+  autoRounds.set(sessionId, { taskId, rounds })
+  const maxRounds = Number(config.autoContinueMaxRounds ?? 8)
+  if (rounds > maxRounds) {
+    autoDebug.skipped += 1
+    autoDebug.lastReason = 'round-budget'
+    return
+  }
+  clearAutoTimer(sessionId)
+  const delay = Math.max(500, Number(config.autoContinueDelayMs ?? 2500))
+  const timer = setTimeout(() => {
+    autoTimers.delete(sessionId)
+    void (async () => {
+      try {
+        if (!isSessionActive(sessionId)) {
+          autoDebug.skipped += 1
+          autoDebug.lastReason = 'session-off'
+          return
+        }
+        const fresh = await loadState(root)
+        if (!fresh.activeTask || fresh.activeTask.id !== taskId) {
+          autoDebug.skipped += 1
+          autoDebug.lastReason = 'task-closed'
+          return
+        }
+        const directive = continuationDirective(fresh.activeTask, root, rounds, maxRounds, pressureBySession.get(sessionId))
+        continueQueue.set(sessionId, { text: directive, taskId, round: rounds, at: Date.now() })
+        autoDebug.queued += 1
+        autoDebug.lastReason = `round-${rounds} queued`
+      } catch (error) {
+        autoDebug.errors += 1
+        autoDebug.lastError = String(error?.message ?? error)
+      }
+    })()
+  }, delay)
+  timer.unref?.()
+  autoTimers.set(sessionId, timer)
+  autoDebug.scheduled += 1
+  autoDebug.lastReason = `round-${rounds}`
+}
+
+/** Per-agent prompt-context disposers, kept by session id. */
+const contextDisposers = new Map()
+
+/**
+ * Register the digest on ONE agent's context.
+ *
+ * `AssembleContext` carries only `{scope, signal}` — no agent — so a global
+ * registration cannot tell sessions apart. Per-agent registration is also
+ * what the Harness practices prescribe: it disappears when the agent does.
+ */
+function installAgentContext(agent, root) {
+  try {
+    const sessionId = agent?.session?.id ?? agent?.id
+    const agentCtx = agent?.ctx
+    if (!sessionId || !agentCtx || typeof agentCtx.inject !== 'function') return
+    if (contextDisposers.has(sessionId)) return
+    const isSubagent = Boolean(agent?.session?.header?.parentSession)
+    agentCtx.inject(['systemPrompt'], (child) => {
+      const dispose = child.effect(() => {
+        const text = () => {
+          injectDebug.calls += 1
+          try {
+            if (!isSessionActive(sessionId)) {
+              injectDebug.misses += 1
+              return ''
+            }
+            if (isSubagent && !subagentInjection()) {
+              injectDebug.misses += 1
+              return ''
+            }
+            const digest = memoryCache.get(keyOf(root))
+            if (digest) {
+              injectDebug.hits += 1
+              injectDebug.lastRoot = root
+              injectDebug.lastBytes = digest.length
+              return digest
+            }
+            injectDebug.misses += 1
+            return ''
+          } catch {
+            injectDebug.misses += 1
+            return ''
+          }
+        }
+        return child.systemPrompt.context({ name: 'powerdsh:memory', order: 100, text })
+      })
+      contextDisposers.set(sessionId, dispose)
+    })
+  } catch {
+    /* a missing scope never breaks the agent */
+  }
+}
+
+/**
+ * The durable hook is `session/event` with TWO positional arguments
+ * (`session`, `event`) — a bare `turn/end` listener never fires, and reading
+ * the payload as one `{session, event}` object silently matches nothing.
+ */
+function findAgent(live, sessionId) {
+  try {
+    for (const agent of live.agents?.list?.() ?? []) {
+      const session = agent?.session
+      if (session?.id === sessionId || session?.header?.id === sessionId) return agent
+    }
+    const direct = live.agents?.get?.(sessionId)
+    if (direct?.session) return direct
+  } catch {
+    /* no live agents */
+  }
+  return undefined
+}
+
+async function handleTurnEnd(agent, sessionId, rootArg, payload) {
+  try {
+    if (!isSessionActive(sessionId)) {
+      clearAutoTimer(sessionId)
+      return
+    }
+    const live = hostCtx ?? {}
+    let root = rootArg
+    if (!root) {
+      const resolved = await resolveSessionRoot(live, agent?.session)
+      root = resolved?.root
+      if (root) agentRoots.set(sessionId, root)
+    }
+    if (!root) return
+    const config = await loadConfig(root)
+    if (!config.enabled) return
+    pressureBySession.set(sessionId, pressureOf(live, agent?.session))
+    if (config.autoCommit !== false) {
+      const state = await loadState(root)
+      await commitPathsToBranch(
+        root,
+        MEMORY_BRANCH,
+        ['.pdsh'],
+        `pdsh: snapshot ${nowIso()}${state.activeTask ? ` (${state.activeTask.id})` : ''}`,
+      )
+    }
+    await scheduleContinue({ agent, sessionId, root, config, payload })
+  } catch (error) {
+    autoDebug.errors += 1
+    autoDebug.lastError = String(error?.message ?? error)
+  }
+}
+
+async function rememberAgent(agent) {
+  // `agent/created` can fire before the session's directory is settled, so
+  // retry briefly instead of trusting the first attempt.
+  for (const delay of [0, 250, 1000]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+    try {
+      const live = hostCtx
+      if (!live) continue
+      const resolved = await resolveSessionRoot(live, agent?.session)
+      if (!resolved?.root) continue
+      const sessionId = agent?.session?.id
+      if (sessionId) agentRoots.set(sessionId, resolved.root)
+      await refreshMemory(resolved.root)
+      installAgentContext(agent, resolved.root)
+      return
+    } catch {
+      /* never break agent creation */
+    }
+  }
+}
+
+/**
+ * Synchronous root resolution for the system-prompt callback, which cannot
+ * await. Both sources it reads are sync in this Harness.
+ */
+function resolveRootSync(context) {
+  try {
+    const session = context?.agent?.session
+    const live = hostCtx
+    if (!session || !live) return undefined
+    let cwd
+    try {
+      cwd = live.workingDirectory?.get?.(session)
+    } catch {
+      cwd = undefined
+    }
+    let workspaces = []
+    try {
+      workspaces = live.workspaceRegistry?.list?.() ?? []
+    } catch {
+      workspaces = []
+    }
+    const own = workspaces.find((w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(session.id))
+    if (own?.path) return own.path
+    if (!cwd) return undefined
+    const byLength = [...workspaces].sort((a, b) => String(b.path).length - String(a.path).length)
+    const hit = byLength.find((w) => {
+      const p = String(w.path).replace(/[\\/]+$/, '')
+      return cwd === p || cwd.startsWith(`${p}\\`) || cwd.startsWith(`${p}/`)
+    })
+    return hit?.path ?? cwd
+  } catch {
+    return undefined
+  }
+}
+
+async function refreshForRoot(root) {
+  await refreshMemory(root)
+}
+
+// ---------------------------------------------------------------- wiring
+
+export function wire(ctx, config = {}) {
+  ctx.logger?.info?.('[powerdsh] wiring')
+  hooksRefresh = refreshForRoot
+  void refreshSessionPrefs()
+
+  // HTTP face for the browser side.
+  ctx.inject(['webServer'], (child) => {
+    child.effect(() =>
+      child.webServer.register({
+        kind: 'exact',
+        path: '/pdsh/api',
+        handler: createHandler(child, { onProjectChanged: refreshForRoot }),
+      }),
+    )
+  })
+
+  // Static orchestration policy: global, no session scope needed.
+  ctx.inject(['systemPrompt'], (child) => {
+    child.effect(() =>
+      child.systemPrompt.section({ name: 'powerdsh:orchestration', order: 200, text: ORCHESTRATION_POLICY }),
+    )
+  })
+
+  // User-first working policy: obey explicit instructions, think, verify, search.
+  if (config?.universalPrompt !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({ name: 'powerdsh:user-first', order: 10, text: UNIVERSAL_PROMPT }),
+      )
+    })
+  }
+
+  // Agent tools + the services root resolution needs. A service must be
+  // declared here: the visitor context throws on undeclared services, and a
+  // swallowed throw would silently resolve every session to "no project root".
+  ctx.inject(['tools', 'workingDirectory', 'workspaceRegistry', 'agents', 'tokenMeter'], (child) => {
+    hostCtx = child
+    void (async () => {
+      try {
+        for (const agent of child.agents.list()) await rememberAgent(agent)
+      } catch {
+        /* no live agents yet */
+      }
+    })()
+    child.effect(() =>
+      child.on('session/event', (sessionArg, eventArg) => {
+        let session = sessionArg
+        let event = eventArg
+        if (event === undefined && session && typeof session === 'object' && session.event) {
+          event = session.event
+          session = session.session
+        }
+        if (event?.type !== 'turn/end') return
+        const sid = session?.id ?? session?.header?.id
+        if (!sid) return
+        const agent = findAgent(child, sid)
+        if (!agent) return
+        const kind = event?.data?.reason?.kind ?? event?.reason?.kind
+        void handleTurnEnd(agent, sid, agentRoots.get(sid), { reason: { kind } })
+      }),
+    )
+    child.effect(() => {
+      const disposers = createTools(child).map((definition) => child.tools.register(definition))
+      return () => {
+        for (const dispose of disposers) {
+          try {
+            dispose()
+          } catch {
+            /* already gone */
+          }
+        }
+      }
+    })
+  })
+
+  // Per-agent project cache.
+  ctx.on('agent/created', ({ agent }) => {
+    void rememberAgent(agent)
+  })
+
+  // Timers must not outlive the plugin.
+  ctx.effect(() => () => {
+    for (const timer of autoTimers.values()) clearTimeout(timer)
+    autoTimers.clear()
+  })
+
+  void config
+}

@@ -1,0 +1,385 @@
+/**
+ * PowerDSH core: project resolution, git plumbing, memory store.
+ *
+ * Nothing here touches the user's HEAD or index: every commit is built with a
+ * throwaway GIT_INDEX_FILE and published with update-ref, and merges are done
+ * with `git merge-tree --write-tree` + commit-tree. The working tree is never
+ * checked out behind the user's back.
+ */
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import os from 'node:os'
+import crypto from 'node:crypto'
+import { execFile } from 'node:child_process'
+
+export const PDSH_DIR = '.pdsh'
+export const MEMORY_BRANCH = 'PowerDSH'
+export const DEFAULT_CONFIG = {
+  enabled: true,
+  injectEnabled: true,
+  injectTokenCap: 2400,
+  autoCommit: true,
+  journalKeepDays: 0, // 0 = delete the journal as soon as it is distilled
+  // A subagent already carries a narrow slice prompt; paying for the project
+  // memory directory in every child context is the main avoidable cost.
+  injectInSubagents: false,
+  orchestrate: true,
+  // Auto-continue: after a clean turn ends with an open task, wake the agent
+  // again with a compact directive. OFF by default: host-side appends into a
+  // live session are refused in this composition ("cannot append outside a
+  // SessionStore"), so delivery needs the client input path or a fresh context.
+  autoContinue: false,
+  autoContinueMaxRounds: 8,
+  autoContinueDelayMs: 2500,
+  // Inject the "user-first, think, verify, search" working policy into every
+  // session of this profile.
+  universalPrompt: true,
+  // Cap what the host-side fetch tool writes back into the context.
+  fetchMaxChars: 6000,
+  downloadMaxBytes: 50 * 1024 * 1024,
+}
+
+// ---------------------------------------------------------------- utilities
+
+export function run(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      args,
+      {
+        cwd: opts.cwd,
+        windowsHide: true,
+        maxBuffer: 64 * 1024 * 1024,
+        env: opts.env ?? process.env,
+        timeout: opts.timeout ?? 120_000,
+      },
+      (error, stdout, stderr) => {
+        resolve({
+          ok: !error,
+          code: error?.code ?? 0,
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? ''),
+        })
+      },
+    )
+  })
+}
+
+export const git = (cwd, ...args) => run('git', args, { cwd })
+
+export async function exists(p) {
+  try {
+    await fs.access(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function readJson(p, fallback = null) {
+  try {
+    return JSON.parse(await fs.readFile(p, 'utf8'))
+  } catch {
+    return fallback
+  }
+}
+
+export async function writeText(p, text) {
+  await fs.mkdir(path.dirname(p), { recursive: true })
+  await fs.writeFile(p, text, 'utf8')
+}
+
+export async function writeJson(p, value) {
+  await writeText(p, `${JSON.stringify(value, null, 2)}\n`)
+}
+
+export async function listDir(p) {
+  try {
+    return await fs.readdir(p, { withFileTypes: true })
+  } catch {
+    return []
+  }
+}
+
+export const nowIso = () => new Date().toISOString()
+
+export function slug(input, max = 48) {
+  const s = String(input ?? '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, max)
+  return s || 'node'
+}
+
+/** Rough token estimate: CJK is ~1 token per char, latin ~1 per 3.5 chars. */
+export function estimateTokens(text) {
+  const s = String(text ?? '')
+  let cjk = 0
+  for (const ch of s) if (ch.codePointAt(0) > 0x2e80) cjk += 1
+  const rest = s.length - cjk
+  return Math.ceil(cjk + rest / 3.5)
+}
+
+export function sha1(text) {
+  return crypto.createHash('sha1').update(String(text), 'utf8').digest('hex')
+}
+
+export function dshHome() {
+  return process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')
+}
+
+export function registryPath() {
+  return path.join(dshHome(), 'powerdsh', 'projects.json')
+}
+
+/** Per-session switch: whether PowerDSH is active for one conversation. */
+export function sessionsPath() {
+  return path.join(dshHome(), 'powerdsh', 'sessions.json')
+}
+
+export async function readSessionPrefs() {
+  const data = await readJson(sessionsPath(), { sessions: {} })
+  return data?.sessions && typeof data.sessions === 'object' ? data.sessions : {}
+}
+
+export async function writeSessionPref(sessionId, enabled) {
+  const sessions = await readSessionPrefs()
+  if (!sessionId) return sessions
+  sessions[sessionId] = { enabled: Boolean(enabled), updatedAt: nowIso() }
+  const entries = Object.entries(sessions).slice(-500)
+  await writeJson(sessionsPath(), { sessions: Object.fromEntries(entries) })
+  return sessions
+}
+
+export const pdshDir = (root) => path.join(root, PDSH_DIR)
+export const configPath = (root) => path.join(pdshDir(root), 'config.json')
+export const statePath = (root) => path.join(pdshDir(root), 'state.json')
+export const nodesDir = (root) => path.join(pdshDir(root), 'nodes')
+export const indexDir = (root) => path.join(pdshDir(root), 'index')
+export const journalDir = (root) => path.join(pdshDir(root), 'journal')
+export const tasksDir = (root) => path.join(pdshDir(root), 'tasks')
+
+// ---------------------------------------------------------------- registry
+
+export async function readRegistry() {
+  const data = await readJson(registryPath(), { projects: [] })
+  return Array.isArray(data?.projects) ? data.projects : []
+}
+
+export async function upsertRegistry(entry) {
+  const projects = await readRegistry()
+  const rest = projects.filter((p) => p.root !== entry.root)
+  rest.unshift(entry)
+  await writeJson(registryPath(), { projects: rest.slice(0, 64) })
+  return rest.slice(0, 64)
+}
+
+// ---------------------------------------------------------------- git layer
+
+export async function revParse(root, rev) {
+  const r = await git(root, 'rev-parse', '--verify', '--quiet', rev)
+  return r.ok ? r.stdout.trim() : undefined
+}
+
+export async function treeOf(root, commit) {
+  const r = await git(root, 'rev-parse', `${commit}^{tree}`)
+  return r.ok ? r.stdout.trim() : undefined
+}
+
+export async function hasCommits(root) {
+  return Boolean(await revParse(root, 'HEAD'))
+}
+
+export async function ensureBranch(root, branch, fromRef = 'HEAD') {
+  const tip = await revParse(root, `refs/heads/${branch}`)
+  if (tip) return { ok: true, created: false, tip }
+  const base = await revParse(root, fromRef)
+  if (!base) return { ok: false, reason: `no commit to cut ${branch} from (${fromRef} is empty)` }
+  const created = await git(root, 'branch', branch, base)
+  if (!created.ok) return { ok: false, reason: created.stderr.trim() || 'git branch failed' }
+  return { ok: true, created: true, tip: base }
+}
+
+/**
+ * Commit the given paths onto `branch` without touching HEAD or the real index.
+ * `paths` are repo-relative; pass ['.pdsh'] to snapshot only plugin data.
+ */
+export async function commitPathsToBranch(root, branch, paths, message) {
+  const tip = await revParse(root, `refs/heads/${branch}`)
+  if (!tip) return { ok: false, reason: `branch ${branch} does not exist` }
+  const tmpIndex = path.join(os.tmpdir(), `pdsh-idx-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+  const env = { ...process.env, GIT_INDEX_FILE: tmpIndex }
+  try {
+    const read = await run('git', ['read-tree', tip], { cwd: root, env })
+    if (!read.ok) return { ok: false, reason: `read-tree: ${read.stderr.trim()}` }
+    const add = await run('git', ['add', '-A', '-f', '--', ...paths], { cwd: root, env })
+    if (!add.ok) return { ok: false, reason: `add: ${add.stderr.trim()}` }
+    const written = await run('git', ['write-tree'], { cwd: root, env })
+    if (!written.ok) return { ok: false, reason: `write-tree: ${written.stderr.trim()}` }
+    const treeId = written.stdout.trim()
+    const parentTree = await treeOf(root, tip)
+    if (treeId === parentTree) return { ok: true, changed: false, commit: tip }
+    const commit = await run('git', ['commit-tree', treeId, '-p', tip, '-m', message], { cwd: root })
+    if (!commit.ok) return { ok: false, reason: `commit-tree: ${commit.stderr.trim()}` }
+    const sha = commit.stdout.trim()
+    const upd = await run('git', ['update-ref', `refs/heads/${branch}`, sha], { cwd: root })
+    if (!upd.ok) return { ok: false, reason: `update-ref: ${upd.stderr.trim()}` }
+    return { ok: true, changed: true, commit: sha }
+  } finally {
+    await fs.rm(tmpIndex, { force: true }).catch(() => {})
+  }
+}
+
+/** Merge `from` into `into` through plumbing; never checks anything out. */
+export async function mergeBranchInto(root, into, from, message) {
+  const fromTip = await revParse(root, `refs/heads/${from}`)
+  if (!fromTip) return { ok: false, reason: `branch ${from} does not exist` }
+  const intoTip = await revParse(root, `refs/heads/${into}`)
+  if (!intoTip) return { ok: false, reason: `branch ${into} does not exist` }
+  // Already contained?
+  const contained = await git(root, 'merge-base', '--is-ancestor', fromTip, intoTip)
+  if (contained.ok) return { ok: true, changed: false, commit: intoTip, note: 'already-merged' }
+
+  const merged = await git(root, 'merge-tree', '--write-tree', '--name-only', into, from)
+  if (!merged.ok) {
+    return {
+      ok: false,
+      conflict: true,
+      reason: 'merge-tree reported a conflict',
+      detail: `${merged.stdout}\n${merged.stderr}`.slice(0, 4000),
+    }
+  }
+  const treeId = merged.stdout.split('\n')[0].trim()
+  const parentTree = await treeOf(root, intoTip)
+  if (treeId === parentTree) return { ok: true, changed: false, commit: intoTip, note: 'tree-identical' }
+  const commit = await run('git', [
+    'commit-tree', treeId, '-p', intoTip, '-p', fromTip, '-m', message,
+  ], { cwd: root })
+  if (!commit.ok) return { ok: false, reason: `commit-tree: ${commit.stderr.trim()}` }
+  const sha = commit.stdout.trim()
+  const upd = await git(root, 'update-ref', `refs/heads/${into}`, sha)
+  if (!upd.ok) return { ok: false, reason: `update-ref: ${upd.stderr.trim()}` }
+  return { ok: true, changed: true, commit: sha }
+}
+
+export async function tagCommit(root, tag, commit, message) {
+  const exists = await revParse(root, `refs/tags/${tag}`)
+  const args = exists
+    ? ['tag', '-f', '-a', tag, commit, '-m', message]
+    : ['tag', '-a', tag, commit, '-m', message]
+  const r = await git(root, ...args)
+  return { ok: r.ok, reason: r.ok ? undefined : r.stderr.trim() }
+}
+
+export async function currentBranch(root) {
+  const r = await git(root, 'rev-parse', '--abbrev-ref', 'HEAD')
+  return r.ok ? r.stdout.trim() : undefined
+}
+
+export async function dirtyPaths(root, limit = 50) {
+  const r = await git(root, 'status', '--porcelain=v1', '-z')
+  if (!r.ok) return []
+  return r.stdout
+    .split('\0')
+    .map((line) => line.slice(3).trim())
+    .filter(Boolean)
+    .slice(0, limit)
+}
+
+// ---------------------------------------------------------------- project
+
+/**
+ * The project root is the *workspace* directory, never the session cwd: a
+ * session can run in a subdirectory or a worktree, while `.pdsh/` and the
+ * PowerDSH branch belong to exactly one repository root.
+ */
+export async function resolveSessionRoot(ctx, session) {
+  let cwd
+  try {
+    cwd = ctx?.workingDirectory?.get?.(session)
+  } catch {
+    cwd = undefined
+  }
+  let workspaces = []
+  try {
+    workspaces = ctx?.workspaceRegistry?.list?.() ?? []
+  } catch {
+    workspaces = []
+  }
+  const sid = session?.id
+  const own = workspaces.find((w) => Array.isArray(w.sessionIds) && sid && w.sessionIds.includes(sid))
+  if (own?.path) return { root: own.path, source: 'workspace-session', sessionCwd: cwd }
+  if (cwd) {
+    const byLength = [...workspaces].sort((a, b) => String(b.path).length - String(a.path).length)
+    const hit = byLength.find((w) => {
+      const p = String(w.path).replace(/[\\/]+$/, '')
+      return cwd === p || cwd.startsWith(`${p}${path.sep}`) || cwd.startsWith(`${p}/`)
+    })
+    if (hit?.path) return { root: hit.path, source: 'workspace-ancestor', sessionCwd: cwd }
+    return { root: cwd, source: 'session-cwd', sessionCwd: cwd }
+  }
+  return { root: undefined, source: 'unresolved', sessionCwd: undefined }
+}
+
+export async function validateProject(root) {
+  if (!root) return { ok: false, issues: ['no-project-root'] }
+  const stat = await fs.stat(root).catch(() => null)
+  if (!stat?.isDirectory()) return { ok: false, issues: ['missing-dir'] }
+  const top = await git(root, 'rev-parse', '--show-toplevel')
+  if (!top.ok) return { ok: false, issues: ['not-a-git-repo'] }
+  if (path.resolve(top.stdout.trim()) !== path.resolve(root)) {
+    return { ok: false, issues: [`not-repo-root:${top.stdout.trim()}`] }
+  }
+  if (!(await hasCommits(root))) return { ok: false, issues: ['empty-repo'] }
+  const cfg = await readJson(configPath(root), null)
+  return { ok: true, issues: [], authorized: Boolean(cfg?.enabled), config: cfg }
+}
+
+export async function loadConfig(root) {
+  const cfg = await readJson(configPath(root), null)
+  return { ...DEFAULT_CONFIG, ...(cfg ?? {}) }
+}
+
+export async function loadState(root) {
+  return (
+    (await readJson(statePath(root), null)) ?? {
+      activeTask: null,
+      taskSeq: 0,
+      lastCommit: null,
+      warnings: [],
+    }
+  )
+}
+
+export async function saveState(root, state) {
+  await writeJson(statePath(root), state)
+  return state
+}
+
+export const PROJECT_STUB = (title) => `# ${title}
+
+> PowerDSH 维护的项目文档。人写目标与背景；PowerDSH 在每个任务结束时追加"任务记录"。
+> 说明文档见同目录 \`README.md\`。
+
+## 目标
+
+（待填写）
+
+## 当前状态
+
+- 尚未开始任何任务。
+
+## 任务记录
+
+`
+
+export const README_STUB = (title) => `# ${title}
+
+（这个仓库的说明文档。PowerDSH 在首次授权时创建，可自由改写。）
+
+## 这是什么
+
+## 怎么开始
+
+`

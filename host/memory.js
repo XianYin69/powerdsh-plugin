@@ -1,0 +1,388 @@
+/** Memory store: append-only journal, distilled markdown nodes, derived index, retrieval. */
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import {
+  MEMORY_BRANCH,
+  commitPathsToBranch,
+  estimateTokens,
+  exists,
+  git,
+  indexDir,
+  journalDir,
+  loadState,
+  mergeBranchInto,
+  nodesDir,
+  nowIso,
+  pdshDir,
+  readJson,
+  revParse,
+  saveState,
+  sha1,
+  slug,
+  tagCommit,
+  tasksDir,
+  writeJson,
+  writeText,
+} from './core.js'
+
+const oneLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim()
+
+// ------------------------------------------------------------------ journal
+
+export function journalPathFor(root, taskId) {
+  return path.join(journalDir(root), `${nowIso().slice(0, 10)}-${taskId}.md`)
+}
+
+export async function appendJournal(root, taskId, text) {
+  const file = journalPathFor(root, taskId)
+  const head = (await exists(file)) ? '' : `# Journal ${taskId}\n\n`
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  await fs.appendFile(file, `${head}${text.trim()}\n\n`, 'utf8')
+  return file
+}
+
+async function deleteJournal(root, taskId) {
+  const removed = []
+  const dir = journalDir(root)
+  for (const entry of await fs.readdir(dir).catch(() => [])) {
+    if (!entry.endsWith(`-${taskId}.md`)) continue
+    await fs.rm(path.join(dir, entry), { force: true })
+    removed.push(entry)
+  }
+  return removed
+}
+
+// -------------------------------------------------------------------- nodes
+
+export function parseNodeFile(text) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text)
+  if (!match) return { meta: {}, body: text }
+  const meta = {}
+  for (const line of match[1].split(/\r?\n/)) {
+    const at = line.indexOf(':')
+    if (at <= 0) continue
+    meta[line.slice(0, at).trim()] = line.slice(at + 1).trim()
+  }
+  return { meta, body: match[2] }
+}
+
+export async function writeNode(root, node, taskId) {
+  const created = node.created ?? nowIso()
+  const id = node.id ?? `${created.slice(0, 10)}-${slug(node.title, 32)}`
+  const title = oneLine(node.title) || id
+  const summary = oneLine(node.summary)
+  const tags = (node.tags ?? []).map(oneLine).filter(Boolean)
+  const front = [
+    '---',
+    `id: ${id}`,
+    `title: ${title}`,
+    `summary: ${summary}`,
+    `tags: ${tags.join(', ')}`,
+    `task: ${taskId}`,
+    `created: ${created}`,
+    '---',
+  ].join('\n')
+  const body = `${front}\n\n# ${title}\n\n${summary ? `${summary}\n\n` : ''}${String(node.body ?? '').trim()}\n`
+  const file = path.join(nodesDir(root), `${id}.md`)
+  await writeText(file, body)
+  const entry = { id, title, summary, tags, task: taskId, created, file: `.pdsh/nodes/${id}.md`, hash: sha1(body) }
+  await writeJson(path.join(indexDir(root), 'nodes', `${id}.json`), entry)
+  return entry
+}
+
+export async function loadIndex(root) {
+  const dir = path.join(indexDir(root), 'nodes')
+  const entries = []
+  for (const name of await fs.readdir(dir).catch(() => [])) {
+    if (!name.endsWith('.json')) continue
+    const entry = await readJson(path.join(dir, name), null)
+    if (entry?.id) entries.push(entry)
+  }
+  entries.sort((a, b) => (b.created ?? '').localeCompare(a.created ?? '') || String(a.id).localeCompare(String(b.id)))
+  return entries
+}
+
+/** Rebuild the derived index from the markdown truth. Returns a health report. */
+export async function buildIndex(root, { force = false } = {}) {
+  const dir = nodesDir(root)
+  await fs.mkdir(path.join(indexDir(root), 'nodes'), { recursive: true })
+  const files = (await fs.readdir(dir).catch(() => [])).filter((f) => f.endsWith('.md'))
+  const seen = new Set()
+  let written = 0
+  let unchanged = 0
+  for (const name of files) {
+    const file = path.join(dir, name)
+    const text = await fs.readFile(file, 'utf8')
+    const { meta } = parseNodeFile(text)
+    const id = meta.id ?? name.replace(/\.md$/, '')
+    seen.add(id)
+    const hash = sha1(text)
+    const target = path.join(indexDir(root), 'nodes', `${id}.json`)
+    const previous = await readJson(target, null)
+    if (!force && previous?.hash === hash) {
+      unchanged += 1
+      continue
+    }
+    await writeJson(target, {
+      id,
+      title: meta.title ?? id,
+      summary: meta.summary ?? '',
+      tags: meta.tags ? meta.tags.split(',').map((t) => t.trim()).filter(Boolean) : [],
+      task: meta.task ?? '',
+      created: meta.created ?? '',
+      file: `.pdsh/nodes/${name}`,
+      hash,
+    })
+    written += 1
+  }
+  let removed = 0
+  for (const name of await fs.readdir(path.join(indexDir(root), 'nodes')).catch(() => [])) {
+    if (!name.endsWith('.json')) continue
+    if (seen.has(name.replace(/\.json$/, ''))) continue
+    await fs.rm(path.join(indexDir(root), 'nodes', name), { force: true })
+    removed += 1
+  }
+  return {
+    ok: true,
+    markdown: files.length,
+    written,
+    unchanged,
+    removed,
+    stale: written + removed,
+    // After this run the index matches the markdown by construction.
+    consistent: true,
+  }
+}
+
+// ----------------------------------------------------------------- retrieval
+
+function tokenize(text) {
+  const s = String(text ?? '').toLowerCase()
+  const latin = s.match(/[a-z0-9_]{2,}/g) ?? []
+  const cjk = []
+  const runs = s.match(/[\u3400-\u9fff]+/g) ?? []
+  for (const run of runs) {
+    for (let i = 0; i < run.length - 1; i += 1) cjk.push(run.slice(i, i + 2))
+    if (run.length === 1) cjk.push(run)
+  }
+  return [...latin, ...cjk]
+}
+
+/** BM25 over title + summary + tags (the index is intentionally small). */
+export async function search(root, query, limit = 10) {
+  const entries = await loadIndex(root)
+  if (!entries.length) return []
+  const terms = [...new Set(tokenize(query))]
+  if (!terms.length) return entries.slice(0, limit).map((e) => ({ ...e, score: 0 }))
+  const docs = entries.map((e) => {
+    const title = tokenize(e.title)
+    const summary = tokenize(e.summary)
+    const tags = tokenize((e.tags ?? []).join(' '))
+    return { entry: e, title, summary, tags, length: title.length + summary.length + tags.length }
+  })
+  const avg = docs.reduce((sum, d) => sum + d.length, 0) / docs.length || 1
+  const k1 = 1.4
+  const b = 0.72
+  const scored = []
+  for (const doc of docs) {
+    let score = 0
+    for (const term of terms) {
+      const tf = (list, weight) => list.reduce((n, token) => n + (token === term ? weight : 0), 0)
+      const raw = tf(doc.title, 3) + tf(doc.summary, 1) + tf(doc.tags, 2)
+      if (!raw) continue
+      const df = docs.filter((d) => [...d.title, ...d.summary, ...d.tags].includes(term)).length || 1
+      const idf = Math.log(1 + (docs.length - df + 0.5) / (df + 0.5))
+      score += (idf * raw * (k1 + 1)) / (raw + k1 * (1 - b + (b * doc.length) / avg))
+    }
+    if (score > 0) scored.push({ ...doc.entry, score })
+  }
+  scored.sort((x, y) => y.score - x.score || String(y.created).localeCompare(String(x.created)))
+  return scored.slice(0, Math.max(1, Math.min(limit, 50)))
+}
+
+/**
+ * Stable retrieval directory for the system prompt.
+ *
+ * Distilled bodies stay on disk: the model gets a budgeted table of contents
+ * plus the instruction to call pdsh_memory_search / pdsh_memory_get, so recall
+ * is model-driven instead of a blind top-k dump.
+ */
+export async function injectText(root, capTokens) {
+  const entries = await loadIndex(root)
+  if (!entries.length) return ''
+  const lines = [
+    '## PowerDSH 项目记忆',
+    `本仓库已蒸馏 ${entries.length} 条历史任务记忆。不要凭印象回答历史问题——需要时先检索：`,
+    '- `pdsh_memory_search {query}` → 返回命中的 id + 摘要（标题/摘要/标签 BM25）',
+    '- `pdsh_memory_get {id}` → 取回该节点全文',
+    '',
+    '目录（近期在前，id · 标题 · 摘要）：',
+  ]
+  let used = estimateTokens(lines.join('\n'))
+  let shown = 0
+  for (const entry of entries) {
+    const line = `- [${entry.id}] ${entry.title} — ${entry.summary}${entry.tags?.length ? ` (${entry.tags.join(', ')})` : ''}`
+    const cost = estimateTokens(line) + 1
+    if (used + cost > capTokens) break
+    lines.push(line)
+    used += cost
+    shown += 1
+  }
+  if (!shown) return ''
+  if (shown < entries.length) {
+    lines.push(`（另有 ${entries.length - shown} 条未列出，检索可覆盖全部。）`)
+  }
+  return lines.join('\n')
+}
+
+export async function readNode(root, id) {
+  const entry = (await loadIndex(root)).find((e) => e.id === id)
+  if (!entry) return null
+  const file = path.join(root, entry.file)
+  const text = await fs.readFile(file, 'utf8').catch(() => null)
+  if (text === null) return null
+  return { ...entry, text, ...parseNodeFile(text) }
+}
+
+// -------------------------------------------------------------------- tasks
+
+export async function startTask(root, { goal, worktree = true }) {
+  const state = await loadState(root)
+  if (state.activeTask) {
+    return { ok: false, reason: 'a task is already active', task: state.activeTask }
+  }
+  const memoryTip = await revParse(root, `refs/heads/${MEMORY_BRANCH}`)
+  if (!memoryTip) return { ok: false, reason: `branch ${MEMORY_BRANCH} is missing; authorize the project first` }
+  const seq = Number(state.taskSeq ?? 0) + 1
+  const taskId = `task-${String(seq).padStart(3, '0')}`
+  // A single path component: `PowerDSH/task-001` would be an illegal ref while
+  // `refs/heads/PowerDSH` exists (D/F conflict), and a lowercase sibling of
+  // `PowerDSH` collides on case-insensitive filesystems.
+  const branch = `${MEMORY_BRANCH}-${taskId}`
+  let worktreePath = null
+  if (worktree) {
+    const parking = path.join(path.dirname(path.resolve(root)), '.pdsh-worktrees')
+    worktreePath = path.join(parking, `${path.basename(root)}-${taskId}`)
+    await fs.mkdir(parking, { recursive: true })
+    const branchTip = await revParse(root, `refs/heads/${branch}`)
+    if (!branchTip && !(await exists(path.join(worktreePath, '.git')))) {
+      const added = await git(root, 'worktree', 'add', '-b', branch, worktreePath, MEMORY_BRANCH)
+      if (!added.ok) {
+        return { ok: false, reason: added.stderr.trim() || added.stdout.trim() || 'git worktree add failed', worktreePath }
+      }
+    }
+  }
+  state.taskSeq = seq
+  state.activeTask = {
+    id: taskId,
+    goal: String(goal ?? '').trim(),
+    branch,
+    worktree: worktreePath,
+    baseCommit: memoryTip,
+    startedAt: nowIso(),
+  }
+  await saveState(root, state)
+  const journal = await appendJournal(root, taskId, `## 任务开始\n\n目标：${state.activeTask.goal || '（未填写）'}`)
+  return { ok: true, task: state.activeTask, journal: path.relative(root, journal) }
+}
+
+async function commitWorktreeCode(worktreePath, message) {
+  const status = await git(worktreePath, 'status', '--porcelain=v1')
+  if (!status.ok || !status.stdout.trim()) return { ok: true, changed: false }
+  const add = await git(worktreePath, 'add', '-A')
+  if (!add.ok) return { ok: false, reason: add.stderr.trim() }
+  const commit = await git(worktreePath, 'commit', '-m', message)
+  if (!commit.ok) return { ok: false, reason: commit.stderr.trim() }
+  const head = await revParse(worktreePath, 'HEAD')
+  return { ok: true, changed: true, commit: head }
+}
+
+export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true } = {}) {
+  const state = await loadState(root)
+  const task = state.activeTask
+  if (!task) return { ok: false, reason: 'no active task' }
+  const report = { ok: true, task: task.id, nodes: [], commits: {}, journalDeleted: [], tag: null, merge: null, warnings: [] }
+
+  // 1. distilled nodes (markdown truth + index entries)
+  for (const node of nodes) {
+    try {
+      report.nodes.push((await writeNode(root, node, task.id)).id)
+    } catch (error) {
+      report.warnings.push(`node write failed: ${error?.message ?? error}`)
+    }
+  }
+  if (!report.nodes.length) {
+    const fallbackTitle = task.goal || `Task ${task.id}`
+    const entry = await writeNode(
+      root,
+      { title: fallbackTitle, summary: summary || '（没有蒸馏节点，仅记录任务结论）', tags: ['auto'], body: summary },
+      task.id,
+    )
+    report.nodes.push(entry.id)
+    report.warnings.push('no nodes supplied; wrote a single fallback node')
+  }
+
+  // 2. task document
+  const taskDoc = path.join(tasksDir(root), `${task.id}.md`)
+  await writeText(
+    taskDoc,
+    `# ${task.id}\n\n- 目标：${task.goal || '（未填写）'}\n- 开始：${task.startedAt}\n- 结束：${nowIso()}\n- 分支：${task.branch}\n- 节点：${report.nodes.join(', ')}\n\n## 结论\n\n${summary || '（未填写）'}\n`,
+  )
+
+  // 3. append the conclusion, then delete the journal in the same commit
+  await appendJournal(root, task.id, `## 任务结束\n\n${summary || '（未填写）'}\n\n蒸馏节点：${report.nodes.join(', ')}`)
+  report.journalDeleted = await deleteJournal(root, task.id)
+
+  // 4. project document
+  const projectDoc = path.join(pdshDir(root), 'PROJECT.md')
+  const current = await fs.readFile(projectDoc, 'utf8').catch(() => '')
+  await writeText(
+    projectDoc,
+    `${current.replace(/\n*$/, '\n\n')}### ${nowIso().slice(0, 10)} · ${task.id} · ${task.goal || '（未填写）'}\n\n${summary || '（未填写）'}\n\n节点：${report.nodes.join(', ')}\n`,
+  )
+
+  // 5. code commit inside the task worktree (isolated branch)
+  if (commitWorktree && task.worktree) {
+    const code = await commitWorktreeCode(task.worktree, `pdsh(${task.id}): ${task.goal || 'task work'}`)
+    report.commits.code = code
+    if (!code.ok) report.warnings.push(`worktree commit failed: ${code.reason}`)
+  }
+
+  // 6. memory commit onto PowerDSH (never touches HEAD/index)
+  const memory = await commitPathsToBranch(
+    root,
+    MEMORY_BRANCH,
+    ['.pdsh'],
+    `pdsh(${task.id}): distill memory\n\n${summary || task.goal || ''}`.trim(),
+  )
+  report.commits.memory = memory
+  if (!memory.ok) report.warnings.push(`memory commit failed: ${memory.reason}`)
+
+  // 7. merge the task branch back into PowerDSH
+  if (merge) {
+    const merged = await mergeBranchInto(
+      root,
+      MEMORY_BRANCH,
+      task.branch,
+      `pdsh: merge ${task.branch}`,
+    )
+    report.merge = merged
+    if (!merged.ok) report.warnings.push(`merge held: ${merged.reason}`)
+  }
+
+  // 8. tag the delivered commit
+  const tip = await revParse(root, `refs/heads/${MEMORY_BRANCH}`)
+  if (tip) {
+    const tagged = await tagCommit(root, `pdsh/task/${task.id}`, tip, `PowerDSH ${task.id}: ${task.goal || ''}`.trim())
+    report.tag = tagged.ok ? `pdsh/task/${task.id}` : null
+    if (!tagged.ok) report.warnings.push(`tag failed: ${tagged.reason}`)
+  }
+
+  state.activeTask = null
+  state.lastCommit = report.commits.memory?.commit ?? tip
+  state.warnings = [...(state.warnings ?? []), ...report.warnings].slice(-20)
+  await saveState(root, state)
+  await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh(${task.id}): close task state`)
+
+  return report
+}

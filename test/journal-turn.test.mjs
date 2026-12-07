@@ -1,0 +1,163 @@
+/**
+ * Dialogue journal: the conversation itself, recorded per turn.
+ *
+ * `renderTurn` is pure; `recordTurn` is the wiring (cursor + active task +
+ * append) and is driven here through a fake `Session` — the same shape the
+ * real one exposes (`seq`, `firstLiveSeq`, `snapshotEvents(from, to)`).
+ */
+import { after, describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+
+import { messageText, recordTurn, renderTurn } from '../host/surface.js'
+import { journalDir, saveState } from '../host/core.js'
+import { cleanupAll, listFiles, makeFakeSession, makeRepo, read } from './helpers.mjs'
+
+after(cleanupAll)
+
+const userEvent = (text, source) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text }], ...(source ? { source } : {}) } })
+const assistantEvent = (text) => ({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } })
+const toolEvent = (name) => ({ type: 'tool/call', data: { name } })
+const startEvent = (turn) => ({ type: 'turn/start', data: { turn } })
+
+
+describe('messageText', () => {
+  test('keeps text blocks, drops reasoning and tool blocks', () => {
+    const message = {
+      content: [
+        { type: 'text', text: '  第一段  ' },
+        { type: 'reasoning', text: '内心戏不要' },
+        { type: 'tool-call', id: 't1', name: 'Bash', arguments: '{}' },
+        { type: 'text', text: '' },
+        { type: 'text', text: '第二段' },
+      ],
+    }
+    assert.equal(messageText(message), '第一段\n第二段')
+    assert.equal(messageText({ content: [] }), '')
+    assert.equal(messageText(undefined), '')
+    assert.equal(messageText({ content: [{ type: 'reasoning', text: 'x' }] }), '')
+  })
+})
+
+describe('renderTurn', () => {
+  test('renders user and assistant text in order, under a turn header', () => {
+    const text = renderTurn({
+      turn: 3,
+      reason: 'completed',
+      at: '2026-12-07T12:00:00.000Z',
+      events: [startEvent(3), userEvent('帮我看下自测'), assistantEvent('自测 60 例全绿'), { type: 'turn/end', data: { turn: 3 } }],
+    })
+    assert.match(text, /^### 第 3 轮 · 2026-12-07T12:00:00\.000Z · completed\n/)
+    assert.match(text, /\*\*用户\*\*：/)
+    assert.match(text, /帮我看下自测/)
+    assert.match(text, /\*\*助手\*\*：/)
+    assert.match(text, /自测 60 例全绿/)
+    assert.ok(text.indexOf('帮我看下自测') < text.indexOf('自测 60 例全绿'), 'chronological order')
+    assert.ok(text.endsWith('\n'))
+  })
+
+  test('marks a plugin-generated continuation as such', () => {
+    const text = renderTurn({ turn: 1, events: [userEvent('[PowerDSH 自动续推 1/8] …', { kind: 'powerdsh' })] })
+    assert.match(text, /\*\*用户（自动续推）\*\*：/)
+    const human = renderTurn({ turn: 1, events: [userEvent('我自己打的')] })
+    assert.doesNotMatch(human, /自动续推/)
+    assert.match(human, /\*\*用户\*\*：/)
+  })
+
+  test('summarises tool names once, in first-use order, capped at 12', () => {
+    const events = [userEvent('跑一下'), ...Array.from({ length: 20 }, (_, i) => toolEvent(`tool${i}`)), toolEvent('tool0')]
+    const text = renderTurn({ turn: 1, events })
+    const line = text.split('\n').find((l) => l.startsWith('工具：'))
+    assert.ok(line)
+    const names = line.slice(3).split(', ')
+    assert.equal(names.length, 12)
+    assert.equal(names[0], 'tool0')
+    assert.equal(new Set(names).size, 12, 'no duplicate tool names')
+  })
+
+  test('nothing worth recording renders as an empty string', () => {
+    assert.equal(renderTurn({ turn: 1, events: [] }), '')
+    assert.equal(renderTurn({}), '')
+    assert.equal(renderTurn({ turn: 1, events: [startEvent(1), { type: 'tool/result', data: {} }] }), '')
+    // a message with only reasoning is not dialogue
+    assert.equal(
+      renderTurn({ turn: 1, events: [{ type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'x' }] } } }] }),
+      '',
+    )
+  })
+
+  test('a tool-only turn still records what ran', () => {
+    const text = renderTurn({ turn: 2, events: [startEvent(2), toolEvent('Bash')] })
+    assert.match(text, /### 第 2 轮/)
+    assert.match(text, /工具：Bash/)
+  })
+
+  test('truncates at maxChars and says so', () => {
+    const long = 'x'.repeat(5000)
+    const text = renderTurn({ turn: 1, events: [userEvent(long)], maxChars: 300 })
+    assert.ok(text.length < 400, `got ${text.length}`)
+    assert.match(text, /本轮记录截断，原文 \d+ 字符/)
+  })
+})
+
+describe('recordTurn', () => {
+  test('appends the turn to an ad-hoc journal and advances its cursor', async () => {
+    const { root } = await makeRepo()
+    const session = makeFakeSession([startEvent(1), userEvent('你好'), assistantEvent('收到')], { id: 's-adhoc' })
+    const result = await recordTurn(session, { turn: 1, reason: 'completed' }, root, { journalTurns: true })
+    assert.equal(result.ok, true)
+    assert.equal(result.task, 'ad-hoc')
+    const files = await listFiles(journalDir(root))
+    assert.equal(files.length, 1)
+    assert.match(files[0], /-ad-hoc\.md$/)
+    const text = await read(path.join(journalDir(root), files[0]))
+    assert.match(text, /# Journal ad-hoc/)
+    assert.match(text, /### 第 1 轮/)
+    assert.match(text, /你好/)
+    assert.match(text, /收到/)
+    assert.deepEqual(session.calls, [[0, session.seq]], 'read the log from the first live event to the tip')
+  })
+
+  test('the same turn is never written twice', async () => {
+    const { root } = await makeRepo()
+    const session = makeFakeSession([startEvent(1), userEvent('一次')], { id: 's-once' })
+    assert.equal((await recordTurn(session, { turn: 1 }, root, {})).ok, true)
+    // cursor is now at the tip, so a replayed event renders nothing
+    const again = await recordTurn(session, { turn: 1 }, root, {})
+    assert.equal(again.ok, false)
+    assert.equal(again.reason, 'empty-turn')
+    const files = await listFiles(journalDir(root))
+    const text = await read(path.join(journalDir(root), files[0]))
+    assert.equal(text.match(/一次/g).length, 1)
+  })
+
+  test('an active task owns the journal file', async () => {
+    const { root } = await makeRepo()
+    await fs.mkdir(path.join(root, '.pdsh'), { recursive: true })
+    await saveState(root, { activeTask: { id: 'task-004', goal: 'g', branch: 'PowerDSH-task-004' }, taskSeq: 4, lastCommit: null, warnings: [] })
+    const session = makeFakeSession([startEvent(2), userEvent('任务里的对话')], { id: 's-task' })
+    const result = await recordTurn(session, { turn: 2 }, root, {})
+    assert.equal(result.ok, true)
+    assert.equal(result.task, 'task-004')
+    assert.match(result.file, /-task-004\.md$/)
+  })
+
+  test('the switch, a missing session and a broken log all fail quiet', async () => {
+    const { root } = await makeRepo()
+    const off = await recordTurn(makeFakeSession([]), { turn: 1 }, root, { journalTurns: false })
+    assert.deepEqual(off, { ok: false, reason: 'disabled' })
+    assert.deepEqual(await recordTurn(undefined, { turn: 1 }, root, {}), { ok: false, reason: 'no-session-or-root' })
+    assert.deepEqual(await recordTurn(makeFakeSession([], { id: 's2' }), { turn: 1 }, undefined, {}), {
+      ok: false,
+      reason: 'no-session-or-root',
+    })
+    // a session without snapshotEvents is not fatal
+    const bare = { id: 's3', seq: 5 }
+    const result = await recordTurn(bare, { turn: 1 }, root, {})
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'empty-turn')
+    // nothing was written by any of the above
+    assert.deepEqual(await listFiles(journalDir(root)), [])
+  })
+})

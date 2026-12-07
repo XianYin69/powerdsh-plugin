@@ -1,0 +1,188 @@
+/**
+ * Wiring: `wire()` under a fake Cordis ctx.
+ *
+ * This is the part no pure function covers — which service gets injected, what
+ * the `session/event` listener does with a real turn, and whether the turn
+ * actually reaches a journal file on disk. A real git repo + a fake Session is
+ * enough; no DSH process is involved.
+ */
+import { after, describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+
+import { wire } from '../host/surface.js'
+import { authorizeProject } from '../host/project.js'
+import { journalDir } from '../host/core.js'
+import { branchTip, cleanupAll, eventually, isolateHome, listFiles, makeFakeSession, makeRepo, read } from './helpers.mjs'
+
+after(cleanupAll)
+
+/**
+ * The smallest ctx that satisfies wire(): every `inject` group gets the same
+ * child, and the child records what the plugin registers on it.
+ */
+function fakeHost({ root, session }) {
+  const recorded = { listeners: {}, tools: [], definitions: [], routes: [], sections: [], effects: 0 }
+  const agent = { session, ctx: { inject: () => () => {}, effect: () => () => {} } }
+  const child = {
+    effect(fn) {
+      recorded.effects += 1
+      const dispose = fn()
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    on(event, handler) {
+      recorded.listeners[event] = handler
+      return () => {}
+    },
+    get(name) {
+      return child[name]
+    },
+    webServer: {
+      register(route) {
+        recorded.routes.push(route)
+        return () => {}
+      },
+    },
+    systemPrompt: {
+      section(section) {
+        recorded.sections.push(section)
+        return () => {}
+      },
+    },
+    tools: {
+      register(definition) {
+        recorded.tools.push(definition.name)
+        recorded.definitions.push(definition)
+        return () => {}
+      },
+    },
+    agents: {
+      list: () => [agent],
+      get: () => agent,
+    },
+    workingDirectory: {
+      get: () => root,
+      set: async () => {},
+    },
+    workspaceRegistry: {
+      list: () => [{ path: root, sessionIds: [session.id] }],
+    },
+    tokenMeter: {
+      contextPressure: () => ({ pressureTokens: 1000, contextWindow: 100000 }),
+    },
+  }
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    effect(fn) {
+      const dispose = fn()
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    on(event, handler) {
+      recorded.listeners[event] = handler
+      return () => {}
+    },
+    inject(_names, fn) {
+      fn(child)
+      return () => {}
+    },
+    get: () => undefined,
+  }
+  return { ctx, recorded, agent }
+}
+
+async function wiredProject({ name = 'wiring', withTask = false } = {}) {
+  await isolateHome()
+  const { root } = await makeRepo({ name })
+  await authorizeProject(root)
+  if (withTask) {
+    await fs.mkdir(path.join(root, '.pdsh'), { recursive: true })
+    await fs.writeFile(
+      path.join(root, '.pdsh', 'state.json'),
+      JSON.stringify({ activeTask: { id: 'task-009', goal: 'g', branch: 'PowerDSH-task-009' }, taskSeq: 9, lastCommit: null, warnings: [] }),
+      'utf8',
+    )
+  }
+  const session = makeFakeSession([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '把自测补上' }] } },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '补了 11 例' }] } } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ], { id: `ses-${name}` })
+  const { ctx, recorded } = fakeHost({ root, session })
+  wire(ctx, {})
+  return { root, session, recorded }
+}
+
+describe('wire()', () => {
+  test('registers the HTTP route, the policy sections and all nine tools', async () => {
+    const { recorded } = await wiredProject()
+    assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
+    assert.equal(recorded.routes[0].kind, 'exact')
+    const sections = recorded.sections.map((section) => section.name).sort()
+    assert.deepEqual(sections, ['powerdsh:orchestration', 'powerdsh:user-first'])
+    assert.equal(recorded.tools.length, 9)
+    for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_fanout', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note']) {
+      assert.ok(recorded.tools.includes(name), `${name} registered`)
+    }
+    assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')
+    assert.equal(typeof recorded.listeners['agent/created'], 'function')
+  })
+
+  test('memory is written in the user language (Chinese), and the prompts say so', async () => {
+    const { recorded } = await wiredProject()
+    const done = recorded.definitions.find((definition) => definition.name === 'pdsh_task_done')
+    assert.ok(done, 'pdsh_task_done is registered')
+    assert.match(done.description, /中文/, 'the distill tool must ask for Chinese nodes')
+    const note = recorded.definitions.find((definition) => definition.name === 'pdsh_journal_note')
+    assert.match(note.description, /中文/)
+
+    const policy = recorded.sections.find((section) => section.name === 'powerdsh:orchestration')
+    assert.match(policy.text, /写入类产物一律用中文/)
+    // and the section really is an instruction the model reads, not a comment
+    assert.ok(policy.text.includes('pdsh_task_done'))
+  })
+
+  test('a finished turn lands in the journal of the project', async () => {
+    const { root, session, recorded } = await wiredProject({ name: 'wiring-journal' })
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+
+    const seen = await eventually(async () => (await listFiles(journalDir(root))).length > 0)
+    assert.ok(seen, 'a journal file appears after turn/end')
+    const files = await listFiles(journalDir(root))
+    assert.equal(files.length, 1)
+    const text = await read(path.join(journalDir(root), files[0]))
+    assert.match(text, /### 第 1 轮 · .* · completed/)
+    assert.match(text, /\*\*用户\*\*：/)
+    assert.match(text, /把自测补上/)
+    assert.match(text, /\*\*助手\*\*：/)
+    assert.match(text, /补了 11 例/)
+  })
+
+  test('the active task owns the file, and the turn is snapshotted to PowerDSH', async () => {
+    const { root, session, recorded } = await wiredProject({ name: 'wiring-task', withTask: true })
+    const base = await branchTip(root, 'PowerDSH')
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+
+    const seen = await eventually(async () => (await listFiles(journalDir(root))).some((name) => name.endsWith('-task-009.md')))
+    assert.ok(seen, 'journal goes to the active task')
+    const files = await listFiles(journalDir(root))
+    assert.ok(files.some((name) => name.endsWith('-task-009.md')))
+
+    // autoCommit is on by default: the turn also lands on the memory branch
+    const tip = await eventually(async () => {
+      const tip = await branchTip(root, 'PowerDSH')
+      return tip && tip !== base ? tip : false
+    })
+    assert.ok(tip, 'the memory branch advanced')
+    assert.match(await read(path.join(journalDir(root), files.find((n) => n.endsWith('-task-009.md')))), /把自测补上/)
+  })
+
+  test('an event that is not turn/end is ignored', async () => {
+    const { root, recorded, session } = await wiredProject({ name: 'wiring-ignore' })
+    recorded.listeners['session/event'](session, { type: 'step/end', seq: 2, data: { turn: 1, step: 1 } })
+    // give the fire-and-forget handler a chance to (incorrectly) run
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.deepEqual(await listFiles(journalDir(root)), [])
+  })
+})

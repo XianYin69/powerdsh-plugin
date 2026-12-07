@@ -24,13 +24,19 @@ export const DEFAULT_CONFIG = {
   // memory directory in every child context is the main avoidable cost.
   injectInSubagents: false,
   orchestrate: true,
-  // Auto-continue: after a clean turn ends with an open task, wake the agent
-  // again with a compact directive. OFF by default: host-side appends into a
-  // live session are refused in this composition ("cannot append outside a
-  // SessionStore"), so delivery needs the client input path or a fresh context.
-  autoContinue: false,
+  // Auto-continue: after a clean turn ends with an open task, queue one compact
+  // directive. Host-side appends are refused in this composition ("cannot
+  // append outside a SessionStore"), so an open page delivers it through the
+  // composer's own input actions. The page only delivers while the composer is
+  // empty and idle, so this cannot overwrite text being typed.
+  autoContinue: true,
   autoContinueMaxRounds: 8,
   autoContinueDelayMs: 2500,
+  // Record each finished turn of the dialogue into the task journal: the raw
+  // material distillation works from. Deleted together with the journal when
+  // the task closes, so it never outlives the session that produced it.
+  journalTurns: true,
+  journalTurnMaxChars: 4000,
   // Inject the "user-first, think, verify, search" working policy into every
   // session of this profile.
   universalPrompt: true,

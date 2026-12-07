@@ -2,6 +2,29 @@
  * PowerDSH web client: right-sidebar memory board, composer toggle, dock status,
  * settings section. Only theme tokens and the plugin's own HTTP surface are used.
  */
+
+/**
+ * Stay off the composer unless it is empty AND idle.
+ *
+ * This is the one safety property of auto-continue on the client side: a
+ * queued directive must never overwrite text the user is typing. Kept at module
+ * scope (not inside the component) so the test harness can load this exact file
+ * in a stub window and call it directly — the client half has no other way to
+ * be covered without a browser.
+ *
+ * Anything unreadable counts as busy (fail-safe).
+ */
+function pdshComposerBusy(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return true
+  // The real InputState always carries a phase; without one we are looking at
+  // something else, so stay off the composer instead of guessing.
+  if (typeof state.phase !== 'string') return true
+  if (state.attachmentIds != null && !Array.isArray(state.attachmentIds)) return true
+  var draft = typeof state.draft === 'string' ? state.draft : ''
+  var attachments = Array.isArray(state.attachmentIds) ? state.attachmentIds.length : 0
+  return draft.trim() !== '' || attachments > 0 || state.phase !== 'plain'
+}
+
 window.__ModuleLoader__.load({
   id: 'powerdsh',
   factory(require) {
@@ -9,112 +32,120 @@ window.__ModuleLoader__.load({
     var h = React.createElement
     var NS = 'powerdsh'
 
+    // The framework's LocaleDict is a FLAT `Record<string, string>`: translate()
+    // looks the key up directly in the namespace dict, then in `common`, and
+    // finally shows the key itself. Nested objects therefore resolve to nothing
+    // (every label renders as its raw key), which is why these are dot-keyed.
     var zh = {
-      tab: { title: 'PowerDSH 记忆' },
-      toggle: {
-        on: 'PowerDSH 已开',
-        off: 'PowerDSH 已关',
-        hint: '开关本项目记忆的检索注入与每轮快照',
-      },
-      board: {
-        title: '记忆看板',
-        search: '检索记忆…',
-        empty: '还没有记忆节点。跑完一个任务后会自动生成。',
-        reindex: '重建索引',
-        save: '保存',
-        saved: '已保存',
-        nodes: '节点',
-        project: '项目',
-        noProject: '尚未绑定任何项目。到「设置 → PowerDSH」指定项目根目录。',
-        detail: '节点详情',
-        back: '返回列表',
-        health: '索引健康',
-        healthOk: '一致',
-        healthBad: '不一致',
-      },
-      settings: {
-        title: 'PowerDSH',
-        root: '项目根目录',
-        rootHint: '必须是 git 仓库根。授权后会在该目录写入 .pdsh/ 并创建 PowerDSH 分支。',
-        authorize: '授权为项目',
-        autoCommit: '每轮结束自动提交到 PowerDSH',
-        inject: '注入记忆目录到系统上下文',
-        subagents: '子智能体也注入记忆',
-        subagentsHint: '默认关闭：每一片的提示词已经足够窄，给子智能体再注入整份记忆目录是纯浪费。',
-        cap: '注入上限（tokens）',
-        autoContinue: '自动续推对话',
-        autoContinueHint: '干净结束的一轮之后，如果任务还没收尾，就用一条紧凑指令把 agent 唤醒继续（受轮数上限约束）。',
-        maxRounds: '单任务续推上限（轮）',
-        projects: '已授权项目',
-        ok: '已授权',
-        refused: '被拒绝',
-      },
-      dock: {
-        noProject: '未绑定项目',
-        active: '任务进行中',
-        idle: '空闲',
-        off: '已关',
-        open: '看板',
-      },
-      common: { refresh: '刷新', running: '处理中…' },
+      'tab.title': 'PowerDSH 记忆',
+      'toggle.on': 'PowerDSH 已开',
+      'toggle.off': 'PowerDSH 已关',
+      'toggle.hint': '开关本项目记忆的检索注入与每轮快照',
+      'board.title': '记忆看板',
+      'board.search': '检索记忆…',
+      'board.empty': '还没有记忆节点。跑完一个任务后会自动生成。',
+      'board.reindex': '重建索引',
+      'board.refresh': '刷新',
+      'board.save': '保存',
+      'board.saved': '已保存',
+      'board.nodes': '节点',
+      'board.project': '项目',
+      'board.noProject': '尚未绑定任何项目。到「设置 → PowerDSH」指定项目根目录。',
+      'board.detail': '节点详情',
+      'board.back': '返回列表',
+      'board.health': '索引健康',
+      'board.healthOk': '一致',
+      'board.healthBad': '不一致',
+      'settings.title': 'PowerDSH',
+      'settings.root': '项目根目录',
+      'settings.rootHint': '必须是 git 仓库根。授权后会在该目录写入 .pdsh/ 并创建 PowerDSH 分支。',
+      'settings.authorize': '授权为项目',
+      'settings.autoCommit': '每轮结束自动提交到 PowerDSH',
+      'settings.inject': '注入记忆目录到系统上下文',
+      'settings.subagents': '子智能体也注入记忆',
+      'settings.subagentsHint': '默认关闭：每一片的提示词已经足够窄，给子智能体再注入整份记忆目录是纯浪费。',
+      'settings.journal': '记录每轮对话原文',
+      'settings.journalHint': '默认开启：每轮结束把这一轮的用户/助手正文追加到任务流水，任务收尾时随流水一起删除。',
+      'settings.cap': '注入上限（tokens）',
+      'settings.autoContinue': '自动续推对话',
+      'settings.autoContinueHint': '干净结束的一轮之后，如果任务还没收尾，就用一条紧凑指令把 agent 唤醒继续（受轮数上限约束）。',
+      'settings.maxRounds': '单任务续推上限（轮）',
+      'settings.projects': '已授权项目',
+      'settings.ok': '已授权',
+      'settings.refused': '被拒绝',
+      'settings.running': '处理中…',
+      'dock.noProject': '未绑定项目',
+      'dock.active': '任务进行中',
+      'dock.idle': '空闲',
+      'dock.off': '已关',
+      'dock.open': '看板',
+      'dock.changed': '{n} 个改动',
+      'dock.rounds': '续推 {n}',
     }
     var en = {
-      tab: { title: 'PowerDSH memory' },
-      toggle: {
-        on: 'PowerDSH on',
-        off: 'PowerDSH off',
-        hint: 'Toggle memory retrieval and turn snapshots for this project',
-      },
-      board: {
-        title: 'Memory board',
-        search: 'Search memory…',
-        empty: 'No memory nodes yet. They appear after a task finishes.',
-        reindex: 'Rebuild index',
-        save: 'Save',
-        saved: 'Saved',
-        nodes: 'Nodes',
-        project: 'Project',
-        noProject: 'No project yet. Pick a root in Settings → PowerDSH.',
-        detail: 'Node detail',
-        back: 'Back to list',
-        health: 'Index health',
-        healthOk: 'consistent',
-        healthBad: 'inconsistent',
-      },
-      settings: {
-        title: 'PowerDSH',
-        root: 'Project root',
-        rootHint: 'Must be a git repository root. Authorizing writes .pdsh/ there and creates the PowerDSH branch.',
-        authorize: 'Authorize project',
-        autoCommit: 'Commit to PowerDSH at the end of each turn',
-        inject: 'Inject the memory directory into the system context',
-        subagents: 'Inject memory into subagents too',
-        subagentsHint: 'Off by default: a slice prompt is already narrow, so handing every child the whole memory directory is pure waste.',
-        cap: 'Injection cap (tokens)',
-        autoContinue: 'Auto-continue the conversation',
-        autoContinueHint: 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
-        maxRounds: 'Auto-continue rounds per task',
-        projects: 'Authorized projects',
-        ok: 'Authorized',
-        refused: 'Refused',
-      },
-      dock: {
-        noProject: 'No project',
-        active: 'Task running',
-        idle: 'Idle',
-        off: 'off',
-        open: 'Board',
-      },
-      common: { refresh: 'Refresh', running: 'Working…' },
+      'tab.title': 'PowerDSH memory',
+      'toggle.on': 'PowerDSH on',
+      'toggle.off': 'PowerDSH off',
+      'toggle.hint': 'Toggle memory retrieval and turn snapshots for this project',
+      'board.title': 'Memory board',
+      'board.search': 'Search memory…',
+      'board.empty': 'No memory nodes yet. They appear after a task finishes.',
+      'board.reindex': 'Rebuild index',
+      'board.refresh': 'Refresh',
+      'board.save': 'Save',
+      'board.saved': 'Saved',
+      'board.nodes': 'Nodes',
+      'board.project': 'Project',
+      'board.noProject': 'No project yet. Pick a root in Settings → PowerDSH.',
+      'board.detail': 'Node detail',
+      'board.back': 'Back to list',
+      'board.health': 'Index health',
+      'board.healthOk': 'consistent',
+      'board.healthBad': 'inconsistent',
+      'settings.title': 'PowerDSH',
+      'settings.root': 'Project root',
+      'settings.rootHint': 'Must be a git repository root. Authorizing writes .pdsh/ there and creates the PowerDSH branch.',
+      'settings.authorize': 'Authorize project',
+      'settings.autoCommit': 'Commit to PowerDSH at the end of each turn',
+      'settings.inject': 'Inject the memory directory into the system context',
+      'settings.subagents': 'Inject memory into subagents too',
+      'settings.subagentsHint': 'Off by default: a slice prompt is already narrow, so handing every child the whole memory directory is pure waste.',
+      'settings.journal': 'Record each turn of the dialogue',
+      'settings.journalHint': 'On by default: every finished turn appends its user/assistant text to the task journal, which is deleted when the task closes.',
+      'settings.cap': 'Injection cap (tokens)',
+      'settings.autoContinue': 'Auto-continue the conversation',
+      'settings.autoContinueHint': 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
+      'settings.maxRounds': 'Auto-continue rounds per task',
+      'settings.projects': 'Authorized projects',
+      'settings.ok': 'Authorized',
+      'settings.refused': 'Refused',
+      'settings.running': 'Working…',
+      'dock.noProject': 'No project',
+      'dock.active': 'Task running',
+      'dock.idle': 'Idle',
+      'dock.off': 'off',
+      'dock.open': 'Board',
+      'dock.changed': '{n} changed',
+      'dock.rounds': 'continued {n}',
     }
 
-    var t = function (key) {
-      var value = key.split('.').reduce(function (acc, part) {
-        return acc && acc[part] !== undefined ? acc[part] : undefined
-      }, zh)
-      return value !== undefined ? value : key
+    /**
+     * Same contract as the framework's translate(): flat key, `{param}`
+     * interpolation, and the key itself when nothing matches. Used until
+     * ctx.locale.bind() lands, and by the node test harness.
+     */
+    function translateDot(dict, key, params) {
+      var template = dict && Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : undefined
+      if (template === undefined || template === null) return key
+      if (!params) return template
+      return String(template).replace(/\{(\w+)\}/g, function (match, name) {
+        return Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match
+      })
     }
 
+    var t = function (key, params) {
+      return translateDot(zh, key, params)
+    }
     var C = {
       bg: 'var(--dsw-alias-bg-base, #ffffff)',
       layer: 'var(--dsw-alias-bg-layer-1, #f6f7f9)',
@@ -319,9 +350,11 @@ window.__ModuleLoader__.load({
         }, 'powerdsh: dictionaries')
         if (ctx.locale && typeof ctx.locale.bind === 'function') {
           var bound = ctx.locale.bind(NS)
-          t = function (key) {
-            var value = bound(key)
-            return value === undefined || value === null ? key : value
+          t = function (key, params) {
+            var value = bound(key, params)
+            // The framework returns the key itself when a key is unknown.
+            if (value === undefined || value === null || value === key) return translateDot(zh, key, params)
+            return value
           }
         }
 
@@ -447,7 +480,7 @@ window.__ModuleLoader__.load({
 
           function reindex() {
             if (!root) return
-            setNotice(t('common.running'))
+            setNotice(t('settings.running'))
             apiPost('memory.reindex', { root: root, force: false }).then(function (report) {
               setHealth(report)
               setNotice('')
@@ -539,7 +572,7 @@ window.__ModuleLoader__.load({
                 load(value)
               }, { placeholder: t('board.search'), width: 150 }),
               button(t('board.reindex'), reindex),
-              button(t('common.refresh'), function () {
+              button(t('board.refresh'), function () {
                 load(query)
               }),
             ),
@@ -629,7 +662,7 @@ window.__ModuleLoader__.load({
             }),
             h('span', { style: { color: C.text } }, basename(root)),
             h('span', null, '· ' + (enabled ? (active ? t('dock.active') + ': ' + (active.goal || active.id) : t('dock.idle')) : t('dock.off'))),
-            h('span', null, '· ' + (git.branch || 'detached') + (dirty ? ' · ' + dirty + ' changed' : '')),
+            h('span', null, '· ' + (git.branch || 'detached') + (dirty ? ' · ' + t('dock.changed', { n: dirty }) : '')),
             pressure
               ? h(
                   'span',
@@ -640,7 +673,7 @@ window.__ModuleLoader__.load({
                   h('span', null, pct + '%'),
                 )
               : null,
-            rounds ? h('span', null, '· 续推 ' + rounds) : null,
+            rounds ? h('span', null, '· ' + t('dock.rounds', { n: rounds })) : null,
             h('span', { style: { flex: 1 } }),
             button(t('dock.open'), function () {
               openBoard(sessionId)
@@ -745,6 +778,10 @@ window.__ModuleLoader__.load({
             if (data.warnings && data.warnings.length) rows.push(kv('告警', data.warnings.join('; ')))
           } else if (name === 'pdsh_fanout') {
             rows.push(kv('分片', (data.slices || []).map(function (slice) { return slice.label }).join(' · ')), kv('提示词≈', (data.estimatedPromptTokens || 0) + ' tok'))
+          } else if (name === 'pdsh_memory_get') {
+            rows.push(kv('节点', (data.id || '—') + (data.title ? ' · ' + data.title : '')))
+            rows.push(kv('正文', String(data.body || '').length + ' 字符'))
+            if (data.task) rows.push(kv('任务', data.task))
           } else if (name === 'pdsh_memory_search') {
             rows.push(kv('命中', (data.hits || []).length + ' 条'))
             ;(data.hits || []).slice(0, 3).forEach(function (hit) {
@@ -767,37 +804,73 @@ window.__ModuleLoader__.load({
         function ContinuationRunner(props) {
           var sessionId = props && props.sessionId
           var actions = props && props.inputActions
-          var busyRef = React.useRef(false)
+          var useInput = props && props.useInput
+          // Fail-safe gate: deliver only while the composer is empty AND idle.
+          // Anything unreadable counts as busy — a continuation directive must
+          // never overwrite text the user is typing.
+          var busy = true
+          if (typeof useInput === 'function') {
+            try {
+              busy = useInput(pdshComposerBusy)
+            } catch (error) {
+              busy = true
+            }
+          }
+          var busyRef = React.useRef(busy)
+          var warnedRef = React.useRef(false)
+          React.useEffect(function () {
+            busyRef.current = busy
+          }, [busy])
           React.useEffect(function () {
             if (!sessionId) return undefined
             var disposed = false
+            var inflight = false
+            function release() {
+              inflight = false
+            }
             var timer = setInterval(function () {
-              if (busyRef.current || disposed) return
+              if (disposed || inflight) return
+              if (busyRef.current) return // user is editing: wait, do not steal the draft
+              inflight = true
               apiGet('state', { session: sessionId })
                 .then(function (payload) {
-                  if (disposed || busyRef.current) return
+                  if (disposed) return release()
                   var next = payload && payload.continue
-                  if (!next || !next.text) return
-                  busyRef.current = true
+                  if (!next || !next.text) return release()
+                  if (busyRef.current) return release() // typed while the fetch was in flight
+                  var canDraft = actions && typeof actions.setDraft === 'function'
+                  var canSubmit = actions && typeof actions.submit === 'function'
+                  if (!canDraft || !canSubmit) {
+                    // Keep the directive queued: it expires on its own, and a
+                    // later tick may still find the input actions mounted.
+                    if (!warnedRef.current) {
+                      warnedRef.current = true
+                      try {
+                        console.warn('[powerdsh] 续推等待输入框接口（setDraft/submit）')
+                      } catch (error) {
+                        /* console unavailable */
+                      }
+                    }
+                    return release()
+                  }
                   try {
-                    if (actions && typeof actions.setDraft === 'function') actions.setDraft(next.text)
+                    actions.setDraft(next.text)
                   } catch (error) {
-                    /* draft path unavailable */
+                    return release()
                   }
                   setTimeout(function () {
+                    if (disposed) return release()
                     try {
-                      if (actions && typeof actions.submit === 'function') actions.submit()
+                      actions.submit()
                     } catch (error) {
-                      /* submit unavailable */
+                      return release()
                     }
                     apiPost('continue.ack', { session: sessionId })
                       .catch(function () {})
-                      .then(function () {
-                        busyRef.current = false
-                      })
+                      .then(release)
                   }, 150)
                 })
-                .catch(function () {})
+                .catch(release)
             }, 3000)
             return function () {
               disposed = true
@@ -840,7 +913,7 @@ window.__ModuleLoader__.load({
 
           function authorize() {
             if (!rootInput) return
-            setNotice(t('common.running'))
+            setNotice(t('settings.running'))
             apiPost('authorize', { root: rootInput }).then(function (result) {
               setNotice(result && result.ok ? t('settings.ok') : t('settings.refused') + ': ' + JSON.stringify(result.issues || result.reason || ''))
               load()
@@ -886,6 +959,9 @@ window.__ModuleLoader__.load({
                   row(t('settings.subagents'), toggle(Boolean(config.injectInSubagents), function (value) {
                     saveConfig({ injectInSubagents: value })
                   }), t('settings.subagentsHint')),
+                  row(t('settings.journal'), toggle(config.journalTurns !== false, function (value) {
+                    saveConfig({ journalTurns: value })
+                  }), t('settings.journalHint')),
                   row(
                     t('settings.cap'),
                     input(String(config.injectTokenCap || 2400), function (value) {
@@ -965,7 +1041,7 @@ window.__ModuleLoader__.load({
           )
         })
 
-        ;['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_fanout', 'pdsh_memory_search'].forEach(function (tool) {
+        ;['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_fanout', 'pdsh_memory_search', 'pdsh_memory_get'].forEach(function (tool) {
           ctx.slots.inject('tool.call.toolview', function () {
             return ctx.slots.register({ name: 'tool.call.toolview', key: tool, locale: NS }, PowerdshToolView)
           })

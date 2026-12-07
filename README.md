@@ -47,6 +47,10 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_fetch {url, save?}` / `pdsh_download {url, filename?}` | 用本机网络抓网页/接口取正文；下载到 `.pdsh/downloads/`（50MB 上限，路径锁在项目内） |
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
 
+### 记忆从哪来
+
+每轮结束把**这一轮的对话正文**追加到 `.pdsh/journal/<日期>-<任务>.md`：用户/助手文本保留，工具只记名字（去重、最多 12 个），推理块丢弃，单轮上限 `journalTurnMaxChars`（默认 4000 字符，超出截断并标注原文长度）。子智能体的会话不落盘——那是工作细节，不是项目记忆。任务收尾时流水与新节点在同一个提交里处理，流水随即删除。
+
 ### 界面（面向人）
 
 - 右侧栏 **记忆看板**：检索、看节点、编辑保存、重建索引、索引健康检查。
@@ -63,8 +67,10 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `injectInSubagents` | `false` | 子智能体也注入（默认不，省 token） |
 | `autoCommit` | `true` | 每轮结束快照到 `PowerDSH` |
 | `orchestrate` | `true` | 注入编排规则 |
-| `autoContinue` | `false` | 自动续推（默认关，见"已知限制"） |
+| `autoContinue` | `true` | 自动续推：任务未收尾时，干净结束一轮后排一条续推指令；页面**只在输入框为空且空闲**时投递 |
 | `autoContinueMaxRounds` | `8` | 自动续推轮次上限 |
+| `journalTurns` | `true` | 每轮结束把对话正文追加到任务流水（关掉就只留 `pdsh_journal_note` 的手写记录） |
+| `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
 | `fetchMaxChars` / `downloadMaxBytes` | 6000 / 50MB | 抓取与下载上限 |
 
 ## 自测
@@ -76,7 +82,7 @@ npm test          # node --test test/
 npm run test:watch
 ```
 
-覆盖：git plumbing（不碰 HEAD/索引）、冲突与已合并判定、节点/索引/BM25/注入预算、授权脚手架、任务全链路（worktree → 提交 → 合并 → 打标 → journal 删除）、`/pdsh/api` 全部动作与守卫（跨源 403、未知动作 404、入参 400/409）。
+覆盖：git plumbing（不碰 HEAD/索引）、冲突与已合并判定、节点/索引/BM25/注入预算、授权脚手架、任务全链路（worktree → 提交 → 合并 → 打标 → journal 删除）、`/pdsh/api` 全部动作与守卫（跨源 403、未知动作 404、入参 400/409）、续推闸门与指令正文（`continueDecision` / `continuationDirective`）、对话落盘（`messageText` / `renderTurn` / `recordTurn`：顺序、续推标注、工具去重与 12 个上限、截断、游标不重复写）、`wire()` 接线（假 ctx 触发真 `session/event` → 真仓库里出现 journal 文件 + PowerDSH 前进一个提交）、以及**客户端半边**：用 `node:vm` 在假 window 里加载真的 `client.js`，断言 5 个 slot 的 id/order、tab 类型与 guide、`pdshComposerBusy` 的放行矩阵。
 
 ## 目录
 
@@ -96,5 +102,5 @@ docs/DETAIL.md     功能说明与设计取舍
 - 只接受**仓库根**作为项目（子目录会明确拒绝，`not-repo-root`）。
 - 两个任务分支改同一处代码时合并会 `conflict: true` 并**保留原分支不动**，需要人工处理。
 - 索引是派生物，可随时从 markdown 重建；节点 id = 日期 + 标题 slug，同一天同标题会覆盖。
-- 自动续推在主机侧被拒（`cannot append outside a SessionStore`），只能由打开着的页面经 composer 投递，队列 2 分钟过期，所以默认关闭。
+- 自动续推仍需要**页面开着**：宿主无法往活会话追加消息（`cannot append outside a SessionStore`），指令由页面经 composer 同一条路提交。投递有守卫——输入框有草稿、有附件、或正在提交（`phase !== 'plain'`）时一律等待，绝不覆盖你正在打的字；队列 2 分钟过期，单任务上限 `autoContinueMaxRounds`（默认 8）轮。`client.js` 改动后要刷新页面才轮到新客户端。
 - `pdsh_fanout` 只产出提示词，真正的并发由 Harness 的 `subagent` 执行，深浅与模型策略留在框架侧。

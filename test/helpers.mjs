@@ -82,3 +82,34 @@ export async function treeFiles(root, ref) {
   const r = await git(root, 'ls-tree', '-r', '--name-only', '-z', ref)
   return r.ok ? r.stdout.split('\0').filter(Boolean) : []
 }
+
+/**
+ * A faithful stand-in for the Harness `Session`: events carry their seq, `seq`
+ * is the tip, and `snapshotEvents(from, to)` returns only the half-open window
+ * — which is what makes the journal cursor (and "never twice") testable.
+ */
+export function makeFakeSession(events, { id = 's1', firstLiveSeq = 0 } = {}) {
+  const log = events.map((event, seq) => ({ ...event, seq }))
+  const calls = []
+  return {
+    id,
+    calls,
+    header: { id },
+    firstLiveSeq,
+    seq: log.length,
+    snapshotEvents(from, to) {
+      calls.push([from, to])
+      return log.filter((event) => event.seq >= from && event.seq < to)
+    },
+  }
+}
+
+/** Wait (briefly) for a fire-and-forget host task to produce a side effect. */
+export async function eventually(check, { timeoutMs = 4000, stepMs = 50 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await check()) return true
+    await new Promise((resolve) => setTimeout(resolve, stepMs))
+  }
+  return false
+}

@@ -5,7 +5,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { authorizeProject, projectStatus } from '../host/project.js'
-import { MEMORY_BRANCH, git, revParse } from '../host/core.js'
+import { DEFAULT_CONFIG, MEMORY_BRANCH, git, revParse } from '../host/core.js'
 import { branchTip, cleanupAll, isolateHome, makeRepo, read, readJsonFile, tmpDir, treeFiles } from './helpers.mjs'
 
 let home
@@ -28,6 +28,13 @@ describe('authorizeProject', () => {
     assert.equal(config.enabled, true)
     assert.equal(config.injectEnabled, true)
     assert.ok(typeof config.injectTokenCap === 'number')
+    // the scaffolded file is the whole default set, not a hand-copied subset
+    for (const key of Object.keys(DEFAULT_CONFIG)) {
+      assert.ok(key in config, `scaffolded config is missing ${key}`)
+    }
+    assert.equal(config.autoContinue, DEFAULT_CONFIG.autoContinue)
+    assert.equal(config.autoContinue, true)
+    assert.ok(config.createdAt)
 
     assert.equal(await revParse(root, `refs/heads/${MEMORY_BRANCH}`) === head, false, 'branch moved past HEAD')
     const files = await treeFiles(root, MEMORY_BRANCH)

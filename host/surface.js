@@ -95,6 +95,7 @@ const ORCHESTRATION_POLICY = [
   '- `pdsh_project` 返回的 pressure.ratio > 0.65 时，先委派或先 `pdsh_task_done`，再继续。',
   '- 取记忆先 `pdsh_memory_search` 看摘要，确认要细节才 `pdsh_memory_get`（默认 4000 字符上限）。',
   '- 一轮能做完的小改动不要拆；拆片本身也要花 token。',
+  '- 写入类产物一律用中文：`pdsh_task_done` 的节点（标题/摘要/正文/标签）与 `pdsh_journal_note` 的流水都写中文，跟随用户语言；记忆是给人看的，不要写成英文。',
 ].join('\n')
 
 /**
@@ -185,6 +186,7 @@ export function createHandler(ctx, hooks) {
             status,
             session: sessionId ? { id: sessionId, enabled: isSessionActive(sessionId) } : null,
             inject: { ...injectDebug, cacheKeys: [...memoryCache.keys()] },
+            journal: { ...journalDebug },
             auto: {
               ...autoDebug,
               pending: autoTimers.size,
@@ -301,6 +303,7 @@ export function createHandler(ctx, hooks) {
             autoContinueMaxRounds:
               body.autoContinueMaxRounds != null ? Number(body.autoContinueMaxRounds) : current.autoContinueMaxRounds,
             injectTokenCap: body.injectTokenCap != null ? Number(body.injectTokenCap) : current.injectTokenCap,
+            journalTurns: body.journalTurns ?? current.journalTurns,
             updatedAt: nowIso(),
           }
           if (!Number.isFinite(next.injectTokenCap) || next.injectTokenCap < 200) next.injectTokenCap = current.injectTokenCap
@@ -431,7 +434,7 @@ export function createTools(ctx) {
     {
       name: 'pdsh_task_done',
       description:
-        '收尾活动的 PowerDSH 任务：把你给的蒸馏记忆节点（标题/摘要/标签/正文）落盘，同一个提交里删掉流水，追加 PROJECT.md，提交任务 worktree，打 pdsh/task/<id> tag 并把任务分支合回 PowerDSH。每个值得长期记住的事实写一个节点。',
+        '收尾活动的 PowerDSH 任务：把你给的蒸馏记忆节点（标题/摘要/标签/正文）落盘，同一个提交里删掉流水，追加 PROJECT.md，提交任务 worktree，打 pdsh/task/<id> tag 并把任务分支合回 PowerDSH。每个值得长期记住的事实写一个节点。节点一律用中文书写（标题/摘要/正文/标签），跟随用户语言。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -711,7 +714,7 @@ export function createTools(ctx) {
     },
     {
       name: 'pdsh_journal_note',
-      description: '往活动的 PowerDSH 任务流水追加一条持久记录（markdown）：决策、走过的死路、证据，供之后蒸馏成节点。',
+      description: '往活动的 PowerDSH 任务流水追加一条持久记录（markdown）：决策、走过的死路、证据，供之后蒸馏成节点。用中文写。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -850,7 +853,7 @@ async function buildUserMessage(text) {
   return message
 }
 
-function continuationDirective(task, root, rounds, maxRounds, pressure) {
+export function continuationDirective(task, root, rounds, maxRounds, pressure) {
   const lines = [
     `[PowerDSH 自动续推 ${rounds}/${maxRounds}] 任务 ${task.id} 仍在进行：「${task.goal || '（未填写目标）'}」`,
     `项目根：${root}　任务分支：${task.branch}`,
@@ -864,6 +867,24 @@ function continuationDirective(task, root, rounds, maxRounds, pressure) {
     pressure && pressure.ratio > 0.8 ? '注意：上下文已超 80%，优先收尾或委派，不要再读大文件。' : '',
   ]
   return lines.filter(Boolean).join('\n')
+}
+
+/**
+ * The auto-continue gate as a pure function: facts in, decision out.
+ *
+ * Exported so the rules can be tested without a live `session/event` — the
+ * live path only supplies the facts and performs the (impure) enqueue.
+ *
+ * @returns `{queue: false, why}` for any refusal, `{queue: true, rounds, maxRounds, why}` when a directive should be queued.
+ */
+export function continueDecision({ activeTask, config, reason, rounds }) {
+  if (!activeTask) return { queue: false, why: 'no-active-task' }
+  if (config?.autoContinue === false) return { queue: false, why: 'disabled' }
+  if (reason && reason !== 'completed') return { queue: false, why: `turn-${reason}` }
+  const maxRounds = Number(config?.autoContinueMaxRounds ?? 8)
+  const used = Number(rounds ?? 1)
+  if (used > maxRounds) return { queue: false, why: 'round-budget', maxRounds }
+  return { queue: true, why: `round-${used}`, rounds: used, maxRounds }
 }
 
 async function scheduleContinue({ agent, sessionId, root, config, payload }) {
@@ -882,21 +903,17 @@ async function scheduleContinue({ agent, sessionId, root, config, payload }) {
     return
   }
   const reason = payload?.reason?.kind
-  if (reason && reason !== 'completed') {
-    autoDebug.skipped += 1
-    autoDebug.lastReason = `turn-${reason}`
-    return
-  }
   const taskId = state.activeTask.id
   const previous = autoRounds.get(sessionId)
   const rounds = previous && previous.taskId === taskId ? previous.rounds + 1 : 1
-  autoRounds.set(sessionId, { taskId, rounds })
-  const maxRounds = Number(config.autoContinueMaxRounds ?? 8)
-  if (rounds > maxRounds) {
+  const decision = continueDecision({ activeTask: state.activeTask, config, reason, rounds })
+  if (!decision.queue) {
     autoDebug.skipped += 1
-    autoDebug.lastReason = 'round-budget'
+    autoDebug.lastReason = decision.why
     return
   }
+  const maxRounds = decision.maxRounds
+  autoRounds.set(sessionId, { taskId, rounds })
   clearAutoTimer(sessionId)
   const delay = Math.max(500, Number(config.autoContinueDelayMs ?? 2500))
   const timer = setTimeout(() => {
@@ -1002,6 +1019,102 @@ function findAgent(live, sessionId) {
   return undefined
 }
 
+// ------------------------------------------------------- dialogue journal
+
+/**
+ * The conversation is the raw material memory is distilled from, so each turn
+ * is appended to the task journal (and deleted with it when the task closes).
+ * A cursor per session keeps one turn from being rendered twice.
+ */
+const journalCursor = new Map()
+const journalDebug = { turns: 0, chars: 0, skipped: 0, lastError: '' }
+
+/** Plain text of one message: text blocks only (reasoning and tool blocks are noise here). */
+export function messageText(message) {
+  const blocks = Array.isArray(message?.content) ? message.content : []
+  const parts = []
+  for (const block of blocks) {
+    if (block && block.type === 'text' && typeof block.text === 'string' && block.text.trim()) parts.push(block.text.trim())
+  }
+  return parts.join('\n')
+}
+
+/**
+ * Render one turn of dialogue as journal markdown.
+ *
+ * Pure: the caller supplies the turn's events. Only what a later distillation
+ * can use survives — user text, assistant text, and the names of tools that ran.
+ */
+export function renderTurn({ turn, reason, events, maxChars = 4000, at } = {}) {
+  const lines = []
+  const tools = []
+  const seen = new Set()
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || typeof event !== 'object') continue
+    if (event.type === 'user/message') {
+      const body = messageText(event.data)
+      if (!body) continue
+      const auto = event.data?.source?.kind === 'powerdsh'
+      lines.push(`**用户${auto ? '（自动续推）' : ''}**：`, '', body, '')
+    } else if (event.type === 'assistant/message') {
+      const body = messageText(event.data?.message)
+      if (!body) continue
+      lines.push('**助手**：', '', body, '')
+    } else if (event.type === 'tool/call') {
+      const name = String(event.data?.name ?? '').trim()
+      if (name && !seen.has(name) && tools.length < 12) {
+        seen.add(name)
+        tools.push(name)
+      }
+    }
+  }
+  if (!lines.length && !tools.length) return ''
+  const header = `### 第 ${turn ?? '?'} 轮 · ${at ?? nowIso()} · ${reason ?? 'completed'}`
+  if (tools.length) lines.push(`工具：${tools.join(', ')}`, '')
+  const text = `${header}\n\n${lines.join('\n').trim()}\n`
+  if (text.length <= maxChars) return text
+  return `${text.slice(0, maxChars)}\n…（本轮记录截断，原文 ${text.length} 字符）\n`
+}
+
+/**
+ * Append one finished turn to the journal of the active task (or `ad-hoc`).
+ *
+ * Fail-open by contract: a journal write must never break the turn that
+ * produced it, so every failure is counted instead of thrown.
+ */
+export async function recordTurn(session, { turn, reason } = {}, root, config) {
+  try {
+    if (!session || !root) return { ok: false, reason: 'no-session-or-root' }
+    if (config?.journalTurns === false) {
+      journalDebug.skipped += 1
+      return { ok: false, reason: 'disabled' }
+    }
+    const sessionId = session.id ?? session.header?.id
+    const to = Number(session.seq ?? 0)
+    const from = journalCursor.get(sessionId) ?? Number(session.firstLiveSeq ?? 0)
+    const fresh = typeof session.snapshotEvents === 'function' ? session.snapshotEvents(from, to) : []
+    journalCursor.set(sessionId, to)
+    // user/message carries no turn number, so scope the turn by its start event
+    const start = (fresh ?? []).findIndex((event) => event?.type === 'turn/start' && event?.data?.turn === turn)
+    const scoped = start >= 0 ? fresh.slice(start) : fresh
+    const markdown = renderTurn({ turn, reason, events: scoped, maxChars: Number(config?.journalTurnMaxChars ?? 4000) })
+    if (!markdown) {
+      journalDebug.skipped += 1
+      return { ok: false, reason: 'empty-turn' }
+    }
+    const state = await loadState(root)
+    const taskId = state.activeTask?.id ?? 'ad-hoc'
+    const file = await appendJournal(root, taskId, markdown)
+    journalDebug.turns += 1
+    journalDebug.chars += markdown.length
+    return { ok: true, task: taskId, file: path.relative(root, file), chars: markdown.length }
+  } catch (error) {
+    journalDebug.skipped += 1
+    journalDebug.lastError = String(error?.message ?? error)
+    return { ok: false, reason: 'error', error: journalDebug.lastError }
+  }
+}
+
 async function handleTurnEnd(agent, sessionId, rootArg, payload) {
   try {
     if (!isSessionActive(sessionId)) {
@@ -1018,7 +1131,11 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     if (!root) return
     const config = await loadConfig(root)
     if (!config.enabled) return
+    // Subagent sessions are work detail: their dialogue is not the project's
+    // memory, and continuing them would queue directives no page can deliver.
+    if (agent?.session?.header?.parentSession) return
     pressureBySession.set(sessionId, pressureOf(live, agent?.session))
+    await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
     if (config.autoCommit !== false) {
       const state = await loadState(root)
       await commitPathsToBranch(
@@ -1155,7 +1272,7 @@ export function wire(ctx, config = {}) {
         const agent = findAgent(child, sid)
         if (!agent) return
         const kind = event?.data?.reason?.kind ?? event?.reason?.kind
-        void handleTurnEnd(agent, sid, agentRoots.get(sid), { reason: { kind } })
+        void handleTurnEnd(agent, sid, agentRoots.get(sid), { reason: { kind }, turn: event?.data?.turn })
       }),
     )
     child.effect(() => {

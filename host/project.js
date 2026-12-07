@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import {
+  DEFAULT_CONFIG,
   MEMORY_BRANCH,
   PDSH_DIR,
   PROJECT_STUB,
@@ -35,14 +36,9 @@ async function scaffold(root) {
     await fs.mkdir(path.join(dir, sub), { recursive: true })
   }
   if (!(await exists(configPath(root)))) {
-    await writeJson(configPath(root), {
-      enabled: true,
-      injectEnabled: true,
-      injectTokenCap: 2400,
-      autoCommit: true,
-      journalKeepDays: 0,
-      createdAt: nowIso(),
-    })
+    // One source of truth: the scaffolded file is the full default set, so a
+    // project never silently inherits a knob nobody wrote down.
+    await writeJson(configPath(root), { ...DEFAULT_CONFIG, createdAt: nowIso() })
   }
   const projectDoc = path.join(dir, 'PROJECT.md')
   if (!(await exists(projectDoc))) {

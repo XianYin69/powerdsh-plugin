@@ -22,8 +22,8 @@ after(cleanupAll)
  * The smallest ctx that satisfies wire(): every `inject` group gets the same
  * child, and the child records what the plugin registers on it.
  */
-function fakeHost({ root, session }) {
-  const recorded = { listeners: {}, tools: [], definitions: [], routes: [], sections: [], effects: 0 }
+function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 } }) {
+  const recorded = { listeners: {}, tools: [], definitions: [], routes: [], sections: [], effects: 0, compaction: [] }
   const agent = { session, ctx: { inject: () => () => {}, effect: () => () => {} } }
   const child = {
     effect(fn) {
@@ -69,7 +69,13 @@ function fakeHost({ root, session }) {
       list: () => [{ path: root, sessionIds: [session.id] }],
     },
     tokenMeter: {
-      contextPressure: () => ({ pressureTokens: 1000, contextWindow: 100000 }),
+      contextPressure: () => ({ pressureTokens: pressure.tokens, contextWindow: pressure.window }),
+    },
+    compaction: {
+      compactNow: async () => {
+        recorded.compaction.push('compactNow')
+        return { compactionId: 'c1', summarySeq: 9, startSeq: 1, endSeq: 8, summary: [], shadowedRange: { start: 1, end: 8 }, shadowedSeqs: [], shadowedTokenCount: 12345 }
+      },
     },
   }
   const ctx = {
@@ -91,7 +97,7 @@ function fakeHost({ root, session }) {
   return { ctx, recorded, agent }
 }
 
-async function wiredProject({ name = 'wiring', withTask = false } = {}) {
+async function wiredProject({ name = 'wiring', withTask = false, pressure } = {}) {
   await isolateHome()
   const { root } = await makeRepo({ name })
   await authorizeProject(root)
@@ -109,7 +115,7 @@ async function wiredProject({ name = 'wiring', withTask = false } = {}) {
     { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '补了 11 例' }] } } },
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
   ], { id: `ses-${name}` })
-  const { ctx, recorded } = fakeHost({ root, session })
+  const { ctx, recorded } = fakeHost({ root, session, pressure })
   wire(ctx, {})
   return { root, session, recorded }
 }
@@ -177,6 +183,27 @@ describe('wire()', () => {
     })
     assert.ok(tip, 'the memory branch advanced')
     assert.match(await read(path.join(journalDir(root), files.find((n) => n.endsWith('-task-009.md')))), /把自测补上/)
+  })
+
+  test('pressure at or above the 50% line forces a compaction at turn end', async () => {
+    const { root, session, recorded } = await wiredProject({
+      name: 'wiring-compact',
+      pressure: { tokens: 70000, window: 100000 },
+    })
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+    const compacted = await eventually(async () => recorded.compaction.length > 0)
+    assert.ok(compacted, 'compactNow was called')
+    assert.equal(recorded.compaction[0], 'compactNow')
+  })
+
+  test('below the line nothing is compacted', async () => {
+    const { session, recorded } = await wiredProject({
+      name: 'wiring-no-compact',
+      pressure: { tokens: 30000, window: 100000 },
+    })
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    assert.deepEqual(recorded.compaction, [], '30% must not trigger the 50% rule')
   })
 
   test('an event that is not turn/end is ignored', async () => {

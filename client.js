@@ -248,6 +248,21 @@ function pdshGroupByTask(nodes) {
   return groups.map(function (group) { return { task: group.task, nodes: group.nodes } })
 }
 
+/**
+ * Which dock label describes the continuation state.
+ *
+ * "Waiting for you" is a real state even while a task runs, so it has to be
+ * checked before the running branch — otherwise a paused task looks like it is
+ * happily on round N (exactly the bug the live demo found).
+ */
+function pdshContinueLabel(state) {
+  if (!state) return { key: 'dock.continueIdle' }
+  if (state.state === 'pending') return { key: 'dock.continuePending' }
+  if (state.reason === 'awaiting-user') return { key: 'dock.awaitingUser' }
+  if (state.state === 'running') return { key: 'dock.rounds', params: { n: Number(state.rounds) || 1 } }
+  return { key: 'dock.continueIdle' }
+}
+
 window.__ModuleLoader__.load({
   id: 'powerdsh',
   factory(require) {
@@ -301,6 +316,8 @@ window.__ModuleLoader__.load({
       'settings.journalHint': '默认开启：每轮结束把这一轮的用户/助手正文追加到任务流水，任务收尾时随流水一起删除。',
       'settings.distill': '收尾时用模型蒸馏记忆（花钱）',
       'settings.distillHint': '默认关闭：只有收尾时没给节点才触发，每次任务多一次模型调用；失败会回落到一条自动节点，不影响收尾。',
+      'settings.compact': '上下文到 50% 强制压缩',
+      'settings.compactHint': '默认开启：压力 ≥50% 的轮次结束时，先把流水蒸馏成节点（需同时开启上一项），再强制压缩上下文；压缩本身也会用一次模型调用。',
       'settings.cap': '注入上限（tokens）',
       'settings.autoContinue': '自动续推对话',
       'settings.autoContinueHint': '干净结束的一轮之后，如果任务还没收尾，就用一条紧凑指令把 agent 唤醒继续（受轮数上限约束）。',
@@ -376,6 +393,8 @@ window.__ModuleLoader__.load({
       'settings.journalHint': 'On by default: every finished turn appends its user/assistant text to the task journal, which is deleted when the task closes.',
       'settings.distill': 'Distill memory with the model (costs money)',
       'settings.distillHint': 'Off by default: runs only when a closing task brings no nodes, and costs one extra model call per task. A failure falls back to one automatic node and never blocks closing.',
+      'settings.compact': 'Force compaction at 50% context',
+      'settings.compactHint': 'On by default: at the end of a turn with ≥50% pressure the journal is distilled into nodes first (needs the switch above), then context compaction is forced. Compaction itself costs a model call.',
       'settings.cap': 'Injection cap (tokens)',
       'settings.autoContinue': 'Auto-continue the conversation',
       'settings.autoContinueHint': 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
@@ -1181,14 +1200,8 @@ window.__ModuleLoader__.load({
           var dirty = (git.dirty || []).length
           var pressure = data && data.pressure
           var cont = pdshContinueState({ auto: data && data.auto, continue: data && data.continue, activeTask: active })
-          var contLabel =
-            cont.state === 'pending'
-              ? t('dock.continuePending')
-              : cont.state === 'running'
-              ? t('dock.rounds', { n: cont.rounds || 1 })
-              : cont.reason === 'awaiting-user'
-              ? t('dock.awaitingUser')
-              : t('dock.continueIdle')
+          var labelSpec = pdshContinueLabel(cont)
+          var contLabel = t(labelSpec.key, labelSpec.params)
           var pct = pressure && pressure.ratio ? Math.min(100, Math.round(pressure.ratio * 100)) : 0
           var decision = data && data.decision
           return h(
@@ -1509,6 +1522,9 @@ window.__ModuleLoader__.load({
                   row(t('settings.distill'), toggle(config.distillWithLlm === true, function (value) {
                     saveConfig({ distillWithLlm: value })
                   }), t('settings.distillHint')),
+                  row(t('settings.compact'), toggle(Number(config.compactAtPressure) > 0, function (value) {
+                    saveConfig({ compactAtPressure: value ? 0.5 : 0 })
+                  }), t('settings.compactHint')),
                   row(
                     t('settings.cap'),
                     input(String(config.injectTokenCap || 2400), function (value) {

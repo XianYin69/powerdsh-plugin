@@ -20,6 +20,7 @@ import {
   buildIndex,
   renderExport,
   finishTask,
+  distillJournalNow,
   injectText,
   loadIndex,
   readNode,
@@ -206,6 +207,7 @@ export function createHandler(ctx, hooks) {
             session: sessionId ? { id: sessionId, enabled: isSessionActive(sessionId) } : null,
             inject: { ...injectDebug, cacheKeys: [...memoryCache.keys()] },
             journal: { ...journalDebug },
+            compact: { ...compactDebug, last: sessionId ? lastCompact.get(sessionId) ?? null : null },
             auto: {
               ...autoDebug,
               pending: autoTimers.size,
@@ -387,6 +389,9 @@ export function createHandler(ctx, hooks) {
             injectTokenCap: body.injectTokenCap != null ? Number(body.injectTokenCap) : current.injectTokenCap,
             journalTurns: body.journalTurns ?? current.journalTurns,
             distillWithLlm: body.distillWithLlm ?? current.distillWithLlm,
+            compactAtPressure:
+              body.compactAtPressure != null ? Number(body.compactAtPressure) : current.compactAtPressure,
+            compactDistill: body.compactDistill ?? current.compactDistill,
             updatedAt: nowIso(),
           }
           if (!Number.isFinite(next.injectTokenCap) || next.injectTokenCap < 200) next.injectTokenCap = current.injectTokenCap
@@ -940,6 +945,10 @@ const autoDebug = {
  * SessionStore"), so the directive is queued and the open page submits it
  * through the composer's own input actions — the same path a user's Enter uses.
  */
+const compactDebug = { runs: 0, distilled: 0, skipped: 0, errors: 0, lastReason: '', lastError: '', lastRatio: null }
+const compactedAt = new Map() // sessionId -> pressure ratio when we last compacted
+const lastCompact = new Map() // sessionId -> the last compaction report (for /state)
+
 const autoDecision = new Map() // sessionId -> { kind, taskId, rounds, maxRounds, at }
 
 /** Sessions whose NEXT turn is continuation-driven (set when the page acks a directive). */
@@ -1029,6 +1038,24 @@ export function detectQuestion(text) {
 }
 
 /**
+ * Should this turn force a context compaction?
+ *
+ * The threshold is the user's, not the implementation's: at or above
+ * `compactAtPressure` we compact NOW instead of waiting for the backend policy.
+ * `lastRatio` guards against compacting every turn when a compaction did not buy
+ * anything (a single oversized unit cannot be repaired by surface compaction).
+ */
+export function shouldCompact({ pressure, threshold = 0.5, lastRatio } = {}) {
+  const ratio = Number(pressure?.ratio)
+  const line = Number(threshold)
+  if (!Number.isFinite(ratio) || !Number.isFinite(line) || line <= 0 || line >= 1) return false
+  if (ratio < line) return false
+  const previous = Number(lastRatio)
+  if (Number.isFinite(previous) && ratio - previous < 0.02) return false
+  return true
+}
+
+/**
  * How much of the round budget this task has burned.
  *
  * Only a turn that a continuation directive started burns a round. A turn the
@@ -1067,6 +1094,59 @@ export function continueDecision({ activeTask, config, reason, rounds, askedUser
   const used = Math.max(0, Number(rounds) || 0)
   if (used >= maxRounds) return { queue: false, why: 'round-budget', maxRounds }
   return { queue: true, why: `round-${used + 1}`, rounds: used, round: used + 1, maxRounds }
+}
+
+/**
+ * Force compaction (and distil first) once pressure crosses the line.
+ *
+ * Order matters: the journal is raw material compaction is about to bury, so the
+ * facts are committed as nodes BEFORE the history is folded. Both steps are
+ * fail-open — a compaction that cannot run must never end the turn.
+ */
+async function maybeCompact({ agent, sessionId, root, config, pressure }) {
+  const threshold = Number(config?.compactAtPressure ?? 0.5)
+  if (!shouldCompact({ pressure, threshold, lastRatio: compactedAt.get(sessionId) })) return null
+  const task = (await loadState(root)).activeTask
+  const report = { ratio: pressure?.ratio ?? null, distilled: null, compaction: null, warnings: [] }
+
+  if (task && config?.compactDistill !== false && config?.distillWithLlm === true) {
+    try {
+      const distilled = await distillJournalNow(root, task, makeDistill(hostCtx ?? {}, { agent }, config))
+      report.distilled = { ok: distilled.ok, nodes: distilled.nodes.length, reason: distilled.reason ?? null }
+      compactDebug.distilled += distilled.nodes.length
+      if (distilled.warnings?.length) report.warnings.push(...distilled.warnings)
+    } catch (error) {
+      report.warnings.push(`distill before compaction failed: ${error?.message ?? error}`)
+    }
+  }
+
+  const service = hostCtx?.compaction
+  if (service && typeof service.compactNow === 'function' && agent?.session) {
+    try {
+      const context = {
+        session: agent.session,
+        options: {},
+        runMaintenance: (job) => agent.runMaintenance(job),
+      }
+      const result = await service.compactNow(context, new AbortController().signal)
+      report.compaction = result
+        ? { ok: true, shadowedTokens: result.shadowedTokenCount ?? null, summarySeq: result.summarySeq ?? null }
+        : { ok: true, skipped: true }
+      compactDebug.runs += 1
+      compactDebug.lastReason = result ? 'compacted' : 'nothing-to-compact'
+    } catch (error) {
+      compactDebug.errors += 1
+      compactDebug.lastError = String(error?.message ?? error)
+      report.warnings.push(`compaction failed: ${compactDebug.lastError}`)
+    }
+  } else {
+    compactDebug.skipped += 1
+    compactDebug.lastReason = 'no-compaction-service'
+  }
+
+  compactedAt.set(sessionId, Number(pressure?.ratio) || 0)
+  compactDebug.lastRatio = Number(pressure?.ratio) || 0
+  return report
 }
 
 async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser }) {
@@ -1375,6 +1455,15 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     pressureBySession.set(sessionId, pressureOf(live, agent?.session))
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
     const askedUser = detectQuestion(recorded?.lastAssistant)
+    // The user's rule: at/above the pressure line, compact now (distilling the
+    // journal first) — before the history that carries the facts is folded away.
+    try {
+      const report = await maybeCompact({ agent, sessionId, root, config, pressure: pressureBySession.get(sessionId) })
+      if (report) lastCompact.set(sessionId, report)
+    } catch (error) {
+      compactDebug.errors += 1
+      compactDebug.lastError = String(error?.message ?? error)
+    }
     if (config.autoCommit !== false) {
       const state = await loadState(root)
       await commitPathsToBranch(
@@ -1488,7 +1577,7 @@ export function wire(ctx, config = {}) {
   // Agent tools + the services root resolution needs. A service must be
   // declared here: the visitor context throws on undeclared services, and a
   // swallowed throw would silently resolve every session to "no project root".
-  ctx.inject(['tools', 'workingDirectory', 'workspaceRegistry', 'agents', 'tokenMeter', 'llm'], (child) => {
+  ctx.inject(['tools', 'workingDirectory', 'workspaceRegistry', 'agents', 'tokenMeter', 'llm', 'compaction'], (child) => {
     hostCtx = child
     void (async () => {
       try {

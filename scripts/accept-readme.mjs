@@ -110,7 +110,7 @@ const normalize = (raw) => {
   if (raw === 'true') return true
   if (raw === 'false') return false
   if (/^\d+MB$/i.test(raw)) return parseInt(raw, 10) * 1024 * 1024
-  if (/^\d+$/.test(raw)) return Number(raw)
+  if (/^\d+(\.\d+)?$/.test(raw)) return Number(raw)
   return raw
 }
 for (const line of README.split('\n').filter((row) => /^\| `[a-zA-Z]+` \|/.test(row))) {

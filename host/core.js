@@ -42,6 +42,11 @@ export const DEFAULT_CONFIG = {
   // off unless the user turns it on.
   distillWithLlm: false,
   distillMaxNodes: 4,
+  // 上下文压力到这条线就强制压缩（0 或 1 表示关掉）；压缩前先蒸馏流水，免得知
+  // 识随被折叠的历史一起消失。0.5 = 一半窗口。
+  compactAtPressure: 0.5,
+  // 到线时是否顺手蒸馏（真正花模型调用的那步仍由 distillWithLlm 把关）。
+  compactDistill: true,
   // Inject the "user-first, think, verify, search" working policy into every
   // session of this profile.
   universalPrompt: true,

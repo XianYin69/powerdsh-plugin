@@ -514,3 +514,35 @@ describe('pdshGroupByTask (the list view can fold by task)', () => {
     assert.deepEqual(ids(plain(group(nodes))), ['t:1,2'])
   })
 })
+
+describe('pdshContinueLabel (the dock must say "waiting for you")', () => {
+  const { sandbox } = boot()
+  const label = sandbox.pdshContinueLabel
+  const plain = (value) => JSON.parse(JSON.stringify(value))
+
+  test('is exported at module scope for exactly this test', () => {
+    assert.equal(typeof label, 'function')
+  })
+
+  test('a paused task says "waiting for you", not "round N"', () => {
+    // state=running (a task IS open) while the host reported awaiting-user
+    assert.deepEqual(plain(label({ state: 'running', rounds: 3, reason: 'awaiting-user' })), { key: 'dock.awaitingUser' })
+  })
+
+  test('a queued directive wins over everything else', () => {
+    assert.equal(label({ state: 'pending', rounds: 2, reason: 'awaiting-user' }).key, 'dock.continuePending')
+  })
+
+  test('a running task reports its round', () => {
+    assert.deepEqual(plain(label({ state: 'running', rounds: 3, reason: 'round-3 queued' })), {
+      key: 'dock.rounds',
+      params: { n: 3 },
+    })
+    assert.deepEqual(plain(label({ state: 'running', rounds: 0 })), { key: 'dock.rounds', params: { n: 1 } })
+  })
+
+  test('no task says idle, and junk never throws', () => {
+    assert.equal(label({ state: 'idle', reason: 'no-active-task' }).key, 'dock.continueIdle')
+    for (const value of [undefined, null, {}]) assert.equal(label(value).key, 'dock.continueIdle')
+  })
+})

@@ -383,6 +383,37 @@ async function commitWorktreeCode(worktreePath, message) {
   return { ok: true, changed: true, commit: head }
 }
 
+/**
+ * Distil the open task's journal into nodes WITHOUT closing the task.
+ *
+ * Used before context compaction: the journal is raw material that compaction is
+ * about to bury, so the facts are pulled out and committed first. Fail-open —
+ * the caller keeps going either way.
+ */
+export async function distillJournalNow(root, task, distill) {
+  const report = { ok: false, nodes: [], warnings: [] }
+  if (!task || typeof distill !== 'function') return { ...report, reason: 'no-task-or-distiller' }
+  try {
+    const journal = await readJournalText(root, task.id)
+    if (!journal.trim()) return { ...report, reason: 'empty-journal' }
+    const produced = await distill({ task, summary: '（任务中途蒸馏：上下文即将压缩）', journal })
+    if (!Array.isArray(produced) || !produced.length) return { ...report, reason: 'no-nodes' }
+    for (const node of produced) report.nodes.push((await writeNode(root, node, task.id)).id)
+    await buildIndex(root)
+    report.commit = await commitPathsToBranch(
+      root,
+      MEMORY_BRANCH,
+      ['.pdsh'],
+      `pdsh(${task.id}): distill journal before compaction`,
+    )
+    report.ok = true
+    return report
+  } catch (error) {
+    report.warnings.push(`mid-task distill failed: ${error?.message ?? error}`)
+    return report
+  }
+}
+
 export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true, distill } = {}) {
   const state = await loadState(root)
   const task = state.activeTask

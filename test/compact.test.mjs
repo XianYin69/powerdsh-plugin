@@ -4,15 +4,17 @@
  * summarise is not this plugin's business, but when we ask it and what we save
  * first is.
  */
-import { after, describe, test } from 'node:test'
+import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { shouldCompact } from '../host/surface.js'
 import { appendJournal, distillJournalNow, loadIndex } from '../host/memory.js'
 import { journalDir, MEMORY_BRANCH } from '../host/core.js'
 import { authorizeProject } from '../host/project.js'
-import { branchTip, cleanupAll, listFiles, makeRepo, read } from './helpers.mjs'
+import { branchTip, cleanupAll, isolateHome, listFiles, makeRepo, read } from './helpers.mjs'
 
+before(isolateHome) // authorizeProject writes a registry: keep it in a temp DSH_HOME
+before(cleanupAll)
 after(cleanupAll)
 
 describe('shouldCompact (the 50% rule)', () => {

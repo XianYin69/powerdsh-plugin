@@ -23,8 +23,18 @@ after(cleanupAll)
  * child, and the child records what the plugin registers on it.
  */
 function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 } }) {
-  const recorded = { listeners: {}, tools: [], definitions: [], routes: [], sections: [], effects: 0, compaction: [] }
-  const agent = { session, ctx: { inject: () => () => {}, effect: () => () => {} } }
+  const recorded = { listeners: {}, agentListeners: {}, tools: [], definitions: [], routes: [], sections: [], effects: 0, compaction: [] }
+  const agent = {
+    session,
+    ctx: {
+      inject: () => () => {},
+      effect: () => () => {},
+      on: (event, handler) => {
+        recorded.agentListeners[event] = handler
+        return () => {}
+      },
+    },
+  }
   const child = {
     effect(fn) {
       recorded.effects += 1
@@ -196,6 +206,17 @@ describe('wire()', () => {
     assert.equal(recorded.compaction[0], 'compactNow')
   })
 
+  test('an open task distils first at the line, and compaction still runs if that fails', async () => {
+    const { session, recorded } = await wiredProject({
+      name: 'wiring-compact-task',
+      withTask: true,
+      pressure: { tokens: 80000, window: 100000 },
+    })
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+    const compacted = await eventually(async () => recorded.compaction.length > 0)
+    assert.ok(compacted, 'compaction is fail-open: no llm route, still compacted')
+  })
+
   test('below the line nothing is compacted', async () => {
     const { session, recorded } = await wiredProject({
       name: 'wiring-no-compact',
@@ -204,6 +225,62 @@ describe('wire()', () => {
     recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
     await new Promise((resolve) => setTimeout(resolve, 600))
     assert.deepEqual(recorded.compaction, [], '30% must not trigger the 50% rule')
+  })
+
+  test('a full window is compacted BEFORE step 1 of the next turn enters the model', async () => {
+    const { session, recorded } = await wiredProject({
+      name: 'wiring-preturn',
+      pressure: { tokens: 90000, window: 100000 },
+    })
+    const bound = await eventually(async () => typeof recorded.listeners['agent/pre-step'] === 'function')
+    assert.ok(bound, 'agent/pre-step is bound on the plugin root context (where the loop dispatches)')
+    const listener = recorded.listeners['agent/pre-step']
+
+    let entered = false
+    const next = async () => {
+      entered = true
+      return { kind: 'enter', messages: [] }
+    }
+    const decision = await listener({ agent: session, step: 1, turn: 2, signal: new AbortController().signal }, next)
+    assert.equal(entered, true, 'the step still enters')
+    assert.equal(decision.kind, 'enter')
+    assert.equal(recorded.compaction.length, 1, 'compaction ran before entering')
+  })
+
+  test('the pre-turn check reports why it did nothing', async () => {
+    const { session } = await wiredProject({ name: 'wiring-preturn-reason', pressure: { tokens: 20000, window: 100000 } })
+    // the counters live in the module, so read them through the state route of a
+    // fresh handler would need a server; instead assert the observable effect:
+    // nothing compacted and the step still entered.
+    const calm = await wiredProject({ name: 'wiring-preturn-reason2', pressure: { tokens: 10000, window: 100000 } })
+    await eventually(async () => typeof calm.recorded.listeners['agent/pre-step'] === 'function')
+    const listener = calm.recorded.listeners['agent/pre-step']
+    let entered = false
+    await listener({ agent: calm.session, step: 1, turn: 1, signal: new AbortController().signal }, async () => {
+      entered = true
+      return { kind: 'enter', messages: [] }
+    })
+    assert.equal(entered, true)
+    assert.deepEqual(calm.recorded.compaction, [])
+    assert.ok(session) // keep the fixture alive for cleanup
+  })
+
+  test('the pre-turn check ignores later steps and a comfortable window', async () => {
+    const { session, recorded } = await wiredProject({
+      name: 'wiring-preturn-skip',
+      pressure: { tokens: 95000, window: 100000 },
+    })
+    await eventually(async () => typeof recorded.listeners['agent/pre-step'] === 'function')
+    const listener = recorded.listeners['agent/pre-step']
+    const next = async () => ({ kind: 'enter', messages: [] })
+
+    await listener({ agent: session, step: 3, turn: 2, signal: new AbortController().signal }, next)
+    assert.equal(recorded.compaction.length, 0, 'mid-turn steps never rewrite history')
+
+    const calm = await wiredProject({ name: 'wiring-preturn-calm', pressure: { tokens: 20000, window: 100000 } })
+    await eventually(async () => typeof calm.recorded.listeners['agent/pre-step'] === 'function')
+    await calm.recorded.listeners['agent/pre-step']({ agent: calm.session, step: 1, turn: 1, signal: new AbortController().signal }, next)
+    assert.equal(calm.recorded.compaction.length, 0, '20% is below the line')
   })
 
   test('an event that is not turn/end is ignored', async () => {

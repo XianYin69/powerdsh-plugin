@@ -317,7 +317,7 @@ window.__ModuleLoader__.load({
       'settings.distill': '收尾时用模型蒸馏记忆（花钱）',
       'settings.distillHint': '默认关闭：只有收尾时没给节点才触发，每次任务多一次模型调用；失败会回落到一条自动节点，不影响收尾。',
       'settings.compact': '上下文到 50% 强制压缩',
-      'settings.compactHint': '默认开启：压力 ≥50% 的轮次结束时，先把流水蒸馏成节点（需同时开启上一项），再强制压缩上下文；压缩本身也会用一次模型调用。',
+      'settings.compactHint': '默认开启：压力 ≥50% 时——轮次结束、以及每轮第 1 步进入模型之前——先把流水蒸馏成节点，再强制压缩上下文；压缩本身也会用一次模型调用。',
       'settings.cap': '注入上限（tokens）',
       'settings.autoContinue': '自动续推对话',
       'settings.autoContinueHint': '干净结束的一轮之后，如果任务还没收尾，就用一条紧凑指令把 agent 唤醒继续（受轮数上限约束）。',
@@ -326,6 +326,8 @@ window.__ModuleLoader__.load({
       'settings.ok': '已授权',
       'settings.refused': '被拒绝',
       'settings.running': '处理中…',
+      'settings.saveFailed': '保存失败',
+      'settings.noRoot': '还没有可用项目：先在上面授权一个仓库根目录',
       'dock.noProject': '未绑定项目',
       'dock.active': '任务进行中',
       'dock.idle': '空闲',
@@ -394,7 +396,7 @@ window.__ModuleLoader__.load({
       'settings.distill': 'Distill memory with the model (costs money)',
       'settings.distillHint': 'Off by default: runs only when a closing task brings no nodes, and costs one extra model call per task. A failure falls back to one automatic node and never blocks closing.',
       'settings.compact': 'Force compaction at 50% context',
-      'settings.compactHint': 'On by default: at the end of a turn with ≥50% pressure the journal is distilled into nodes first (needs the switch above), then context compaction is forced. Compaction itself costs a model call.',
+      'settings.compactHint': 'On by default: at ≥50% pressure — at turn end and before step 1 of a turn — the journal is distilled into nodes first, then context compaction is forced. Compaction itself costs a model call.',
       'settings.cap': 'Injection cap (tokens)',
       'settings.autoContinue': 'Auto-continue the conversation',
       'settings.autoContinueHint': 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
@@ -403,6 +405,8 @@ window.__ModuleLoader__.load({
       'settings.ok': 'Authorized',
       'settings.refused': 'Refused',
       'settings.running': 'Working…',
+      'settings.saveFailed': 'Save failed',
+      'settings.noRoot': 'No usable project yet — authorize a repository root above first',
       'dock.noProject': 'No project',
       'dock.active': 'Task running',
       'dock.idle': 'Idle',
@@ -1462,10 +1466,23 @@ window.__ModuleLoader__.load({
           var root = status.root
 
           function saveConfig(patch) {
-            if (!root) return
-            apiPost('config.save', Object.assign({ root: root }, patch)).then(function () {
-              load()
-            })
+            if (!root) {
+              setNotice(t('settings.noRoot'))
+              return
+            }
+            apiPost('config.save', Object.assign({ root: root }, patch))
+              .then(function (result) {
+                if (result && result.ok === true) {
+                  setNotice('')
+                  load()
+                  return
+                }
+                // A dead project root used to look like "the switch does nothing".
+                setNotice(t('settings.saveFailed') + ': ' + ((result && (result.error || result.reason)) || '?'))
+              })
+              .catch(function (error) {
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
           }
 
           function authorize() {

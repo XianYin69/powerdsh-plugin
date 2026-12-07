@@ -6,6 +6,7 @@ import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
@@ -247,6 +248,25 @@ async function gitBranchExists(root) {
   const { git } = await import('../host/core.js')
   return (await git(root, 'rev-parse', '--verify', '--quiet', `refs/heads/${MEMORY_BRANCH}`)).ok
 }
+
+describe('default project selection', () => {
+  test('a registry entry whose directory is gone never becomes the default', async () => {
+    const live = await makeRepo({ name: 'default-live' })
+    await authorizeProject(live.root)
+    const registryFile = path.join(home, 'powerdsh', 'projects.json')
+    const registry = JSON.parse(await fs.readFile(registryFile, 'utf8'))
+    // pretend the newest entry is a temp fixture that no longer exists
+    const dead = { root: path.join(os.tmpdir(), 'pdsh-gone-' + Date.now(), 'dead'), title: 'dead' }
+    registry.projects = [dead, ...registry.projects]
+    await fs.writeFile(registryFile, JSON.stringify(registry), 'utf8')
+
+    const state = await call('state')
+    assert.equal(state.json.status.root, live.root, 'the live directory wins')
+    assert.equal(state.json.status.authorized, true)
+    // ...and the dead entry is still listed for the user to see/clean
+    assert.ok(state.json.projects.some((project) => project.root === dead.root))
+  })
+})
 
 describe('continue.grant (the decision card at the round budget)', () => {
   test('grants another round with a directive the page can deliver', async () => {

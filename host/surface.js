@@ -176,6 +176,22 @@ async function readBody(req) {
   }
 }
 
+/**
+ * Pick the project the board shows when the caller names none.
+ *
+ * The registry can hold projects whose directory is gone (a deleted checkout, a
+ * temp fixture). Falling back to the first entry would make every settings
+ * toggle write into a missing path and silently do nothing, so the default
+ * prefers a live directory and only then falls back to the first entry.
+ */
+async function pickDefaultRoot(projects) {
+  for (const project of projects) {
+    const stat = await fs.stat(String(project?.root ?? '')).catch(() => null)
+    if (stat?.isDirectory()) return project.root
+  }
+  return projects[0]?.root
+}
+
 export function createHandler(ctx, hooks) {
   return async (req, res) => {
     try {
@@ -193,7 +209,7 @@ export function createHandler(ctx, hooks) {
         case 'state': {
           const projects = await readRegistry()
           const explicit = pick('root')
-          const root = explicit ?? projects[0]?.root
+          const root = explicit ?? (await pickDefaultRoot(projects))
           const status = root ? await projectStatus(root) : { ok: false, issues: ['no-project-root'] }
           const sessionId = pick('session')
           await refreshSessionPrefs()
@@ -945,7 +961,21 @@ const autoDebug = {
  * SessionStore"), so the directive is queued and the open page submits it
  * through the composer's own input actions — the same path a user's Enter uses.
  */
-const compactDebug = { runs: 0, distilled: 0, skipped: 0, errors: 0, lastReason: '', lastError: '', lastRatio: null }
+const compactDebug = {
+  runs: 0, // 轮末触发的压缩次数
+  preSteps: 0, // agent/pre-step 被调用过几次（证明钩子确实挂上了）
+  lastStep: null, // 最近一次看到的步号（用来确认编号从几开始）
+  preTurn: 0, // 其中过了"step===1"闸门的次数
+  preTurnCompacted: 0, // 轮前真的压了几次
+  distilled: 0,
+  skipped: 0,
+  errors: 0,
+  lastReason: '', // 最近一次"没压"的原因：below-line / no-root / no-pressure / disabled …
+  lastError: '',
+  lastRatio: null,
+  lastPayloadKeys: '',
+  serviceSeen: '', // 'yes' | 'no'：这个 profile 到底有没有 compaction 实现
+}
 const compactedAt = new Map() // sessionId -> pressure ratio when we last compacted
 const lastCompact = new Map() // sessionId -> the last compaction report (for /state)
 
@@ -1109,7 +1139,10 @@ async function maybeCompact({ agent, sessionId, root, config, pressure }) {
   const task = (await loadState(root)).activeTask
   const report = { ratio: pressure?.ratio ?? null, distilled: null, compaction: null, warnings: [] }
 
-  if (task && config?.compactDistill !== false && config?.distillWithLlm === true) {
+  // At the line the distillation is not optional: compaction is about to bury the
+  // journal, and "先存事实再压缩" is the whole point. `compactDistill: false`
+  // is the escape hatch for anyone who does not want that extra model call.
+  if (task && config?.compactDistill !== false) {
     try {
       const distilled = await distillJournalNow(root, task, makeDistill(hostCtx ?? {}, { agent }, config))
       report.distilled = { ok: distilled.ok, nodes: distilled.nodes.length, reason: distilled.reason ?? null }
@@ -1120,7 +1153,9 @@ async function maybeCompact({ agent, sessionId, root, config, pressure }) {
     }
   }
 
-  const service = hostCtx?.compaction
+  const service =
+    (typeof hostCtx?.get === 'function' ? hostCtx.get('compaction') : undefined) ?? hostCtx?.compaction
+  compactDebug.serviceSeen = service && typeof service.compactNow === 'function' ? 'yes' : 'no'
   if (service && typeof service.compactNow === 'function' && agent?.session) {
     try {
       const context = {
@@ -1147,6 +1182,81 @@ async function maybeCompact({ agent, sessionId, root, config, pressure }) {
   compactedAt.set(sessionId, Number(pressure?.ratio) || 0)
   compactDebug.lastRatio = Number(pressure?.ratio) || 0
   return report
+}
+
+/**
+ * The pre-turn half of the rule: before step 1 of a turn enters the model, check
+ * the window and compact (distilling first) if it is at/over the line.
+ *
+ * `agent/pre-step` is the only place that can run *before* the request, so this
+ * is where "先压缩再对话" actually happens. Everything is fail-open and always
+ * calls `next()`: a compaction that cannot run must never block the turn.
+ */
+async function maybeCompactBeforeTurn(payload) {
+  if (!payload) return
+  // Count at the DOOR, before any gate: otherwise "the hook never ran" and "the
+  // step number was not 1" look identical from /state.
+  compactDebug.preSteps += 1
+  compactDebug.lastStep = payload.step === undefined ? null : Number(payload.step)
+  // step 1 is the turn boundary; compacting mid-turn would rewrite history
+  // underneath the step you are inside.
+  if (compactDebug.lastStep !== 1) return
+  compactDebug.preTurn += 1
+  try {
+    const sessionId = payload?.agent?.id
+    const live = hostCtx
+    if (!live) {
+      compactDebug.lastReason = 'no-host-ctx'
+      return
+    }
+    if (!sessionId) {
+      compactDebug.lastReason = 'no-agent-id'
+      compactDebug.lastPayloadKeys = Object.keys(payload ?? {}).join(',')
+      return
+    }
+    const agent = findAgent(live, sessionId)
+    const session = agent?.session
+    if (!session || session.header?.parentSession) {
+      compactDebug.lastReason = 'no-agent'
+      return
+    }
+    // The first turn after a restart can arrive before agent/created finished
+    // resolving the root, so resolve it here instead of assuming it is cached.
+    let root = agentRoots.get(sessionId)
+    if (!root) {
+      const resolved = await resolveSessionRoot(live, session)
+      root = resolved?.root
+      if (root) agentRoots.set(sessionId, root)
+    }
+    if (!root) {
+      compactDebug.lastReason = 'no-root'
+      return
+    }
+    const config = await loadConfig(root)
+    if (config?.enabled !== true) {
+      compactDebug.lastReason = 'not-authorized'
+      return
+    }
+    const pressure = pressureOf(live, session)
+    if (!pressure) {
+      compactDebug.lastReason = 'no-pressure'
+      return
+    }
+    const threshold = Number(config.compactAtPressure ?? 0.5)
+    if (!shouldCompact({ pressure, threshold, lastRatio: compactedAt.get(sessionId) })) {
+      compactDebug.lastReason = `below-line ${(pressure.ratio * 100).toFixed(0)}%`
+      return
+    }
+    const report = await maybeCompact({ agent, sessionId, root, config, pressure })
+    if (report) {
+      lastCompact.set(sessionId, report)
+      compactDebug.preTurnCompacted += 1
+      compactDebug.lastReason = 'compacted-pre-turn'
+    }
+  } catch (error) {
+    compactDebug.errors += 1
+    compactDebug.lastError = String(error?.message ?? error)
+  }
 }
 
 async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser }) {
@@ -1231,56 +1341,6 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
 
 /** Per-agent prompt-context disposers, kept by session id. */
 const contextDisposers = new Map()
-
-/**
- * Register the digest on ONE agent's context.
- *
- * `AssembleContext` carries only `{scope, signal}` — no agent — so a global
- * registration cannot tell sessions apart. Per-agent registration is also
- * what the Harness practices prescribe: it disappears when the agent does.
- */
-function installAgentContext(agent, root) {
-  try {
-    const sessionId = agent?.session?.id ?? agent?.id
-    const agentCtx = agent?.ctx
-    if (!sessionId || !agentCtx || typeof agentCtx.inject !== 'function') return
-    if (contextDisposers.has(sessionId)) return
-    const isSubagent = Boolean(agent?.session?.header?.parentSession)
-    agentCtx.inject(['systemPrompt'], (child) => {
-      const dispose = child.effect(() => {
-        const text = () => {
-          injectDebug.calls += 1
-          try {
-            if (!isSessionActive(sessionId)) {
-              injectDebug.misses += 1
-              return ''
-            }
-            if (isSubagent && !subagentInjection()) {
-              injectDebug.misses += 1
-              return ''
-            }
-            const digest = memoryCache.get(keyOf(root))
-            if (digest) {
-              injectDebug.hits += 1
-              injectDebug.lastRoot = root
-              injectDebug.lastBytes = digest.length
-              return digest
-            }
-            injectDebug.misses += 1
-            return ''
-          } catch {
-            injectDebug.misses += 1
-            return ''
-          }
-        }
-        return child.systemPrompt.context({ name: 'powerdsh:memory', order: 100, text })
-      })
-      contextDisposers.set(sessionId, dispose)
-    })
-  } catch {
-    /* a missing scope never breaks the agent */
-  }
-}
 
 /**
  * The durable hook is `session/event` with TWO positional arguments
@@ -1577,7 +1637,11 @@ export function wire(ctx, config = {}) {
   // Agent tools + the services root resolution needs. A service must be
   // declared here: the visitor context throws on undeclared services, and a
   // swallowed throw would silently resolve every session to "no project root".
-  ctx.inject(['tools', 'workingDirectory', 'workspaceRegistry', 'agents', 'tokenMeter', 'llm', 'compaction'], (child) => {
+  // NOTE: `compaction` is deliberately NOT in this list. It is an optional
+// ecosystem slot that this profile does not fill; listing it here made the whole
+// callback never run — which silently removed all nine pdsh_* tools. It is probed
+// lazily in maybeCompact() instead.
+  ctx.inject(['tools', 'workingDirectory', 'workspaceRegistry', 'agents', 'tokenMeter', 'llm'], (child) => {
     hostCtx = child
     void (async () => {
       try {
@@ -1616,6 +1680,22 @@ export function wire(ctx, config = {}) {
       }
     })
   })
+
+  // Before the model sees the history: distil + compact when the window is full.
+  //
+  // `agent/pre-step` is dispatched through the agent loop's own dispatch
+  // (`this.dispatch.waterfall`). A listener registered on an injected child
+  // context never receives it — measured: `compact.preSteps` stayed 0 with both
+  // the child and the per-agent registration — while the plugin ROOT context
+  // does, which is where DSH's own dsh-agent-instructions listens.
+  ctx.effect(() =>
+    ctx.on('agent/pre-step', (payload, next) =>
+      maybeCompactBeforeTurn(payload).then(
+        () => next(),
+        () => next(),
+      ),
+    ),
+  )
 
   // Per-agent project cache.
   ctx.on('agent/created', ({ agent }) => {

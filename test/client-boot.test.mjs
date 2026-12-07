@@ -546,3 +546,53 @@ describe('pdshContinueLabel (the dock must say "waiting for you")', () => {
     for (const value of [undefined, null, {}]) assert.equal(label(value).key, 'dock.continueIdle')
   })
 })
+
+describe('pdsh answer cards (a fence in a reply becomes a card)', () => {
+  const { sandbox } = boot()
+  const model = sandbox.pdshFenceModel
+  const plain = (value) => JSON.parse(JSON.stringify(value))
+
+  test('is exported at module scope for exactly this test', () => {
+    assert.equal(typeof model, 'function')
+  })
+
+  test('parses title, progress, rows, bullets and note', () => {
+    const parsed = model('title: 压缩能力\nprogress: 66\n状态: 不可用\n- 证据 A\n- 证据 B\nnote: 重启后复查')
+    assert.equal(parsed.title, '压缩能力')
+    assert.equal(parsed.progress, 66)
+    assert.deepEqual(plain(parsed.rows), [{ key: '状态', value: '不可用' }])
+    assert.deepEqual(plain(parsed.bullets), ['证据 A', '证据 B'])
+    assert.equal(parsed.note, '重启后复查')
+  })
+
+  test('accepts a % sign and clamps out-of-range progress', () => {
+    assert.equal(model('progress: 42%').progress, 42)
+    assert.equal(model('progress: 180').progress, 100)
+    assert.equal(model('progress: -5').progress, 0)
+    assert.equal(model('progress: abc').progress, null)
+  })
+
+  test('a leading "# heading" is the title', () => {
+    assert.equal(model('# 结论\n- 一条').title, '结论')
+  })
+
+  test('empty and junk never throw', () => {
+    for (const value of ['', undefined, '\n\n', 'just text']) {
+      const parsed = model(value)
+      assert.equal(typeof parsed.title, 'string')
+      assert.ok(Array.isArray(parsed.rows) && Array.isArray(parsed.bullets))
+    }
+    assert.deepEqual(plain(model('just text').bullets), ['just text'])
+  })
+
+  test('the fence layer is registered for the pdsh language', () => {
+    const { module } = boot()
+    const mod = module.factory(() => react)
+    const fake = fakeCtx()
+    mod.apply(fake.ctx)
+    const fence = fake.slots.find((slot) => slot.name === 'conversation.chat.markdown.fence')
+    assert.ok(fence, 'a markdown fence layer is registered')
+    assert.equal(fence.key, 'pdsh', 'it only claims the pdsh language')
+    assert.equal(fence.component, 'function')
+  })
+})

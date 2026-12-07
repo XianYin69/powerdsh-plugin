@@ -30,6 +30,9 @@ export const DEFAULT_CONFIG = {
   // composer's own input actions. The page only delivers while the composer is
   // empty and idle, so this cannot overwrite text being typed.
   autoContinue: true,
+  // 没有活动任务时也继续推进（"不用我一遍遍喊继续"）。关掉就退回旧语义：
+  // 只有 pdsh_task_start 开过任务才会续推。
+  autoContinueWithoutTask: true,
   autoContinueMaxRounds: 8,
   autoContinueDelayMs: 2500,
   // Record each finished turn of the dialogue into the task journal: the raw
@@ -47,6 +50,11 @@ export const DEFAULT_CONFIG = {
   compactAtPressure: 0.5,
   // 到线时是否顺手蒸馏（真正花模型调用的那步仍由 distillWithLlm 把关）。
   compactDistill: true,
+  // 宿主没有 compaction 实现时，由 PowerDSH 自己折叠会话（协议与官方后端一致）。
+  // 只在能算出平衡切点时动手，失败一律追加 compaction/end{error} 并放弃。
+  selfCompaction: true,
+  compactionRetainTail: 24,
+  compactionMinNodes: 12,
   // Inject the "user-first, think, verify, search" working policy into every
   // session of this profile.
   universalPrompt: true,

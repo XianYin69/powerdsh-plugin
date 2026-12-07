@@ -31,6 +31,7 @@ import {
 } from './memory.js'
 import { readRegistry } from './core.js'
 import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
+import { eventDelta, performCompaction, pickCompactionRange } from './compaction.js'
 
 /** Host-side project policy: how the agent should treat the user and unknowns. */
 const UNIVERSAL_PROMPT = [
@@ -266,6 +267,18 @@ export function createHandler(ctx, hooks) {
           autoRounds.delete(sessionId)
           const state = await loadState(root)
           const task = state.activeTask
+          if (!task && mode !== 'close') {
+            // session-scoped continuation: keep nudging, no task to name
+            const directive = [
+              '[PowerDSH 续推授权] 用户同意继续推进（当前没有开任务）。',
+              `项目根：${root}`,
+              '接着做上一轮未完成的事；做完了就一句话说明并停下；要拍板就用 ask_user_question。',
+            ].join('\n')
+            continueQueue.set(sessionId, { text: directive, taskId: '__session__', round: 0, at: Date.now() })
+            autoDebug.queued += 1
+            autoDebug.lastReason = 'grant-more-session'
+            return send(res, 200, { ok: true, mode, task: null, queued: true })
+          }
           if (!task) return send(res, 409, { ok: false, reason: 'no active task' })
           const directive =
             mode === 'close'
@@ -986,7 +999,11 @@ const compactDebug = {
   lastPayloadKeys: '',
   serviceSeen: '', // 'yes' | 'no'：这个 profile 到底有没有 compaction 实现
   serviceSource: '', // 'root' | 'child'：从哪个 ctx 取到的
-  probe: null, // 一次性探测：root/child 分别能不能 get 到 compaction/tokenMeter/llm
+  probe: null,
+  plan: null, // 只读预演：这份会话如果要压，会切在哪、折叠多少、保留多少
+  selfReason: '', // 自压被拒的原因（no-safe-range / empty-range / failed …），不被后续调用覆盖
+  selfDetail: null,
+  surfaceNodes: null, // 一次性探测：root/child 分别能不能 get 到 compaction/tokenMeter/llm
 }
 const compactedAt = new Map() // sessionId -> pressure ratio when we last compacted
 const lastCompact = new Map() // sessionId -> the last compaction report (for /state)
@@ -1126,8 +1143,8 @@ export function continueBudget({ previous, taskId, wasAutonomous, maxRounds } = 
  * @returns `{queue: false, why}` for any refusal, `{queue: true, rounds, maxRounds, why}` when a directive should be queued.
  */
 export function continueDecision({ activeTask, config, reason, rounds, askedUser }) {
-  if (!activeTask) return { queue: false, why: 'no-active-task' }
   if (config?.autoContinue === false) return { queue: false, why: 'disabled' }
+  if (!activeTask && config?.autoContinueWithoutTask === false) return { queue: false, why: 'no-active-task' }
   // Pause for the human: the task stays open and the round counter is kept, so
   // the answer's next turn picks the task back up instead of starting over.
   if (askedUser) return { queue: false, why: 'awaiting-user' }
@@ -1145,7 +1162,7 @@ export function continueDecision({ activeTask, config, reason, rounds, askedUser
  * facts are committed as nodes BEFORE the history is folded. Both steps are
  * fail-open — a compaction that cannot run must never end the turn.
  */
-async function maybeCompact({ agent, sessionId, root, config, pressure }) {
+async function maybeCompact({ agent, sessionId, root, config, pressure, turn = 0 }) {
   const threshold = Number(config?.compactAtPressure ?? 0.5)
   if (!shouldCompact({ pressure, threshold, lastRatio: compactedAt.get(sessionId) })) return null
   const task = (await loadState(root)).activeTask
@@ -1219,6 +1236,58 @@ async function maybeCompact({ agent, sessionId, root, config, pressure }) {
       compactDebug.lastError = String(error?.message ?? error)
       report.warnings.push(`compaction failed: ${compactDebug.lastError}`)
     }
+  } else if (config?.selfCompaction !== false && agent?.session) {
+    // No platform backend in this profile: fold the surface ourselves, with the
+    // same protocol the official backend uses (start → summary replace → summary
+    // event → end), and give up when no balanced cut exists.
+    const context = agent?.session?.requestContext?.()
+    const llm = appCtx?.get?.('llm') ?? hostCtx?.get?.('llm')
+    const summarize = async ({ provider, model, system, prompt, signal }) => {
+      if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
+      let text = ''
+      for await (const chunk of llm.stream({
+        provider,
+        model,
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        temperature: 0.2,
+        maxTokens: Math.min(2000, Number(config?.summaryMaxTokens ?? 2000)),
+        signal,
+      })) {
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+        if (chunk?.type === 'finish' && chunk.reason && chunk.reason.kind !== 'stop') {
+          throw new Error(`summariser stopped: ${chunk.reason.kind}`)
+        }
+      }
+      return text
+    }
+    try {
+      const result = await performCompaction({
+        session: agent.session,
+        summarize,
+        provider: context?.provider,
+        model: context?.model,
+        retainTail: Number(config?.compactionRetainTail ?? 24),
+        minNodes: Number(config?.compactionMinNodes ?? 12),
+        turn,
+        signal: new AbortController().signal,
+      })
+      report.compaction = result
+      if (result.ok) {
+        compactDebug.runs += 1
+        compactDebug.lastReason = 'self-compacted'
+      } else {
+        compactDebug.skipped += 1
+        compactDebug.lastReason = `self-compaction ${result.reason}`
+        compactDebug.selfReason = result.reason
+        compactDebug.selfDetail = result.error ?? null
+        compactDebug.surfaceNodes = Array.isArray(agent.session?.surface?.nodes) ? agent.session.surface.nodes.length : null
+      }
+    } catch (error) {
+      compactDebug.errors += 1
+      compactDebug.lastError = String(error?.message ?? error)
+      report.warnings.push(`self-compaction failed: ${compactDebug.lastError}`)
+    }
   } else {
     compactDebug.skipped += 1
     compactDebug.lastReason = 'no-compaction-service'
@@ -1287,12 +1356,47 @@ async function maybeCompactBeforeTurn(payload) {
       compactDebug.lastReason = 'no-pressure'
       return
     }
+    // Dry-run the range selection on the real session: costs nothing, writes
+    // nothing, and turns "will the next restart actually compact?" into evidence
+    // available from /state before we ever mutate a surface.
+    try {
+      const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes.map(Number) : []
+      if (nodes.length) {
+        const bySeq = new Map()
+        for (const event of session.snapshotEvents(0, session.seq) ?? []) bySeq.set(Number(event.seq), event)
+        const delta = new Map()
+        for (const [seq, event] of bySeq) delta.set(seq, eventDelta(event))
+        const plan = pickCompactionRange({
+          seqs: nodes,
+          delta,
+          retainTail: Number(config.compactionRetainTail ?? 24),
+          minNodes: Number(config.compactionMinNodes ?? 12),
+        })
+        compactDebug.plan = {
+          nodes: nodes.length,
+          cut: plan ? plan.end : null,
+          fold: plan ? plan.shadowedSeqs.length : 0,
+          retained: plan ? plan.retained : nodes.length,
+          at: nowIso(),
+        }
+      } else {
+        compactDebug.plan = { nodes: 0, cut: null, fold: 0, retained: 0, at: nowIso() }
+      }
+    } catch (error) {
+      compactDebug.plan = { error: String(error?.message ?? error) }
+    }
+
     const threshold = Number(config.compactAtPressure ?? 0.5)
-    if (!shouldCompact({ pressure, threshold, lastRatio: compactedAt.get(sessionId) })) {
-      compactDebug.lastReason = `below-line ${(pressure.ratio * 100).toFixed(0)}%`
+    const previousRatio = compactedAt.get(sessionId)
+    if (!shouldCompact({ pressure, threshold, lastRatio: previousRatio })) {
+      const pct = (pressure.ratio * 100).toFixed(0)
+      compactDebug.lastReason =
+        pressure.ratio < threshold
+          ? `below-line ${pct}%`
+          : `no-progress ${pct}%（上次 ${((previousRatio ?? 0) * 100).toFixed(0)}%，涨幅不足 2 点）`
       return
     }
-    const report = await maybeCompact({ agent, sessionId, root, config, pressure })
+    const report = await maybeCompact({ agent, sessionId, root, config, pressure, turn: payload?.turn ?? 0 })
     if (report) {
       lastCompact.set(sessionId, report)
       compactDebug.preTurnCompacted += 1
@@ -1307,7 +1411,8 @@ async function maybeCompactBeforeTurn(payload) {
 async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser }) {
   if (!sessionId) return
   const state = await loadState(root)
-  if (!state.activeTask) {
+  const sessionScoped = !state.activeTask
+  if (sessionScoped && config?.autoContinueWithoutTask === false) {
     autoDebug.skipped += 1
     autoDebug.lastReason = 'no-active-task'
     clearAutoTimer(sessionId)
@@ -1320,7 +1425,7 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
     return
   }
   const reason = payload?.reason?.kind
-  const taskId = state.activeTask.id
+  const taskId = state.activeTask?.id ?? '__session__'
   const previous = autoRounds.get(sessionId)
   const wasAutonomous = autonomousPending.delete(sessionId)
   const budget = continueBudget({
@@ -1363,12 +1468,28 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
           return
         }
         const fresh = await loadState(root)
-        if (!fresh.activeTask || fresh.activeTask.id !== taskId) {
+        const freshId = fresh.activeTask?.id ?? '__session__'
+        if (freshId !== taskId) {
           autoDebug.skipped += 1
           autoDebug.lastReason = 'task-closed'
           return
         }
-        const directive = continuationDirective(fresh.activeTask, root, budget.round, maxRounds, pressureBySession.get(sessionId))
+        const directive = fresh.activeTask
+          ? continuationDirective(fresh.activeTask, root, budget.round, maxRounds, pressureBySession.get(sessionId))
+          : [
+              `[PowerDSH 自动续推 ${budget.round}/${maxRounds}] 没有开任务，但你还有事情没做完——接着推进，不要问我"要不要继续"。`,
+              `项目根：${root}`,
+              pressureBySession.get(sessionId)
+                ? `上下文压力：${Math.round((pressureBySession.get(sessionId).ratio || 0) * 100)}%`
+                : '',
+              '',
+              '做法：',
+              '1. 先看你上一轮留下的未完成事项（TODO、失败的测试、写了一半的功能），直接做；',
+              '2. 真的做完了就用一句话说明完成情况并停下（不要为了续推而造工作）；',
+              '3. 需要我拍板的事用 `ask_user_question` 提出来，不要用文字问。',
+            ]
+              .filter(Boolean)
+              .join('\n')
         continueQueue.set(sessionId, { text: directive, taskId, round: budget.round, at: Date.now() })
         autoDebug.queued += 1
         autoDebug.lastReason = `round-${budget.round} queued`
@@ -1563,7 +1684,14 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     // The user's rule: at/above the pressure line, compact now (distilling the
     // journal first) — before the history that carries the facts is folded away.
     try {
-      const report = await maybeCompact({ agent, sessionId, root, config, pressure: pressureBySession.get(sessionId) })
+      const report = await maybeCompact({
+        agent,
+        sessionId,
+        root,
+        config,
+        pressure: pressureBySession.get(sessionId),
+        turn: payload?.turn ?? 0,
+      })
       if (report) lastCompact.set(sessionId, report)
     } catch (error) {
       compactDebug.errors += 1

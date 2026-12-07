@@ -17,8 +17,11 @@ const task = { id: 'task-007', goal: '接入支付回调', branch: 'PowerDSH-tas
 const root = 'C:/work/demo'
 
 describe('continueDecision', () => {
-  test('needs an open task', () => {
-    assert.deepEqual(continueDecision({ activeTask: null, config: DEFAULT_CONFIG, rounds: 1 }), {
+  test('no open task still continues by default (and can be turned off)', () => {
+    // "不用我一遍遍喊继续": without this the plugin only nudged inside tasks
+    assert.equal(continueDecision({ activeTask: null, config: DEFAULT_CONFIG, rounds: 0 }).queue, true)
+    const strict = { ...DEFAULT_CONFIG, autoContinueWithoutTask: false }
+    assert.deepEqual(continueDecision({ activeTask: null, config: strict, rounds: 0 }), {
       queue: false,
       why: 'no-active-task',
     })

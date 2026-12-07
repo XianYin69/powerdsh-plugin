@@ -1,0 +1,179 @@
+/**
+ * PowerDSH's own compaction backend: range selection, summarisation and the
+ * four-event protocol. The session is faked here, so the *shape* of what we write
+ * is asserted without touching a real conversation.
+ */
+import { after, describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+
+import { eventDelta, performCompaction, pickCompactionRange, rangeText } from '../host/compaction.js'
+import { cleanupAll } from './helpers.mjs'
+
+after(cleanupAll)
+
+const assistantWithTools = (n) => ({
+  type: 'assistant/message',
+  data: { message: { role: 'assistant', content: [...Array.from({ length: n }, (_, i) => ({ type: 'tool-call', id: `t${i}` })), { type: 'text', text: '干活' }] } },
+})
+const toolResult = { type: 'tool/result', data: {} }
+const userSay = (text) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text }] } })
+const plainAssistant = { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '好的' }] } } }
+
+describe('eventDelta (which events move the tool-pair balance)', () => {
+  test('tool calls +n, results −1, everything else 0', () => {
+    assert.equal(eventDelta(assistantWithTools(2)), 2)
+    assert.equal(eventDelta(toolResult), -1)
+    assert.equal(eventDelta(plainAssistant), 0)
+    assert.equal(eventDelta(userSay('x')), 0)
+    assert.equal(eventDelta(undefined), 0)
+  })
+})
+
+describe('pickCompactionRange', () => {
+  const seqs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+  test('cuts only where the tool-pair balance returns to zero', () => {
+    // a tool call at 5 stays open until 7: the fold must swallow both, and the
+    // cut lands on the last balanced point before the retained tail
+    const delta = new Map([[5, 1], [7, -1]])
+    const range = pickCompactionRange({ seqs, delta, retainTail: 5, minNodes: 4 })
+    assert.ok(range)
+    assert.equal(range.end, 15, '20 nodes − 5 retained')
+    assert.deepEqual(range.shadowedSeqs, seqs.slice(0, 15))
+    // and when the open pair sits at the tail boundary, the cut moves earlier
+    const tight = pickCompactionRange({ seqs, delta, retainTail: 12, minNodes: 4 })
+    assert.equal(tight.end, 8, 'folds through the closed pair, then stops before the 12-event tail')
+  })
+
+  test('never eats into the retained tail', () => {
+    const range = pickCompactionRange({ seqs, delta: new Map(), retainTail: 6, minNodes: 4 })
+    assert.equal(range.end, 14, '20 nodes − 6 retained = fold the first 14')
+  })
+
+  test('refuses a range that is too small to be worth a model call', () => {
+    assert.equal(pickCompactionRange({ seqs: [1, 2, 3], delta: new Map(), retainTail: 1, minNodes: 4 }), null)
+    assert.equal(pickCompactionRange({ seqs: [], delta: new Map() }), null)
+    assert.equal(pickCompactionRange({ seqs: undefined, delta: undefined }), null)
+  })
+
+  test('a long turn relaxes the retained tail instead of giving up', () => {
+    // only one balanced cut, 2 events before the end: with retainTail 24 the old
+    // rule returned null and the window overflowed anyway
+    const seqs2 = Array.from({ length: 30 }, (_, i) => i + 1)
+    const delta2 = new Map([[1, 1], [29, -1]])
+    const range = pickCompactionRange({ seqs: seqs2, delta: delta2, retainTail: 24, minNodes: 4 })
+    assert.ok(range, 'a relaxed tail still finds the balanced cut')
+    assert.equal(range.end, 29)
+    assert.equal(range.retained, 1)
+  })
+
+  test('an open tool pair at the cut boundary pushes the cut earlier', () => {
+    const delta = new Map([[10, 1]])
+    const range = pickCompactionRange({ seqs, delta, retainTail: 8, minNodes: 4 })
+    assert.equal(range.end, 9, 'cannot fold 10 while its result is outside the range')
+  })
+})
+
+describe('rangeText', () => {
+  test('keeps dialogue text and tool names, drops the rest', () => {
+    const text = rangeText([userSay('把压缩做出来'), assistantWithTools(1), { type: 'tool/call', data: { name: 'Bash' } }, toolResult])
+    assert.match(text, /用户：把压缩做出来/)
+    assert.match(text, /助手：干活/)
+    assert.match(text, /工具调用：Bash/)
+    assert.doesNotMatch(text, /tool\/result/)
+  })
+
+  test('truncates absurd ranges', () => {
+    const text = rangeText([userSay('x'.repeat(5000))], 100)
+    assert.ok(text.length < 200)
+    assert.match(text, /已截断/)
+  })
+})
+
+describe('performCompaction (the four-event protocol)', () => {
+  function fakeSession(events) {
+    const log = []
+    const list = events.map((event, index) => ({ ...event, seq: index + 1 }))
+    return {
+      log,
+      seq: list.length,
+      surface: { nodes: list.map((event) => event.seq) },
+      snapshotEvents: () => list,
+      append(type, data, opts) {
+        log.push({ type, data, opts })
+        return { type, data, seq: 999 }
+      },
+    }
+  }
+
+  const manyEvents = () => [
+    ...Array.from({ length: 20 }, (_, i) => userSay(`第 ${i} 轮`)),
+    plainAssistant,
+    userSay('最后一句'),
+  ]
+
+  test('writes start → summary replace → summary event → end, in that order', async () => {
+    const session = fakeSession(manyEvents())
+    const result = await performCompaction({
+      session,
+      summarize: async () => '这是摘要',
+      provider: 'deepseek',
+      model: 'v4',
+      retainTail: 3,
+      minNodes: 4,
+      turn: 7,
+    })
+    assert.equal(result.ok, true)
+    assert.equal(session.log[0].type, 'compaction/start')
+    assert.equal(session.log[0].data.turn, 7)
+    const replace = session.log[1]
+    assert.equal(replace.type, 'user/message')
+    assert.equal(replace.opts.op, 'replace')
+    assert.equal(replace.data.source.kind, 'compact-checkpoint')
+    assert.match(replace.data.content[0].text, /这是摘要/)
+    assert.equal(session.log[2].type, 'compaction/summary')
+    assert.equal(session.log[2].data.provider, 'deepseek')
+    assert.ok(session.log[2].data.shadowedSeqs.length > 0)
+    assert.equal(session.log[3].type, 'compaction/end')
+    assert.equal(session.log[3].data.error, undefined)
+    assert.equal(result.compactionId, session.log[0].data.compactionId, 'end carries the same id')
+  })
+
+  test('a failing summariser closes the lock with the error and appends no summary', async () => {
+    const session = fakeSession(manyEvents())
+    const result = await performCompaction({
+      session,
+      summarize: async () => {
+        throw new Error('model 503')
+      },
+      provider: 'p',
+      model: 'm',
+      retainTail: 3,
+      minNodes: 4,
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'failed')
+    assert.deepEqual(session.log.map((entry) => entry.type), ['compaction/start', 'compaction/end'])
+    assert.match(session.log[1].data.error, /model 503/)
+  })
+
+  test('an empty summary is a failure, not an empty checkpoint', async () => {
+    const session = fakeSession(manyEvents())
+    const result = await performCompaction({ session, summarize: async () => '   ', provider: 'p', model: 'm', retainTail: 3, minNodes: 4 })
+    assert.equal(result.ok, false)
+    assert.deepEqual(session.log.map((entry) => entry.type), ['compaction/start', 'compaction/end'])
+  })
+
+  test('no safe range means no writes at all', async () => {
+    const session = fakeSession([userSay('只有一句')])
+    const result = await performCompaction({ session, summarize: async () => 'x', provider: 'p', model: 'm', retainTail: 20, minNodes: 12 })
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'no-safe-range')
+    assert.deepEqual(session.log, [], 'nothing may be appended when we cannot cut safely')
+  })
+
+  test('missing session or summariser is reported, not thrown', async () => {
+    assert.equal((await performCompaction({})).reason, 'no-session')
+    assert.equal((await performCompaction({ session: fakeSession([]) })).reason, 'no-summarizer')
+  })
+})

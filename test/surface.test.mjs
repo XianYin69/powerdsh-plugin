@@ -293,7 +293,12 @@ describe('continue.grant (the decision card at the round budget)', () => {
     await authorizeProject(root)
     assert.equal((await call('continue.grant', { method: 'POST', body: { root } })).status, 400)
     assert.equal((await call('continue.grant', { method: 'POST', body: { session: 's' } })).status, 400)
-    const noTask = await call('continue.grant', { method: 'POST', body: { session: 's', root } })
+    // no task + mode=more -> a session-scoped directive instead of a refusal
+    const sessionScoped = await call('continue.grant', { method: 'POST', body: { session: 's', root, mode: 'more' } })
+    assert.equal(sessionScoped.status, 200)
+    assert.equal(sessionScoped.json.task, null)
+    // ...but closing without a task is still a real conflict
+    const noTask = await call('continue.grant', { method: 'POST', body: { session: 's', root, mode: 'close' } })
     assert.equal(noTask.status, 409)
     assert.match(noTask.json.reason, /no active task/)
   })

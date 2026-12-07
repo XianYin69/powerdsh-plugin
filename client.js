@@ -263,6 +263,57 @@ function pdshContinueLabel(state) {
   return { key: 'dock.continueIdle' }
 }
 
+/**
+ * "Your answer, visualized": a `pdsh` fenced block in a reply becomes a card.
+ *
+ * The Chat flow wraps every fence in the `conversation.chat.markdown.fence` hoc
+ * layer, keyed by language (diff/math/patch already use it). Rendering without
+ * `children` replaces the code block entirely, so a reply can carry structure
+ * instead of a wall of text:
+ *
+ * ```pdsh
+ * title: 压缩能力
+ * progress: 0
+ * - 状态：宿主未启用 compaction 实现
+ * note: 重启后复查
+ * ```
+ *
+ * Parsed here as a pure function so the shape is testable without a browser.
+ */
+function pdshFenceModel(code) {
+  const model = { title: '', progress: null, rows: [], bullets: [], note: '' }
+  for (const raw of String(code ?? '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    if (/^#\s+/.test(line)) {
+      if (!model.title) model.title = line.replace(/^#\s+/, '')
+      else model.bullets.push(line.replace(/^#\s+/, ''))
+      continue
+    }
+    const bullet = /^[-*]\s+(.*)$/.exec(line)
+    if (bullet) {
+      model.bullets.push(bullet[1])
+      continue
+    }
+    const at = line.indexOf(':')
+    if (at > 0) {
+      const key = line.slice(0, at).trim().toLowerCase()
+      const value = line.slice(at + 1).trim()
+      if (key === 'title') { model.title = value; continue }
+      if (key === 'note') { model.note = value; continue }
+      if (key === 'progress') {
+        const n = Number(String(value).replace('%', ''))
+        if (Number.isFinite(n)) model.progress = Math.max(0, Math.min(100, n))
+        continue
+      }
+      model.rows.push({ key: line.slice(0, at).trim(), value })
+      continue
+    }
+    model.bullets.push(line)
+  }
+  return model
+}
+
 window.__ModuleLoader__.load({
   id: 'powerdsh',
   factory(require) {
@@ -763,6 +814,75 @@ window.__ModuleLoader__.load({
         }
 
         // ------------------------------------------------------------- board
+        // ------------------------------------------------------- answer cards
+        // A `pdsh` fence in a reply renders as a card (no children => the code
+        // block is fully replaced).
+        function PdshFence(props) {
+          var model = pdshFenceModel(props && props.code)
+          var pct = model.progress == null ? null : model.progress
+          return h(
+            'div',
+            {
+              style: {
+                border: '1px solid ' + C.line,
+                borderRadius: 10,
+                background: C.layer,
+                padding: '10px 12px',
+                margin: '6px 0',
+                fontSize: 12,
+                color: C.text,
+                lineHeight: 1.6,
+              },
+            },
+            model.title ? h('div', { style: { fontWeight: 600, marginBottom: 6 } }, model.title) : null,
+            pct === null
+              ? null
+              : h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 } },
+                  h(
+                    'span',
+                    { style: { flex: 1, height: 6, borderRadius: 999, background: C.line, overflow: 'hidden', display: 'block' } },
+                    h('span', {
+                      style: {
+                        display: 'block',
+                        height: '100%',
+                        width: pct + '%',
+                        background: pct > 80 ? '#c0392b' : pct > 65 ? '#d68910' : C.accent,
+                      },
+                    }),
+                  ),
+                  h('span', { style: { fontSize: 11, color: C.sub } }, pct + '%'),
+                ),
+            model.rows.length
+              ? h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: 3, marginBottom: model.bullets.length || model.note ? 6 : 0 } },
+                  model.rows.map(function (row, index) {
+                    return h(
+                      'div',
+                      { key: 'row' + index, style: { display: 'flex', gap: 8 } },
+                      h('span', { style: { color: C.sub, minWidth: 72 } }, row.key),
+                      h('span', null, row.value),
+                    )
+                  }),
+                )
+              : null,
+            model.bullets.length
+              ? h(
+                  'ul',
+                  { style: { margin: '0 0 0 18px', padding: 0 } },
+                  model.bullets.map(function (item, index) {
+                    return h('li', { key: 'b' + index, style: { margin: '2px 0' } }, item)
+                  }),
+                )
+              : null,
+            model.note
+              ? h('div', { style: { marginTop: 6, fontSize: 11, color: C.sub, borderTop: '1px dashed ' + C.line, paddingTop: 6 } }, model.note)
+              : null,
+          )
+        }
+
         // ----------------------------------------------------------- graph view
         var GRAPH_W = 320
         var GRAPH_H = 300
@@ -1630,6 +1750,13 @@ window.__ModuleLoader__.load({
           ctx.slots.inject('tool.call.toolview', function () {
             return ctx.slots.register({ name: 'tool.call.toolview', key: tool, locale: NS }, PowerdshToolView)
           })
+        })
+
+        ctx.slots.inject('conversation.chat.markdown.fence', function () {
+          return ctx.slots.register(
+            { name: 'conversation.chat.markdown.fence', id: 'powerdsh-fence', key: 'pdsh', order: 0 },
+            PdshFence,
+          )
         })
 
         ctx.slots.inject('conversation.composer.dock', function () {

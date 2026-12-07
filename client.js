@@ -352,6 +352,7 @@ window.__ModuleLoader__.load({
       'dock.decisionClose': '现在收尾',
       'board.auto': '自动续推',
       'board.autoStats': '续推 {queued} 排队 / {fired} 投递 / {skipped} 跳过',
+      'board.compactOff': '到线压缩不可用（宿主无 compaction 服务）',
     }
     var en = {
       'tab.title': 'PowerDSH memory',
@@ -431,6 +432,7 @@ window.__ModuleLoader__.load({
       'dock.decisionClose': 'Close now',
       'board.auto': 'Auto-continue',
       'board.autoStats': 'continue {queued} queued / {fired} fired / {skipped} skipped',
+      'board.compactOff': 'at-line compaction unavailable (host has no compaction service)',
     }
 
     /**
@@ -1133,6 +1135,9 @@ window.__ModuleLoader__.load({
                       skipped: data.auto.skipped || 0,
                     }) + (data.auto.lastReason ? ' · ' + data.auto.lastReason : ''),
                   )
+                : null,
+              data && data.compact && data.compact.available === false
+                ? h('span', { title: data.compact.unavailableReason || '', style: { color: '#c0392b' } }, t('board.compactOff'))
                 : null,
               notice ? h('span', { style: { color: C.accent } }, notice) : null,
             ),

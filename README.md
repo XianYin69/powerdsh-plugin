@@ -79,7 +79,7 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
 | `distillWithLlm` | `false` | `pdsh_task_done` 没给节点时，用 `ctx.llm` 读流水自动蒸馏（**一次任务一次模型调用**，默认关） |
 | `distillMaxNodes` | `4` | 自动蒸馏的节点数上限 |
-| `compactAtPressure` | `0.5` | 上下文压力 ≥ 这个值就在轮次结束时**强制压缩**（`0` 关掉）；压缩前先蒸馏流水，免得事实随折叠的历史一起消失 |
+| `compactAtPressure` | `0.5` | 上下文压力 ≥ 这个值就在轮次结束/轮次开始时尝试压缩（`0` 关掉）。⚠️ 压缩需要宿主提供 `ctx.compaction`，本机 profile 未启用实现，因此**只蒸馏不压缩**，看板会标红「到线压缩不可用」 |
 | `compactDistill` | `true` | 到线时是否先蒸馏（**不受 `distillWithLlm` 限制**：到线就是为了先保住事实；不想多花那次调用才关掉） |
 | `fetchMaxChars` / `downloadMaxBytes` | 6000 / 50MB | 抓取与下载上限 |
 
@@ -122,11 +122,12 @@ docs/DETAIL.md     功能说明与设计取舍
 - 索引是派生物，可随时从 markdown 重建；节点 id = 日期 + 标题 slug，同一天同标题会覆盖。
 - 自动续推仍需要**页面开着**：宿主无法往活会话追加消息（`cannot append outside a SessionStore`），指令由页面经 composer 同一条路提交。投递有守卫——输入框有草稿、有附件、或正在提交（`phase !== 'plain'`）时一律等待，绝不覆盖你正在打的字；队列 2 分钟过期。
 - **提问 = 暂停，不是收尾**：一轮结束时如果 agent 最后一句是在问用户（句末问号、「要不要 / 需不需要」开头、或短句里的「A 还是 B」），续推会暂停（dock 显示「等你回答」），任务保持打开、轮次保留；你回答的那一轮结束后续推自动接上。需要拍板的场景建议用 `ask_user_question`（带选项的卡片），它不会打断续推。
-- **上下文到 50% 先存事实再压缩**：`pressure.ratio ≥ compactAtPressure`（默认 0.5）时，插件先把这一轮的流水蒸馏成记忆节点并提交，再调用 `ctx.compaction.compactNow()` 强制压缩；压缩后如果压力只降了不到 2 个点，下一轮不会重复压（避免为一点波动连续烧模型调用）。两步都 fail-open，压缩失败不影响这一轮结束。
+- **上下文到 50% 先存事实再压缩（⚠️ 压缩部分依赖宿主，本机当前不可用）**：`pressure.ratio ≥ compactAtPressure`（默认 0.5）时，插件先把这一轮的流水蒸馏成记忆节点并提交，再调用 `ctx.compaction.compactNow()` 强制压缩；压缩后如果压力只降了不到 2 个点，下一轮不会重复压（避免为一点波动连续烧模型调用）。两步都 fail-open，压缩失败不影响这一轮结束。
 - **发起对话前也会查**：除了轮末，`agent/pre-step` 在**每轮第 1 步进入模型之前**再查一次窗口——所以“上一轮攒满、这一轮开新对话”时是**先压缩再对话**，模型看到的就是压缩后的历史。中间步骤（step>1）不压，避免在自己正踩的那一步下面改写历史。
 - **插话不消耗轮次、也不取消续推**：只有「指令驱动」的轮次才算一轮预算；你自己打字插一句，预算会被清零（人在掌舵时"是不是在空转"这个判据不成立），续推继续。
 - **轮次用完不静默停**：到 `autoContinueMaxRounds`（默认 8）时 dock 会弹一张决策卡——「续推轮次用完（8/8）：继续推进还是现在收尾？」。点「继续推进」= 轮次重置并立刻排一条授权指令；点「现在收尾」= 排一条收尾指令让 agent 蒸馏并关任务。两个按钮都走同一条页面投递路径。
 - `client.js` 改动后要刷新页面才轮到新客户端；`host/` 改动不会热重载，必须重启 DSH。
 - 任务分支残留在盘上（冲突后人工处理过、或任务没收尾就退出）时，下次同名任务会**接管**该分支，返回里带 `reusedBranch`；worktree 目录被删掉时收尾会报 `worktree commit failed`，不再当成「没有改动」。
+- **强制压缩需要宿主提供 `ctx.compaction`**。DSH 把它做成可替换槽位（抽象包 `@deepseek-ai/dsh-compaction` + 官方实现 `@deepseek-ai/dsh-compaction-basic`，随 `dsh-base` 发运）。本机 profile 原本把 compaction 组 `isolate: {compaction: true}` 且把行指向已禁用的 `dsh-super-code/compaction`，导致服务既不存在也不可见；修法是把那行改回 `@deepseek-ai/dsh-compaction-basic` 并去掉 isolate，重启后 `/state` 的 `compact.serviceSeen` 会变成 `yes`。服务缺失时插件只做"到线蒸馏"，不会报错。
 - 打开 `distillWithLlm` 后，每次收尾没带节点就产生**一次模型调用**；这是唯一会自己花钱的路径，默认关闭。蒸馏失败不会阻断收尾（回落成一条自动节点 + warning）。
 - `pdsh_fanout` 只产出提示词，真正的并发由 Harness 的 `subagent` 执行，深浅与模型策略留在框架侧。

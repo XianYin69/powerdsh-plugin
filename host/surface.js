@@ -223,7 +223,15 @@ export function createHandler(ctx, hooks) {
             session: sessionId ? { id: sessionId, enabled: isSessionActive(sessionId) } : null,
             inject: { ...injectDebug, cacheKeys: [...memoryCache.keys()] },
             journal: { ...journalDebug },
-            compact: { ...compactDebug, last: sessionId ? lastCompact.get(sessionId) ?? null : null },
+            compact: {
+              ...compactDebug,
+              last: sessionId ? lastCompact.get(sessionId) ?? null : null,
+              // The honest answer to "did it compact?": a missing backend must not
+              // look like "nothing needed compacting".
+              available: compactDebug.serviceSeen === 'yes',
+              unavailableReason:
+                compactDebug.serviceSeen === 'yes' ? null : '宿主没有注册 ctx.compaction（本 profile 未启用 compaction 实现）',
+            },
             auto: {
               ...autoDebug,
               pending: autoTimers.size,
@@ -921,6 +929,8 @@ function pressureOf(ctx, session) {
 }
 
 const agentRoots = new Map()
+/** The plugin's own root context: `get()` here can see服务 registered by other plugins. */
+let appCtx = null
 /** The visitor context that carries workingDirectory/workspaceRegistry/agents. */
 let hostCtx
 
@@ -975,6 +985,8 @@ const compactDebug = {
   lastRatio: null,
   lastPayloadKeys: '',
   serviceSeen: '', // 'yes' | 'no'：这个 profile 到底有没有 compaction 实现
+  serviceSource: '', // 'root' | 'child'：从哪个 ctx 取到的
+  probe: null, // 一次性探测：root/child 分别能不能 get 到 compaction/tokenMeter/llm
 }
 const compactedAt = new Map() // sessionId -> pressure ratio when we last compacted
 const lastCompact = new Map() // sessionId -> the last compaction report (for /state)
@@ -1153,9 +1165,42 @@ async function maybeCompact({ agent, sessionId, root, config, pressure }) {
     }
   }
 
-  const service =
-    (typeof hostCtx?.get === 'function' ? hostCtx.get('compaction') : undefined) ?? hostCtx?.compaction
+  // `compaction` is optional and deliberately NOT in the inject list (doing that
+  // once made the whole inject callback never run and removed every tool). The
+  // visitor context throws on plain property access for undeclared services, so
+  // only `get()` may be used here — reading `hostCtx.compaction` is what produced
+  // `cannot get property "compaction" without inject`.
+  // Probe both contexts: the injected child only answers for services it declared,
+  // while the plugin root can `get()` anything another plugin registered.
+  const probe = (source) => {
+    try {
+      return typeof source?.get === 'function' ? source.get('compaction') : undefined
+    } catch {
+      return undefined
+    }
+  }
+  let service = probe(appCtx)
+  let serviceSource = service ? 'root' : ''
+  if (!service) {
+    service = probe(hostCtx)
+    if (service) serviceSource = 'child'
+  }
   compactDebug.serviceSeen = service && typeof service.compactNow === 'function' ? 'yes' : 'no'
+  compactDebug.serviceSource = serviceSource
+  // One-shot evidence for the next restart: does `get()` see the neighbours at all?
+  if (!compactDebug.probe) {
+    const seen = (source, name) => {
+      try {
+        return Boolean(typeof source?.get === 'function' ? source.get(name) : undefined)
+      } catch {
+        return false
+      }
+    }
+    compactDebug.probe = {
+      root: { compaction: seen(appCtx, 'compaction'), tokenMeter: seen(appCtx, 'tokenMeter'), llm: seen(appCtx, 'llm') },
+      child: { compaction: seen(hostCtx, 'compaction'), tokenMeter: seen(hostCtx, 'tokenMeter'), llm: seen(hostCtx, 'llm') },
+    }
+  }
   if (service && typeof service.compactNow === 'function' && agent?.session) {
     try {
       const context = {
@@ -1603,6 +1648,7 @@ async function refreshForRoot(root) {
 // ---------------------------------------------------------------- wiring
 
 export function wire(ctx, config = {}) {
+  appCtx = ctx
   ctx.logger?.info?.('[powerdsh] wiring')
   hooksRefresh = refreshForRoot
   void refreshSessionPrefs()

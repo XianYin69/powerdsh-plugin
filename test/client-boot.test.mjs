@@ -458,3 +458,59 @@ describe('pdshContinueState (why the dock says what it says)', () => {
     assert.equal(partial.skipped, 0)
   })
 })
+
+describe('pdshGroupByTask (the list view can fold by task)', () => {
+  const { sandbox } = boot()
+  const group = sandbox.pdshGroupByTask
+  const plain = (value) => JSON.parse(JSON.stringify(value))
+  const titles = (groups) => groups.map((g) => `${g.task || '-'}:${g.nodes.map((n) => n.title).join('|')}`)
+  const ids = (groups) => groups.map((g) => `${g.task || '-'}:${g.nodes.map((n) => n.id).join(',')}`)
+
+  test('is exported at module scope for exactly this test', () => {
+    assert.equal(typeof group, 'function')
+  })
+
+  test('empty and junk input yield no groups', () => {
+    for (const value of [undefined, null, [], 'x', [null, {}, { title: 'no id' }]]) {
+      assert.deepEqual(plain(group(value)), [], `input ${JSON.stringify(value)}`)
+    }
+  })
+
+  test('groups are ordered by their newest node, and the unassigned bucket is last', () => {
+    const nodes = [
+      { id: 'a', title: '旧任务', task: 'task-001', created: '2026-12-01T00:00:00.000Z' },
+      { id: 'b', title: '新任务', task: 'task-002', created: '2026-12-05T00:00:00.000Z' },
+      { id: 'c', title: '手写记忆', created: '2026-12-06T00:00:00.000Z' },
+    ]
+    assert.deepEqual(titles(plain(group(nodes))), ['task-002:新任务', 'task-001:旧任务', '-:手写记忆'])
+  })
+
+  test('inside a group the newest node comes first', () => {
+    const nodes = [
+      { id: 'a1', title: '先', task: 'task-001', created: '2026-12-01T00:00:00.000Z' },
+      { id: 'a3', title: '后', task: 'task-001', created: '2026-12-03T00:00:00.000Z' },
+      { id: 'a2', title: '中', task: 'task-001', created: '2026-12-02T00:00:00.000Z' },
+    ]
+    assert.deepEqual(ids(plain(group(nodes))), ['task-001:a3,a2,a1'])
+  })
+
+  test('missing created values do not break the order', () => {
+    const nodes = [
+      { id: 'x', title: '没有时间', task: 'task-009' },
+      { id: 'y', title: '有时间', task: 'task-009', created: '2026-12-04T00:00:00.000Z' },
+    ]
+    const [only] = plain(group(nodes))
+    assert.equal(only.task, 'task-009')
+    assert.equal(only.nodes.length, 2)
+    assert.equal(only.nodes[0].id, 'y', 'the dated node sorts first')
+  })
+
+  test('equal timestamps keep their original order', () => {
+    const same = '2026-12-07T00:00:00.000Z'
+    const nodes = [
+      { id: '1', title: '一', task: 't', created: same },
+      { id: '2', title: '二', task: 't', created: same },
+    ]
+    assert.deepEqual(ids(plain(group(nodes))), ['t:1,2'])
+  })
+})

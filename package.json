@@ -10,7 +10,8 @@
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:watch": "node --test --watch test/*.test.mjs",
-    "accept": "node scripts/accept-readme.mjs"
+    "accept": "node scripts/accept-readme.mjs",
+    "bench": "node scripts/bench.mjs"
   },
   "exports": {
     ".": "./index.js",

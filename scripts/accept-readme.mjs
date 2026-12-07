@@ -101,6 +101,11 @@ if (routeClaim) {
   check(Number(routeClaim[1]) === 1, `README 的路由数 (${routeClaim[1]}) = 实现的 1 条 /pdsh/api`, `${actions.length} 个动作`)
 }
 
+// scripts/bench.mjs 是文档承诺的一部分：脚本在、README 提到它
+const benchScript = await fs.stat(path.join(root, 'scripts', 'bench.mjs')).then(() => true, () => false)
+check(benchScript, 'scripts/bench.mjs 存在')
+check(/npm run bench/.test(README), 'README 提到 npm run bench')
+
 const normalize = (raw) => {
   if (raw === 'true') return true
   if (raw === 'false') return false
@@ -247,6 +252,15 @@ if (liveBase) {
   if (target) {
     const list = await call('memory.list', { method: 'POST', body: { root: target.root, limit: 20 } })
     check(list.status === 200 && Array.isArray(list.json.nodes), 'memory.list 可用', target.title)
+
+    // 导出是 host 侧新路由：进程没重启时会 404，这不是失败，是"该重启了"
+    const exported = await call('memory.export', { method: 'POST', body: { root: target.root } })
+    if (exported.json && /unknown action/.test(String(exported.json.error ?? ''))) {
+      results.notes.push('memory.export 尚未在活体生效 → host 需要重启')
+    } else {
+      check(exported.status === 200 && exported.json.ok === true, 'memory.export 可用', exported.json?.path)
+      check((exported.json.nodes ?? 0) >= 0 && (exported.json.bytes ?? 0) > 0, 'memory.export 写出了文件', `${exported.json.bytes} 字节`)
+    }
     const missingRoot = await call('memory.list', { method: 'POST', body: {} })
     check(missingRoot.status === 400, '缺 root 返回 400')
   }

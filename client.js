@@ -209,6 +209,45 @@ function pdshContinueState(input) {
   return { state: 'running', rounds: rounds, reason: reason, queued: queued, fired: fired, skipped: skipped }
 }
 
+/**
+ * Group memory nodes by the task that produced them.
+ *
+ * Pure: the board's list view borrows it, and the shape is testable without a
+ * browser. Groups are ordered by their newest node (newest task first), nodes
+ * inside a group are newest first too; nodes with no task fall into one
+ * "unassigned" bucket that always sorts last.
+ *
+ * @returns {Array<{task: string, nodes: object[]}>} `task` is '' for the
+ *   unassigned bucket.
+ */
+function pdshGroupByTask(nodes) {
+  var list = Array.isArray(nodes) ? nodes.filter(function (node) { return node && node.id !== undefined }) : []
+  var byTask = {}
+  var order = []
+  list.forEach(function (node, index) {
+    var key = node.task ? String(node.task) : ''
+    if (!byTask[key]) {
+      byTask[key] = { task: key, nodes: [], newest: '', first: index }
+      order.push(key)
+    }
+    byTask[key].nodes.push(node)
+    var created = typeof node.created === 'string' ? node.created : ''
+    if (created > byTask[key].newest) byTask[key].newest = created
+  })
+  var groups = order.map(function (key) { return byTask[key] })
+  groups.forEach(function (group) {
+    group.nodes = group.nodes.slice().sort(function (a, b) {
+      return String(b.created || '').localeCompare(String(a.created || ''))
+    })
+  })
+  groups.sort(function (a, b) {
+    if (!a.task !== !b.task) return a.task ? -1 : 1 // unassigned last
+    if (a.newest !== b.newest) return String(b.newest).localeCompare(String(a.newest))
+    return a.first - b.first
+  })
+  return groups.map(function (group) { return { task: group.task, nodes: group.nodes } })
+}
+
 window.__ModuleLoader__.load({
   id: 'powerdsh',
   factory(require) {
@@ -230,6 +269,10 @@ window.__ModuleLoader__.load({
       'board.empty': '还没有记忆节点。跑完一个任务后会自动生成。',
       'board.reindex': '重建索引',
       'board.export': '导出',
+      'board.group': '按任务分组',
+      'board.ungroup': '平铺',
+      'board.unassigned': '未分任务',
+      'board.groupCount': '{n} 条',
       'board.exported': '已导出 {path}（{n} 条）',
       'board.exportFailed': '导出失败',
       'board.refresh': '刷新',
@@ -284,6 +327,10 @@ window.__ModuleLoader__.load({
       'dock.rounds': '续推 {n}',
       'dock.continueIdle': '续推待命',
       'dock.continuePending': '续推待投递',
+      'dock.awaitingUser': '等你回答',
+      'dock.decision': '续推轮次用完（{rounds}/{max}）：继续推进还是现在收尾？',
+      'dock.decisionMore': '继续推进',
+      'dock.decisionClose': '现在收尾',
       'board.auto': '自动续推',
       'board.autoStats': '续推 {queued} 排队 / {fired} 投递 / {skipped} 跳过',
     }
@@ -297,6 +344,10 @@ window.__ModuleLoader__.load({
       'board.empty': 'No memory nodes yet. They appear after a task finishes.',
       'board.reindex': 'Rebuild index',
       'board.export': 'Export',
+      'board.group': 'Group by task',
+      'board.ungroup': 'Flat',
+      'board.unassigned': 'Unassigned',
+      'board.groupCount': '{n} nodes',
       'board.exported': 'Exported {path} ({n} nodes)',
       'board.exportFailed': 'Export failed',
       'board.refresh': 'Refresh',
@@ -351,6 +402,10 @@ window.__ModuleLoader__.load({
       'dock.rounds': 'continued {n}',
       'dock.continueIdle': 'continue idle',
       'dock.continuePending': 'continuation pending',
+      'dock.awaitingUser': 'waiting for you',
+      'dock.decision': 'Round budget used up ({rounds}/{max}) — keep going or close now?',
+      'dock.decisionMore': 'Keep going',
+      'dock.decisionClose': 'Close now',
       'board.auto': 'Auto-continue',
       'board.autoStats': 'continue {queued} queued / {fired} fired / {skipped} skipped',
     }
@@ -805,6 +860,12 @@ window.__ModuleLoader__.load({
           var selectedState = React.useState('')
           var selected = selectedState[0]
           var setSelected = selectedState[1]
+          var groupState = React.useState(false)
+          var grouped = groupState[0]
+          var setGrouped = groupState[1]
+          var collapsedState = React.useState({})
+          var collapsed = collapsedState[0]
+          var setCollapsed = collapsedState[1]
 
           var root = data && data.status && data.status.root ? data.status.root : undefined
           var projects = (data && data.projects) || []
@@ -917,6 +978,67 @@ window.__ModuleLoader__.load({
             )
           }
 
+          function renderNode(node) {
+            return h(
+              'div',
+              {
+                key: node.id,
+                onClick: function () {
+                  open(node.id)
+                },
+                style: { padding: '9px 12px', borderBottom: '1px solid ' + C.line, cursor: 'pointer' },
+              },
+              h('div', { style: { fontSize: 12, color: C.text, marginBottom: 3 } }, node.title),
+              h('div', { style: { fontSize: 11, color: C.sub, lineHeight: 1.55 } }, node.summary || '—'),
+              h(
+                'div',
+                { style: { display: 'flex', gap: 5, marginTop: 5, flexWrap: 'wrap' } },
+                (node.tags || []).map(function (value) {
+                  return chip(String(value))
+                }),
+                h('span', { style: { fontSize: 10, color: C.sub } }, node.id),
+              ),
+            )
+          }
+
+          function renderList() {
+            if (!grouped) return nodes.map(renderNode)
+            return pdshGroupByTask(nodes).map(function (group) {
+              var key = group.task || ' unassigned'
+              var shut = collapsed[key] === true
+              return h(
+                'div',
+                { key: 'group' + key },
+                h(
+                  'div',
+                  {
+                    onClick: function () {
+                      var next = Object.assign({}, collapsed)
+                      next[key] = !shut
+                      setCollapsed(next)
+                    },
+                    style: {
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '6px 12px',
+                      background: C.layer,
+                      borderBottom: '1px solid ' + C.line,
+                      cursor: 'pointer',
+                      fontSize: 11,
+                      color: C.sub,
+                      position: 'sticky',
+                      top: 0,
+                    },
+                  },
+                  h('span', null, (shut ? '▸ ' : '▾ ') + (group.task || t('board.unassigned'))),
+                  h('span', null, t('board.groupCount', { n: group.nodes.length })),
+                ),
+                shut ? null : group.nodes.map(renderNode),
+              )
+            })
+          }
+
           return h(
             'div',
             { style: { display: 'flex', flexDirection: 'column', height: '100%', background: C.bg, color: C.text } },
@@ -962,6 +1084,11 @@ window.__ModuleLoader__.load({
               button(t('board.graph'), function () {
                 setView('graph')
               }, { primary: view === 'graph', title: t('board.graph') }),
+              view === 'list'
+                ? button(grouped ? t('board.ungroup') : t('board.group'), function () {
+                    setGrouped(!grouped)
+                  }, { primary: grouped, title: t('board.group') })
+                : null,
               button(t('board.reindex'), reindex),
               button(t('board.export'), exportMemory),
               button(t('board.refresh'), function () {
@@ -998,28 +1125,7 @@ window.__ModuleLoader__.load({
                       open(node.id)
                     },
                   })
-                : nodes.map(function (node) {
-                    return h(
-                      'div',
-                      {
-                        key: node.id,
-                        onClick: function () {
-                          open(node.id)
-                        },
-                        style: { padding: '9px 12px', borderBottom: '1px solid ' + C.line, cursor: 'pointer' },
-                      },
-                      h('div', { style: { fontSize: 12, color: C.text, marginBottom: 3 } }, node.title),
-                      h('div', { style: { fontSize: 11, color: C.sub, lineHeight: 1.55 } }, node.summary || '—'),
-                      h(
-                        'div',
-                        { style: { display: 'flex', gap: 5, marginTop: 5, flexWrap: 'wrap' } },
-                        (node.tags || []).map(function (value) {
-                          return chip(String(value))
-                        }),
-                        h('span', { style: { fontSize: 10, color: C.sub } }, node.id),
-                      ),
-                    )
-                  }),
+                : renderList(),
             ),
           )
         }
@@ -1047,6 +1153,18 @@ window.__ModuleLoader__.load({
             }
           }, [load])
 
+          // 轮次用完时的两个选择：再来一轮（轮次重置）或现在收尾。两条都走同一个队列，
+          // 由页面投递，和自动续推同一条路。
+          function grant(mode) {
+            var target = (data && data.status && data.status.root) || root
+            if (!sessionId || !target) return
+            apiPost('continue.grant', { session: sessionId, root: target, mode: mode })
+              .then(function () {
+                load()
+              })
+              .catch(function () {})
+          }
+
           var status = (data && data.status) || {}
           var root = status.root
           var enabled = data && data.session ? data.session.enabled !== false : true
@@ -1068,9 +1186,15 @@ window.__ModuleLoader__.load({
               ? t('dock.continuePending')
               : cont.state === 'running'
               ? t('dock.rounds', { n: cont.rounds || 1 })
+              : cont.reason === 'awaiting-user'
+              ? t('dock.awaitingUser')
               : t('dock.continueIdle')
           var pct = pressure && pressure.ratio ? Math.min(100, Math.round(pressure.ratio * 100)) : 0
+          var decision = data && data.decision
           return h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+            h(
             'div',
             { style: { display: 'flex', alignItems: 'center', gap: 9, fontSize: 11, color: C.sub, padding: '2px 2px 0', flexWrap: 'wrap' } },
             h('span', {
@@ -1094,6 +1218,20 @@ window.__ModuleLoader__.load({
             button(t('dock.open'), function () {
               openBoard(sessionId)
             }),
+            ),
+            decision
+              ? h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, padding: '0 2px 2px', flexWrap: 'wrap' } },
+                  h('span', { style: { color: C.accent } }, t('dock.decision', { rounds: decision.rounds || 0, max: decision.maxRounds || 0 })),
+                  button(t('dock.decisionMore'), function () {
+                    grant('more')
+                  }, { primary: true }),
+                  button(t('dock.decisionClose'), function () {
+                    grant('close')
+                  }),
+                )
+              : null,
           )
         }
 

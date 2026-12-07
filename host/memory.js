@@ -246,6 +246,19 @@ export async function injectText(root, capTokens) {
   return lines.join('\n')
 }
 
+/**
+ * Read one node's body straight from its index entry's file.
+ *
+ * `readNode` re-reads the whole index per call, which is fine for one node and
+ * quadratic for an export over hundreds — callers that already hold the entry
+ * use this instead.
+ */
+export async function readNodeBody(root, entry) {
+  if (!entry || !entry.file) return null
+  const text = await fs.readFile(path.join(root, entry.file), 'utf8').catch(() => null)
+  return text === null ? null : parseNodeFile(text).body
+}
+
 export async function readNode(root, id) {
   const entry = (await loadIndex(root)).find((e) => e.id === id)
   if (!entry) return null

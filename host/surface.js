@@ -23,6 +23,7 @@ import {
   injectText,
   loadIndex,
   readNode,
+  readNodeBody,
   search,
   startTask,
   writeNode,
@@ -113,6 +114,7 @@ const ORCHESTRATION_POLICY = [
   '- 取记忆先 `pdsh_memory_search` 看摘要，确认要细节才 `pdsh_memory_get`（默认 4000 字符上限）。',
   '- 一轮能做完的小改动不要拆；拆片本身也要花 token。',
   '- 写入类产物一律用中文：`pdsh_task_done` 的节点（标题/摘要/正文/标签）与 `pdsh_journal_note` 的流水都写中文，跟随用户语言；记忆是给人看的，不要写成英文。',
+  '- 需要用户拍板时用 `ask_user_question`（带选项的卡片），不要用纯文字提问；宿主会把「提问」当作暂停而不是收尾——纯文字提问会让续推暂停等你回答，答完那轮结束才接上。',
 ].join('\n')
 
 /**
@@ -210,6 +212,7 @@ export function createHandler(ctx, hooks) {
               rounds: sessionId ? autoRounds.get(sessionId)?.rounds ?? 0 : null,
             },
             pressure: sessionId ? pressureBySession.get(sessionId) ?? null : null,
+            decision: sessionId ? autoDecision.get(sessionId) ?? null : null,
             continue: fresh ? { text: fresh.text, taskId: fresh.taskId, round: fresh.round, ageMs: Date.now() - fresh.at } : null,
           })
         }
@@ -217,8 +220,44 @@ export function createHandler(ctx, hooks) {
           const sessionId = pick('session')
           if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
           const had = continueQueue.delete(sessionId)
-          if (had) autoDebug.fired += 1
+          if (had) {
+            autoDebug.fired += 1
+            // The directive was delivered: the coming turn is the autonomous one.
+            autonomousPending.add(sessionId)
+          }
           return send(res, 200, { ok: true, delivered: had })
+        }
+        case 'continue.grant': {
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const mode = String(pick('mode') ?? 'more')
+          const pending = autoDecision.get(sessionId)
+          autoDecision.delete(sessionId)
+          // Restart the round budget for the same task: the counter is keyed by
+          // task id, so 0 makes the next decision round-1 again.
+          autoRounds.delete(sessionId)
+          const state = await loadState(root)
+          const task = state.activeTask
+          if (!task) return send(res, 409, { ok: false, reason: 'no active task' })
+          const directive =
+            mode === 'close'
+              ? [
+                  `[PowerDSH 收尾请求] 用户已确认任务 ${task.id} 可以收尾。`,
+                  `目标：${task.goal || '（未填写）'}`,
+                  '请立刻调用 `pdsh_task_done`：给出 summary 与 1-4 条中文记忆节点（标题/摘要/标签/正文），不要再继续扩展工作。',
+                ].join('\n')
+              : [
+                  `[PowerDSH 续推授权] 用户同意任务 ${task.id} 再跑一轮（此前因轮次上限暂停）。`,
+                  `目标：${task.goal || '（未填写）'}`,
+                  `已用 ${pending?.rounds ?? '?'} 轮 / 上限 ${pending?.maxRounds ?? '?'}；轮次已重置。`,
+                  '请接着上次停下的地方继续推进；目标达成或确实推不动时调 `pdsh_task_done` 收尾。',
+                ].join('\n')
+          continueQueue.set(sessionId, { text: directive, taskId: task.id, round: 0, at: Date.now() })
+          autoDebug.queued += 1
+          autoDebug.lastReason = mode === 'close' ? 'grant-close' : 'grant-more'
+          return send(res, 200, { ok: true, mode, task: task.id, queued: true })
         }
         case 'session.toggle': {
           const sessionId = pick('session')
@@ -229,6 +268,7 @@ export function createHandler(ctx, hooks) {
           if (!enabled) {
             clearAutoTimer(sessionId)
             autoRounds.delete(sessionId)
+            autonomousPending.delete(sessionId)
           }
           const root = pick('root')
           if (root) await hooks?.onProjectChanged?.(root)
@@ -282,8 +322,10 @@ export function createHandler(ctx, hooks) {
           const entries = await loadIndex(root)
           const nodes = []
           for (const entry of entries.slice(0, 500)) {
-            const node = await readNode(root, entry.id)
-            if (node) nodes.push({ ...entry, body: node.body })
+            // readNode() would re-read the whole index per node; the entry
+            // already names its file, so read that instead.
+            const body = await readNodeBody(root, entry)
+            if (body !== null) nodes.push({ ...entry, body })
           }
           const markdown = renderExport({ project: path.basename(root), generatedAt: nowIso(), nodes })
           const file = resolveInProject(root, `${nowIso().slice(0, 10)}-memory.md`, '.pdsh/exports')
@@ -554,6 +596,8 @@ export function createTools(ctx) {
         if (sessionId) {
           clearAutoTimer(sessionId)
           autoRounds.delete(sessionId)
+          autoDecision.delete(sessionId)
+          autonomousPending.delete(sessionId)
         }
         try {
           await ctx.workingDirectory.set(exec.agent, root)
@@ -896,6 +940,11 @@ const autoDebug = {
  * SessionStore"), so the directive is queued and the open page submits it
  * through the composer's own input actions — the same path a user's Enter uses.
  */
+const autoDecision = new Map() // sessionId -> { kind, taskId, rounds, maxRounds, at }
+
+/** Sessions whose NEXT turn is continuation-driven (set when the page acks a directive). */
+const autonomousPending = new Set()
+
 const continueQueue = new Map() // sessionId -> { text, taskId, round, at }
 const CONTINUE_TTL_MS = 120_000
 
@@ -952,6 +1001,54 @@ export function continuationDirective(task, root, rounds, maxRounds, pressure) {
 }
 
 /**
+ * Did the assistant end its turn by asking the user something?
+ *
+ * Auto-continue must PAUSE here, not queue another "keep going": the question is
+ * part of the task, not the end of it, and over-writing it with a directive would
+ * both lose the answer and talk past the human. Heuristic on purpose — the last
+ * non-empty line, minus code fences — because the alternative (a tool round-trip
+ * for every polite question) costs more than it is worth.
+ */
+export function detectQuestion(text) {
+  const source = String(text ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .trim()
+  if (!source) return false
+  const lines = source
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const last = lines[lines.length - 1] ?? ''
+  if (!last) return false
+  if (/[？?]\s*$/.test(last)) return true
+  // 「要我 A 还是 B」without a question mark is still a question
+  if (/^(要不要|是否需要|需要我|要我|是否|能否|可以吗|行吗|可以么|好吗)/.test(last)) return true
+  if (/(吗|呢)[。.!！]?$/.test(last)) return true
+  // a short closing line offering a choice is a decision the human owns
+  return last.length <= 40 && /还是/.test(last)
+}
+
+/**
+ * How much of the round budget this task has burned.
+ *
+ * Only a turn that a continuation directive started burns a round. A turn the
+ * human started is an INTERJECTION, not a round: the user is steering, so the
+ * "am I spinning?" guard restarts and continuation keeps going. Without this,
+ * every time the user typed, the budget shrank and a working task looked
+ * cancelled.
+ *
+ * @returns {used} rounds already burned (0-based), {round} the 1-based round
+ *   about to be queued, {exhausted} whether the budget is spent.
+ */
+export function continueBudget({ previous, taskId, wasAutonomous, maxRounds } = {}) {
+  const sameTask = Boolean(previous && previous.taskId === taskId)
+  const burned = sameTask ? Number(previous.rounds) || 0 : 0
+  const used = wasAutonomous ? burned : 0
+  const cap = Number(maxRounds) > 0 ? Number(maxRounds) : 8
+  return { used, exhausted: used >= cap, round: used + 1, maxRounds: cap }
+}
+
+/**
  * The auto-continue gate as a pure function: facts in, decision out.
  *
  * Exported so the rules can be tested without a live `session/event` — the
@@ -959,17 +1056,20 @@ export function continuationDirective(task, root, rounds, maxRounds, pressure) {
  *
  * @returns `{queue: false, why}` for any refusal, `{queue: true, rounds, maxRounds, why}` when a directive should be queued.
  */
-export function continueDecision({ activeTask, config, reason, rounds }) {
+export function continueDecision({ activeTask, config, reason, rounds, askedUser }) {
   if (!activeTask) return { queue: false, why: 'no-active-task' }
   if (config?.autoContinue === false) return { queue: false, why: 'disabled' }
+  // Pause for the human: the task stays open and the round counter is kept, so
+  // the answer's next turn picks the task back up instead of starting over.
+  if (askedUser) return { queue: false, why: 'awaiting-user' }
   if (reason && reason !== 'completed') return { queue: false, why: `turn-${reason}` }
   const maxRounds = Number(config?.autoContinueMaxRounds ?? 8)
-  const used = Number(rounds ?? 1)
-  if (used > maxRounds) return { queue: false, why: 'round-budget', maxRounds }
-  return { queue: true, why: `round-${used}`, rounds: used, maxRounds }
+  const used = Math.max(0, Number(rounds) || 0)
+  if (used >= maxRounds) return { queue: false, why: 'round-budget', maxRounds }
+  return { queue: true, why: `round-${used + 1}`, rounds: used, round: used + 1, maxRounds }
 }
 
-async function scheduleContinue({ agent, sessionId, root, config, payload }) {
+async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser }) {
   if (!sessionId) return
   const state = await loadState(root)
   if (!state.activeTask) {
@@ -987,15 +1087,35 @@ async function scheduleContinue({ agent, sessionId, root, config, payload }) {
   const reason = payload?.reason?.kind
   const taskId = state.activeTask.id
   const previous = autoRounds.get(sessionId)
-  const rounds = previous && previous.taskId === taskId ? previous.rounds + 1 : 1
-  const decision = continueDecision({ activeTask: state.activeTask, config, reason, rounds })
+  const wasAutonomous = autonomousPending.delete(sessionId)
+  const budget = continueBudget({
+    previous,
+    taskId,
+    wasAutonomous,
+    maxRounds: Number(config?.autoContinueMaxRounds ?? 8),
+  })
+  const rounds = budget.used
+  const decision = continueDecision({ activeTask: state.activeTask, config, reason, rounds, askedUser })
   if (!decision.queue) {
     autoDebug.skipped += 1
     autoDebug.lastReason = decision.why
+    if (decision.why === 'round-budget') {
+      // Never stop silently at the budget: leave a decision for the human, with
+      // the task still open so "继续" can resume where it stopped.
+      autoDecision.set(sessionId, {
+        kind: 'round-budget',
+        taskId,
+        rounds,
+        maxRounds: decision.maxRounds,
+        at: Date.now(),
+      })
+    }
+    if (decision.why === 'awaiting-user') autoDecision.delete(sessionId)
     return
   }
+  autoDecision.delete(sessionId)
   const maxRounds = decision.maxRounds
-  autoRounds.set(sessionId, { taskId, rounds })
+  autoRounds.set(sessionId, { taskId, rounds: budget.round })
   clearAutoTimer(sessionId)
   const delay = Math.max(500, Number(config.autoContinueDelayMs ?? 2500))
   const timer = setTimeout(() => {
@@ -1013,10 +1133,10 @@ async function scheduleContinue({ agent, sessionId, root, config, payload }) {
           autoDebug.lastReason = 'task-closed'
           return
         }
-        const directive = continuationDirective(fresh.activeTask, root, rounds, maxRounds, pressureBySession.get(sessionId))
-        continueQueue.set(sessionId, { text: directive, taskId, round: rounds, at: Date.now() })
+        const directive = continuationDirective(fresh.activeTask, root, budget.round, maxRounds, pressureBySession.get(sessionId))
+        continueQueue.set(sessionId, { text: directive, taskId, round: budget.round, at: Date.now() })
         autoDebug.queued += 1
-        autoDebug.lastReason = `round-${rounds} queued`
+        autoDebug.lastReason = `round-${budget.round} queued`
       } catch (error) {
         autoDebug.errors += 1
         autoDebug.lastError = String(error?.message ?? error)
@@ -1209,17 +1329,23 @@ export async function recordTurn(session, { turn, reason } = {}, root, config) {
     // user/message carries no turn number, so scope the turn by its start event
     const start = (fresh ?? []).findIndex((event) => event?.type === 'turn/start' && event?.data?.turn === turn)
     const scoped = start >= 0 ? fresh.slice(start) : fresh
+    let lastAssistant = ''
+    for (const event of scoped) {
+      if (event?.type !== 'assistant/message') continue
+      const body = messageText(event.data?.message)
+      if (body) lastAssistant = body
+    }
     const markdown = renderTurn({ turn, reason, events: scoped, maxChars: Number(config?.journalTurnMaxChars ?? 4000) })
     if (!markdown) {
       journalDebug.skipped += 1
-      return { ok: false, reason: 'empty-turn' }
+      return { ok: false, reason: 'empty-turn', lastAssistant }
     }
     const state = await loadState(root)
     const taskId = state.activeTask?.id ?? 'ad-hoc'
     const file = await appendJournal(root, taskId, markdown)
     journalDebug.turns += 1
     journalDebug.chars += markdown.length
-    return { ok: true, task: taskId, file: path.relative(root, file), chars: markdown.length }
+    return { ok: true, task: taskId, file: path.relative(root, file), chars: markdown.length, lastAssistant }
   } catch (error) {
     journalDebug.skipped += 1
     journalDebug.lastError = String(error?.message ?? error)
@@ -1247,7 +1373,8 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     // memory, and continuing them would queue directives no page can deliver.
     if (agent?.session?.header?.parentSession) return
     pressureBySession.set(sessionId, pressureOf(live, agent?.session))
-    await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
+    const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
+    const askedUser = detectQuestion(recorded?.lastAssistant)
     if (config.autoCommit !== false) {
       const state = await loadState(root)
       await commitPathsToBranch(
@@ -1257,7 +1384,7 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         `pdsh: snapshot ${nowIso()}${state.activeTask ? ` (${state.activeTask.id})` : ''}`,
       )
     }
-    await scheduleContinue({ agent, sessionId, root, config, payload })
+    await scheduleContinue({ agent, sessionId, root, config, payload, askedUser })
   } catch (error) {
     autoDebug.errors += 1
     autoDebug.lastError = String(error?.message ?? error)

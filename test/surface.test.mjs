@@ -248,6 +248,37 @@ async function gitBranchExists(root) {
   return (await git(root, 'rev-parse', '--verify', '--quiet', `refs/heads/${MEMORY_BRANCH}`)).ok
 }
 
+describe('continue.grant (the decision card at the round budget)', () => {
+  test('grants another round with a directive the page can deliver', async () => {
+    const { root } = await makeRepo({ name: 'grant' })
+    await authorizeProject(root)
+    const started = await call('task.start', { method: 'POST', body: { root, goal: '跑满轮次', worktree: false } })
+    assert.equal(started.status, 200)
+
+    const more = await call('continue.grant', { method: 'POST', body: { session: 'ses-grant', root, mode: 'more' } })
+    assert.equal(more.status, 200)
+    assert.equal(more.json.queued, true)
+    const state = await call('state', { session: 'ses-grant', query: { root } })
+    assert.match(state.json.continue.text, /\[PowerDSH 续推授权\]/)
+
+    const close = await call('continue.grant', { method: 'POST', body: { session: 'ses-grant', root, mode: 'close' } })
+    assert.equal(close.status, 200)
+    const after = await call('state', { session: 'ses-grant', query: { root } })
+    assert.match(after.json.continue.text, /\[PowerDSH 收尾请求\]/)
+    assert.match(after.json.continue.text, /pdsh_task_done/)
+  })
+
+  test('refuses without a session, without a root, or without an active task', async () => {
+    const { root } = await makeRepo({ name: 'grant-bad' })
+    await authorizeProject(root)
+    assert.equal((await call('continue.grant', { method: 'POST', body: { root } })).status, 400)
+    assert.equal((await call('continue.grant', { method: 'POST', body: { session: 's' } })).status, 400)
+    const noTask = await call('continue.grant', { method: 'POST', body: { session: 's', root } })
+    assert.equal(noTask.status, 409)
+    assert.match(noTask.json.reason, /no active task/)
+  })
+})
+
 describe('path safety (downloads and saved pages)', () => {
   test('safeRelativePath drops traversal, absolute roots and query strings', () => {
     assert.equal(safeRelativePath('../../escape.txt'), 'escape.txt')

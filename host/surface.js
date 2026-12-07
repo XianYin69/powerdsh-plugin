@@ -40,15 +40,30 @@ const UNIVERSAL_PROMPT = [
 
 // ------------------------------------------------------------- web (host side)
 
-/** Keep every written file inside the project root. */
-function resolveInProject(root, relative, fallbackDir) {
-  const cleaned = String(relative ?? '')
-    .replace(/^[/\\]+/, '')
-    .replace(/\.\.[/\\]/g, '')
-    .split(/[?#]/)[0]
-  const target = cleaned || path.join(fallbackDir ?? '.pdsh/downloads', `file-${Date.now().toString(36)}`)
-  const full = path.resolve(root, target)
-  if (!full.startsWith(path.resolve(root))) throw new Error('path escapes the project root')
+/**
+ * A caller-supplied path reduced to safe relative segments.
+ *
+ * `path.join('.pdsh', 'downloads', '../../x')` already collapses to `x` before
+ * any sanitiser sees it, so traversal has to be removed *before* joining — and
+ * the result is then checked against the intended base directory, not merely
+ * against the project root: a download must not be able to land on `src/`.
+ */
+export function safeRelativePath(relative) {
+  return String(relative ?? '')
+    .replace(/[?#].*$/, '')
+    .split(/[\\/]+/)
+    .filter((part) => part && part !== '.' && part !== '..' && !/^[A-Za-z]:$/.test(part))
+    .join('/')
+}
+
+/** Resolve `relative` under `baseDir` (project-relative), refusing escapes. */
+export function resolveInProject(root, relative, baseDir = '.') {
+  const base = path.resolve(root, baseDir)
+  const safe = safeRelativePath(relative) || `file-${Date.now().toString(36)}`
+  const full = path.resolve(base, safe)
+  if (full !== base && !full.startsWith(base + path.sep)) {
+    throw new Error(`path escapes ${baseDir}`)
+  }
   return full
 }
 
@@ -641,7 +656,7 @@ export function createTools(ctx) {
             .replace(/^https?:\/\//, '')
             .replace(/[^\p{L}\p{N}]+/gu, '-')
             .slice(0, 80)
-          const file = resolveInProject(root, path.join('.pdsh', 'pages', `${slug}.md`))
+          const file = resolveInProject(root, `${slug}.md`, '.pdsh/pages')
           await fs.mkdir(path.dirname(file), { recursive: true })
           await fs.writeFile(file, `# ${args.url}\n\n抓取时间：${nowIso()}\n状态：${response.status}\n\n${text}\n`, 'utf8')
           saved = path.relative(root, file)
@@ -695,7 +710,7 @@ export function createTools(ctx) {
             return 'download.bin'
           }
         })()
-        const file = resolveInProject(root, path.join('.pdsh', 'downloads', args.filename ?? guessed))
+        const file = resolveInProject(root, args.filename ?? guessed, '.pdsh/downloads')
         await fs.mkdir(path.dirname(file), { recursive: true })
         await fs.writeFile(file, buffer)
         return JSON.stringify(

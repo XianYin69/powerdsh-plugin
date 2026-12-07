@@ -5,7 +5,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { authorizeProject } from '../host/project.js'
-import { MEMORY_BRANCH, git, journalDir, loadState, tasksDir } from '../host/core.js'
+import { MEMORY_BRANCH, git, journalDir, loadState, saveState, tasksDir } from '../host/core.js'
 import { finishTask, startTask } from '../host/memory.js'
 import { branchTip, cleanupAll, isolateHome, listFiles, makeRepo, read, revOut, treeFiles } from './helpers.mjs'
 
@@ -51,6 +51,52 @@ describe('startTask', () => {
     assert.equal(second.ok, false)
     assert.match(second.reason, /already active/)
     assert.equal(second.task.id, 'task-001')
+  })
+})
+
+describe('task worktree lifecycle', () => {
+  test('a leftover task branch is attached, not recorded as a phantom worktree', async () => {
+    const { root } = await makeRepo({ name: 'stale' })
+    await authorizeProject(root)
+    // a branch from an earlier task that was never closed: no worktree on disk
+    assert.equal((await git(root, 'branch', 'PowerDSH-task-002', MEMORY_BRANCH)).ok, true)
+    await saveState(root, { activeTask: null, taskSeq: 1, lastCommit: null, warnings: [] })
+
+    const started = await startTask(root, { goal: '接管残留分支' })
+    assert.equal(started.ok, true)
+    assert.equal(started.task.id, 'task-002')
+    assert.equal(started.reusedBranch, 'PowerDSH-task-002', 'the caller is told it reattached')
+    assert.ok(await fs.stat(path.join(started.task.worktree, '.git')), 'the worktree really exists')
+    assert.equal(
+      revOut(await git(started.task.worktree, 'rev-parse', '--abbrev-ref', 'HEAD')),
+      'PowerDSH-task-002',
+      'attached to the existing branch, not a fresh one',
+    )
+
+    // and it closes like any other task
+    const done = await finishTask(root, { summary: '接管后正常收尾' })
+    assert.equal(done.ok, true)
+    assert.equal(done.merge.ok, true)
+  })
+
+  test('a fresh task is not flagged as reused', async () => {
+    const { root } = await makeRepo({ name: 'fresh' })
+    await authorizeProject(root)
+    const started = await startTask(root, { goal: '全新任务' })
+    assert.equal(started.ok, true)
+    assert.equal(started.reusedBranch, undefined)
+  })
+
+  test('a vanished worktree is reported instead of "nothing to commit"', async () => {
+    const { root } = await makeRepo({ name: 'gone' })
+    await authorizeProject(root)
+    const started = await startTask(root, { goal: 'worktree 被删掉', worktree: true })
+    await fs.rm(started.task.worktree, { recursive: true, force: true })
+
+    const report = await finishTask(root, { summary: '收尾时 worktree 已不在' })
+    assert.equal(report.ok, true, 'the task still closes')
+    assert.equal(report.commits.code.ok, false, 'the failure is carried, not swallowed')
+    assert.match(report.warnings.join('\n'), /worktree commit failed/)
   })
 })
 

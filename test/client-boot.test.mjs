@@ -49,22 +49,29 @@ const react = {
 }
 
 /** A ctx shaped like the shell's: effect, optional service inject, slots, locale. */
-function fakeCtx() {
+function fakeCtx(services = {}) {
   const slots = []
   const tabs = []
   const dicts = []
+  const injects = []
   const child = {
     effect: (fn) => fn(),
     sidebarRightTabs: { register: (config) => { tabs.push(config); return () => {} } },
+    sidebarRight: services.sidebarRight,
     // the shell resolves the optional service through get()
-    get: (name) => (name === 'sidebarRightTabs' ? child.sidebarRightTabs : undefined),
+    get: (name) => {
+      if (name in services) return services[name]
+      if (name === 'sidebarRightTabs') return child.sidebarRightTabs
+      return undefined
+    },
   }
   const ctx = {
     effect(fn) {
       const disposer = fn()
       return typeof disposer === 'function' ? disposer : () => {}
     },
-    inject(_names, fn) {
+    inject(names, fn) {
+      injects.push(Array.isArray(names) ? names : [names])
       if (typeof fn === 'function') fn(child)
       return () => {}
     },
@@ -89,7 +96,7 @@ function fakeCtx() {
       },
     },
   }
-  return { ctx, slots, tabs, dicts }
+  return { ctx, slots, tabs, dicts, injects }
 }
 
 describe('client module boot', () => {
@@ -256,5 +263,184 @@ describe('localization (flat dictionaries only)', () => {
       assert.match(zh[key], /\{\w+\}/, `zh["${key}"] needs a {placeholder}`)
       assert.match(en[key], /\{\w+\}/, `en["${key}"] needs a {placeholder}`)
     }
+  })
+})
+
+describe('pdshOpenBoard (the "看板" button)', () => {
+  const { sandbox } = boot()
+  const open = sandbox.pdshOpenBoard
+
+  test('is exported at module scope for exactly this test', () => {
+    assert.equal(typeof open, 'function')
+  })
+
+  test('kind comes first: openTabIn(sessionId, kind, options)', () => {
+    const calls = []
+    const api = { openTabIn: (...args) => calls.push(args), openTab: (...args) => calls.push(args) }
+    assert.equal(open(api, 'ses-1', 'powerdsh'), 'openTabIn')
+    // the options object is built inside the vm realm: compare as plain JSON
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['ses-1', 'powerdsh', { revealIfOpened: true }]])
+  })
+
+  test('falls back to openTab(kind, options) when the session-targeted call is absent', () => {
+    const calls = []
+    const api = { openTab: (...args) => calls.push(args) }
+    assert.equal(open(api, 'ses-1', 'powerdsh'), 'openTab')
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['powerdsh', { revealIfOpened: true }]])
+  })
+
+  test('a missing service is reported, never swallowed', () => {
+    assert.equal(open(null, 'ses-1'), 'no-service')
+    assert.equal(open(undefined, 'ses-1'), 'no-service')
+    assert.equal(open('not-an-object', 'ses-1'), 'no-service')
+    assert.equal(open({}, 'ses-1'), 'no-openTab')
+  })
+
+  test('neither path throws on a hostile api', () => {
+    const api = {
+      openTabIn() {
+        throw new Error('boom')
+      },
+    }
+    assert.throws(() => open(api, 'ses-1'), /boom/)
+    // ...and the caller is the one that guards it
+    assert.equal(typeof sandbox.pdshComposerBusy, 'function')
+  })
+})
+
+describe('the board button wiring', () => {
+  test('apply() declares the sidebarRight service it needs', () => {
+    const { module } = boot()
+    const mod = module.factory(() => react)
+    const { ctx, injects } = fakeCtx()
+    mod.apply(ctx)
+    const flat = injects.flat()
+    assert.ok(flat.includes('sidebarRight'), 'reading an undeclared service throws in the visitor context')
+    assert.ok(flat.includes('sidebarRightTabs'))
+  })
+})
+
+describe('graph model (what the picture is allowed to draw)', () => {
+  const { sandbox } = boot()
+  const links = sandbox.pdshGraphLinks
+  const layout = sandbox.pdshGraphLayout
+  const label = sandbox.pdshGraphLabel
+  const plain = (value) => JSON.parse(JSON.stringify(value))
+
+  test('three pure functions are exported at module scope', () => {
+    for (const fn of [links, layout, label]) assert.equal(typeof fn, 'function')
+  })
+
+  test('an edge means: same task, or at least one shared tag', () => {
+    const nodes = [
+      { id: 'a', task: 'task-1', tags: ['x', 'y'] },
+      { id: 'b', task: 'task-1', tags: [] },
+      { id: 'c', task: 'task-2', tags: ['y'] },
+      { id: 'd', task: 'task-3', tags: ['z'] },
+    ]
+    const result = plain(links(nodes))
+    const pair = (p, q) => result.find((l) => (l.a === p && l.b === q) || (l.a === q && l.b === p))
+    assert.ok(pair('a', 'b'), 'same task links')
+    assert.equal(pair('a', 'b').sameTask, true)
+    assert.equal(pair('a', 'b').weight, 1)
+    assert.deepEqual(pair('a', 'c').shared, ['y'])
+    assert.equal(pair('a', 'c').sameTask, false, 'shared tag is a weaker link')
+    assert.equal(pair('b', 'c'), undefined, 'nothing in common, nothing drawn')
+    assert.equal(pair('a', 'd'), undefined)
+    assert.equal(result.length, 2)
+  })
+
+  test('a stronger relation outranks a weaker one', () => {
+    const result = plain(links([
+      { id: 'a', task: 't', tags: ['x', 'y'] },
+      { id: 'b', task: 't', tags: ['x', 'y'] },
+    ]))
+    assert.equal(result[0].weight, 3, 'same task + two shared tags')
+    assert.equal(result[0].shared.length, 2)
+  })
+
+  test('ids are required, tags are optional, nothing throws', () => {
+    assert.deepEqual(plain(links([])), [])
+    assert.deepEqual(plain(links(undefined)), [])
+    assert.deepEqual(plain(links([{ id: 'a' }, { id: 'b' }])), [])
+    assert.deepEqual(plain(links([{ task: 't', tags: ['x'] }, { task: 't', tags: ['x'] }])), [], 'no id -> no edge')
+  })
+
+  test('the layout is deterministic: reloading the panel does not reshuffle the picture', () => {
+    const nodes = Array.from({ length: 12 }, (_, i) => ({ id: `n${i}`, task: `task-${i % 3}`, tags: [i % 2 ? 'x' : 'y'] }))
+    const opts = { width: 320, height: 300, iterations: 120 }
+    assert.deepEqual(plain(layout(nodes, links(nodes), opts)), plain(layout(nodes, links(nodes), opts)))
+  })
+
+  test('every point is a finite number inside the padded box', () => {
+    const nodes = Array.from({ length: 9 }, (_, i) => ({ id: `n${i}`, task: `task-${i % 2}`, tags: [] }))
+    const points = plain(layout(nodes, links(nodes), { width: 320, height: 300, iterations: 150, padding: 22 }))
+    assert.equal(points.length, 9)
+    for (const point of points) {
+      assert.ok(Number.isFinite(point.x) && Number.isFinite(point.y), `${point.id} is finite`)
+      assert.ok(point.x >= 22 && point.x <= 298, `${point.id} x=${point.x} inside 22..298`)
+      assert.ok(point.y >= 22 && point.y <= 278, `${point.id} y=${point.y} inside 22..278`)
+    }
+  })
+
+  test('degenerate graphs stay finite (empty, single, identical ids, ghost links)', () => {
+    assert.deepEqual(plain(layout([], [], {})), [])
+    const one = plain(layout([{ id: 'solo' }], [], { width: 200, height: 200 }))
+    assert.equal(one.length, 1)
+    assert.ok(Number.isFinite(one[0].x) && Number.isFinite(one[0].y))
+
+    const identical = plain(layout([{ id: 'same' }, { id: 'same' }], [], { width: 120, height: 120 }))
+    assert.ok(identical.every((point) => Number.isFinite(point.x) && Number.isFinite(point.y)))
+
+    const ghost = plain(layout([{ id: 'a' }, { id: 'b' }], [{ a: 'a', b: 'ghost' }, null], { width: 120, height: 120 }))
+    assert.equal(ghost.length, 2)
+    assert.ok(ghost.every((point) => Number.isFinite(point.x) && Number.isFinite(point.y)))
+  })
+
+  test('labels trim on code points, never mid-character', () => {
+    assert.equal(label('短标题', 10), '短标题')
+    assert.equal(label('一二三四五六七八九十十一', 10), '一二三四五六七八九…')
+    assert.equal(label('', 10), '')
+    assert.equal(label(undefined, 5), '')
+    assert.equal(label('abcdef', 0), 'abcdef', 'a non-positive budget falls back to the default')
+  })
+})
+
+describe('pdshContinueState (why the dock says what it says)', () => {
+  const { sandbox } = boot()
+  const cont = sandbox.pdshContinueState
+  const plain = (value) => JSON.parse(JSON.stringify(value))
+
+  test('is exported at module scope for exactly this test', () => {
+    assert.equal(typeof cont, 'function')
+  })
+
+  test('no active task -> idle, and the Host reason is preserved', () => {
+    const state = plain(cont({ activeTask: null, auto: { lastReason: 'no-active-task', skipped: 6 } }))
+    assert.equal(state.state, 'idle')
+    assert.equal(state.reason, 'no-active-task')
+    assert.equal(state.skipped, 6)
+  })
+
+  test('a queued directive wins: it is waiting for the page to deliver', () => {
+    const state = plain(cont({ activeTask: { id: 't' }, continue: { text: '推进' }, auto: { rounds: 2, lastReason: 'round-2' } }))
+    assert.equal(state.state, 'pending')
+    assert.equal(state.rounds, 2)
+  })
+
+  test('an open task with nothing queued is running', () => {
+    const state = plain(cont({ activeTask: { id: 't' }, continue: null, auto: { rounds: 3 } }))
+    assert.equal(state.state, 'running')
+    assert.equal(state.rounds, 3)
+  })
+
+  test('counters default to zero and garbage never throws', () => {
+    for (const value of [undefined, null, {}, 'x', 0]) {
+      assert.equal(cont(value).state, 'idle', `state ${JSON.stringify(value)}`)
+      assert.equal(cont(value).queued, 0)
+    }
+    const partial = plain(cont({ activeTask: { id: 't' }, auto: { queued: '4', fired: 2 } }))
+    assert.equal(partial.queued, 4, 'numeric strings are coerced')
+    assert.equal(partial.skipped, 0)
   })
 })

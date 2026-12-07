@@ -25,6 +25,190 @@ function pdshComposerBusy(state) {
   return draft.trim() !== '' || attachments > 0 || state.phase !== 'plain'
 }
 
+/**
+ * Open the board tab through whatever face the shell actually exposes.
+ *
+ * The service is `ctx.sidebarRight` and its signature is `openTab(kind, options)`
+ * / `openTabIn(sessionId, kind, options)` — NOT `openTab({ kind, ... })`. This
+ * lives at module scope because a wrong call here is invisible in the UI: the
+ * caller used to swallow the throw, so the button simply did nothing.
+ *
+ * @returns which path was taken, so the caller can complain instead of guessing.
+ */
+function pdshOpenBoard(api, sessionId, kind) {
+  var target = kind || 'powerdsh'
+  if (!api || typeof api !== 'object') return 'no-service'
+  if (sessionId && typeof api.openTabIn === 'function') {
+    api.openTabIn(sessionId, target, { revealIfOpened: true })
+    return 'openTabIn'
+  }
+  if (typeof api.openTab === 'function') {
+    api.openTab(target, { revealIfOpened: true })
+    return 'openTab'
+  }
+  return 'no-openTab'
+}
+
+/**
+ * Memory graph: edges, a deterministic layout, and label trimming.
+ *
+ * These three are module-scope pure functions on purpose: the graph itself can
+ * only be judged by eye, but everything that decides *what* gets drawn is
+ * checkable in node (determinism, bounds, no NaN, which pairs are linked).
+ */
+
+/** FNV-1a over the id, normalised to [0,1): seeds the layout per node. */
+function pdshHash(text) {
+  var h = 2166136261
+  var s = String(text === undefined || text === null ? '' : text)
+  for (var i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return (h >>> 0) / 4294967295
+}
+
+/** One edge per related pair: same task, and/or shared tags (weight = strength). */
+function pdshGraphLinks(nodes) {
+  var list = Array.isArray(nodes) ? nodes : []
+  var links = []
+  for (var i = 0; i < list.length; i += 1) {
+    for (var j = i + 1; j < list.length; j += 1) {
+      var a = list[i] || {}
+      var b = list[j] || {}
+      if (!a.id || !b.id) continue
+      var sameTask = Boolean(a.task && b.task && a.task === b.task)
+      var bTags = (Array.isArray(b.tags) ? b.tags : []).map(String)
+      var shared = (Array.isArray(a.tags) ? a.tags : []).map(String).filter(function (tag) {
+        return bTags.indexOf(tag) >= 0
+      })
+      if (!sameTask && !shared.length) continue
+      links.push({ a: a.id, b: b.id, sameTask: sameTask, shared: shared, weight: (sameTask ? 1 : 0) + shared.length })
+    }
+  }
+  return links
+}
+
+/**
+ * Fruchterman-Reingold flavoured layout, seeded by node id so the picture does
+ * not jump between renders. Returns `[{id, x, y}]` inside the box, minus padding.
+ */
+function pdshGraphLayout(nodes, links, options) {
+  var opts = options || {}
+  var width = Number(opts.width) > 0 ? Number(opts.width) : 320
+  var height = Number(opts.height) > 0 ? Number(opts.height) : 300
+  var padding = Number(opts.padding) >= 0 ? Number(opts.padding) : 22
+  var iterations = Math.max(1, Number(opts.iterations) > 0 ? Number(opts.iterations) : 200)
+  var list = Array.isArray(nodes) ? nodes : []
+  var count = list.length
+  if (!count) return []
+
+  var cx = width / 2
+  var cy = height / 2
+  var spread = Math.max(4, Math.min(width, height) / 2 - padding)
+  var points = list.map(function (node, index) {
+    var id = node && node.id !== undefined ? node.id : 'node-' + index
+    var angle = (index / count) * Math.PI * 2 + pdshHash(id) * Math.PI * 2
+    var radius = spread * (0.3 + 0.6 * pdshHash(id + '#r'))
+    return { id: id, x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius, vx: 0, vy: 0 }
+  })
+  if (count === 1) {
+    return [{ id: points[0].id, x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10 }]
+  }
+
+  var byId = {}
+  points.forEach(function (point) {
+    byId[point.id] = point
+  })
+  var edges = (Array.isArray(links) ? links : []).filter(function (link) {
+    return link && byId[link.a] && byId[link.b]
+  })
+
+  var area = Math.max(1, (width - padding) * (height - padding))
+  var k = Math.sqrt(area / count)
+  for (var step = 0; step < iterations; step += 1) {
+    var t = (1 - step / iterations) * (spread / 6) + 0.5
+    for (var i = 0; i < points.length; i += 1) {
+      for (var j = i + 1; j < points.length; j += 1) {
+        var p = points[i]
+        var q = points[j]
+        var dx = p.x - q.x
+        var dy = p.y - q.y
+        var dist = Math.sqrt(dx * dx + dy * dy)
+        if (dist < 0.01) {
+          // exactly coincident points would divide by zero: nudge deterministically
+          dx = (pdshHash(p.id) - 0.5) * 0.02
+          dy = (pdshHash(q.id) - 0.5) * 0.02
+          dist = Math.sqrt(dx * dx + dy * dy) || 0.01
+        }
+        var repulse = (k * k) / dist
+        p.vx += (dx / dist) * repulse
+        p.vy += (dy / dist) * repulse
+        q.vx -= (dx / dist) * repulse
+        q.vy -= (dy / dist) * repulse
+      }
+    }
+    for (var e = 0; e < edges.length; e += 1) {
+      var from = byId[edges[e].a]
+      var to = byId[edges[e].b]
+      var ex = from.x - to.x
+      var ey = from.y - to.y
+      var edist = Math.sqrt(ex * ex + ey * ey) || 0.01
+      var pull = ((edist * edist) / k) * (edges[e].weight >= 2 ? 1.5 : 1)
+      from.vx -= (ex / edist) * pull
+      from.vy -= (ey / edist) * pull
+      to.vx += (ex / edist) * pull
+      to.vy += (ey / edist) * pull
+    }
+    for (var m = 0; m < points.length; m += 1) {
+      var point = points[m]
+      point.vx += (cx - point.x) * 0.06
+      point.vy += (cy - point.y) * 0.06
+      var speed = Math.sqrt(point.vx * point.vx + point.vy * point.vy) || 0.01
+      var move = Math.min(speed, t)
+      point.x += (point.vx / speed) * move
+      point.y += (point.vy / speed) * move
+      point.x = Math.min(width - padding, Math.max(padding, point.x))
+      point.y = Math.min(height - padding, Math.max(padding, point.y))
+      point.vx = 0
+      point.vy = 0
+    }
+  }
+  return points.map(function (point) {
+    return { id: point.id, x: Math.round(point.x * 10) / 10, y: Math.round(point.y * 10) / 10 }
+  })
+}
+
+/** Graph labels are short by necessity: trim on code point boundaries. */
+function pdshGraphLabel(title, max) {
+  var limit = Number(max) > 0 ? Number(max) : 10
+  var chars = Array.from(String(title === undefined || title === null ? '' : title).trim())
+  if (chars.length <= limit) return chars.join('')
+  return chars.slice(0, Math.max(1, limit - 1)).join('') + '…'
+}
+
+/**
+ * Describe the Host's auto-continue state for the dock and the board.
+ *
+ * The gate itself lives in the Host (`continueDecision`); this only explains the
+ * result. Kept pure so "开关开着却一直不续推" has an answer in the UI instead of
+ * a mystery — the Host already reports `auto.lastReason`, nobody showed it.
+ */
+function pdshContinueState(input) {
+  var auto = (input && input.auto) || {}
+  var rounds = Number(auto.rounds) || 0
+  var reason = typeof auto.lastReason === 'string' ? auto.lastReason : ''
+  var queued = auto.queued === undefined ? 0 : Number(auto.queued) || 0
+  var fired = auto.fired === undefined ? 0 : Number(auto.fired) || 0
+  var skipped = auto.skipped === undefined ? 0 : Number(auto.skipped) || 0
+  var pending = Boolean(input && input.continue && input.continue.text)
+  if (pending) return { state: 'pending', rounds: rounds, reason: reason, queued: queued, fired: fired, skipped: skipped }
+  if (!input || !input.activeTask) {
+    return { state: 'idle', rounds: rounds, reason: reason, queued: queued, fired: fired, skipped: skipped }
+  }
+  return { state: 'running', rounds: rounds, reason: reason, queued: queued, fired: fired, skipped: skipped }
+}
+
 window.__ModuleLoader__.load({
   id: 'powerdsh',
   factory(require) {
@@ -56,6 +240,9 @@ window.__ModuleLoader__.load({
       'board.health': '索引健康',
       'board.healthOk': '一致',
       'board.healthBad': '不一致',
+      'board.list': '清单',
+      'board.graph': '关系图',
+      'board.graphHint': '连线＝同一任务或共享标签；点节点看正文。',
       'settings.title': 'PowerDSH',
       'settings.root': '项目根目录',
       'settings.rootHint': '必须是 git 仓库根。授权后会在该目录写入 .pdsh/ 并创建 PowerDSH 分支。',
@@ -81,6 +268,10 @@ window.__ModuleLoader__.load({
       'dock.open': '看板',
       'dock.changed': '{n} 个改动',
       'dock.rounds': '续推 {n}',
+      'dock.continueIdle': '续推待命',
+      'dock.continuePending': '续推待投递',
+      'board.auto': '自动续推',
+      'board.autoStats': '续推 {queued} 排队 / {fired} 投递 / {skipped} 跳过',
     }
     var en = {
       'tab.title': 'PowerDSH memory',
@@ -102,6 +293,9 @@ window.__ModuleLoader__.load({
       'board.health': 'Index health',
       'board.healthOk': 'consistent',
       'board.healthBad': 'inconsistent',
+      'board.list': 'List',
+      'board.graph': 'Graph',
+      'board.graphHint': 'Links = same task or shared tag; click a node to read it.',
       'settings.title': 'PowerDSH',
       'settings.root': 'Project root',
       'settings.rootHint': 'Must be a git repository root. Authorizing writes .pdsh/ there and creates the PowerDSH branch.',
@@ -127,6 +321,10 @@ window.__ModuleLoader__.load({
       'dock.open': 'Board',
       'dock.changed': '{n} changed',
       'dock.rounds': 'continued {n}',
+      'dock.continueIdle': 'continue idle',
+      'dock.continuePending': 'continuation pending',
+      'board.auto': 'Auto-continue',
+      'board.autoStats': 'continue {queued} queued / {fired} fired / {skipped} skipped',
     }
 
     /**
@@ -358,14 +556,31 @@ window.__ModuleLoader__.load({
           }
         }
 
+        // Capture the right-bar action face once. Reading an undeclared service
+        // off the visitor context throws, so it is done inside inject().
+        var rightbar = null
+        try {
+          if (typeof ctx.inject === 'function') {
+            ctx.inject(['sidebarRight'], function (child) {
+              try {
+                rightbar = (child.get && child.get('sidebarRight')) || child.sidebarRight || null
+              } catch (error) {
+                rightbar = null
+              }
+            })
+          }
+        } catch (error) {
+          rightbar = null
+        }
+
         function openBoard(sessionId) {
           try {
-            var right = ctx.get ? ctx.get('sidebarRight') : ctx.sidebarRight
-            if (right && typeof right.openTab === 'function' && sessionId) {
-              right.openTab({ sessionId: sessionId, kind: 'powerdsh', params: {}, revealIfOpened: true })
-            }
-          } catch {
-            /* the tab is still reachable from the "+" guide */
+            var how = pdshOpenBoard(rightbar, sessionId)
+            if (how === 'openTab' || how === 'openTabIn') return
+            // Say why instead of doing nothing: this used to be a silent catch.
+            console.warn('[powerdsh] 打不开看板 (' + how + ')：右键栏服务不可用，请从右侧栏「+」里选 PowerDSH 记忆')
+          } catch (error) {
+            console.warn('[powerdsh] 打开看板失败', error)
           }
         }
 
@@ -440,6 +655,102 @@ window.__ModuleLoader__.load({
         }
 
         // ------------------------------------------------------------- board
+        // ----------------------------------------------------------- graph view
+        var GRAPH_W = 320
+        var GRAPH_H = 300
+        var GRAPH_COLORS = ['#3b7ddd', '#3fa45b', '#c0392b', '#d68910', '#8e44ad', '#16a085']
+
+        function GraphView(props) {
+          var nodes = (props && props.nodes) || []
+          var onSelect = props && props.onSelect
+          var model = React.useMemo(function () {
+            var links = pdshGraphLinks(nodes)
+            return { links: links, points: pdshGraphLayout(nodes, links, { width: GRAPH_W, height: GRAPH_H, iterations: 220 }) }
+          }, [nodes])
+
+          var positions = {}
+          model.points.forEach(function (point) {
+            positions[point.id] = point
+          })
+          var degree = {}
+          model.links.forEach(function (link) {
+            degree[link.a] = (degree[link.a] || 0) + 1
+            degree[link.b] = (degree[link.b] || 0) + 1
+          })
+          // one colour per task: the cluster you see is the task you ran
+          var colorOf = {}
+          var palette = 0
+          nodes.forEach(function (node) {
+            var key = node && node.task ? String(node.task) : ''
+            if (key && colorOf[key] === undefined) {
+              colorOf[key] = GRAPH_COLORS[palette % GRAPH_COLORS.length]
+              palette += 1
+            }
+          })
+
+          return h(
+            'div',
+            { style: { padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 } },
+            h(
+              'svg',
+              {
+                viewBox: '0 0 ' + GRAPH_W + ' ' + GRAPH_H,
+                width: '100%',
+                height: GRAPH_H,
+                style: { display: 'block', touchAction: 'manipulation' },
+              },
+              model.links.map(function (link, index) {
+                var from = positions[link.a]
+                var to = positions[link.b]
+                if (!from || !to) return null
+                return h('line', {
+                  key: 'edge-' + index,
+                  x1: from.x,
+                  y1: from.y,
+                  x2: to.x,
+                  y2: to.y,
+                  stroke: link.sameTask ? C.accent : C.line,
+                  strokeOpacity: link.sameTask ? 0.55 : 0.4,
+                  strokeWidth: 1 + Math.min(2, link.shared.length * 0.7),
+                  strokeDasharray: link.sameTask ? undefined : '3 3',
+                })
+              }),
+              nodes.map(function (node) {
+                var point = positions[node.id]
+                if (!point) return null
+                var radius = 5 + Math.min(5, degree[node.id] || 0)
+                var color = colorOf[node.task ? String(node.task) : ''] || C.accent
+                return h(
+                  'g',
+                  {
+                    key: node.id,
+                    onClick: function () {
+                      if (typeof onSelect === 'function') onSelect(node)
+                    },
+                    style: { cursor: 'pointer' },
+                  },
+                  h('title', null, node.title + (node.task ? ' · ' + node.task : '')),
+                  h('circle', {
+                    cx: point.x,
+                    cy: point.y,
+                    r: radius,
+                    fill: color,
+                    fillOpacity: 0.88,
+                    stroke: C.bg,
+                    strokeWidth: 1.5,
+                  }),
+                  h(
+                    'text',
+                    { x: point.x, y: point.y + radius + 9, textAnchor: 'middle', fontSize: 8, fill: C.sub },
+                    pdshGraphLabel(node.title, 10),
+                  ),
+                )
+              }),
+            ),
+            h('div', { style: { fontSize: 10, color: C.sub } }, t('board.graphHint')),
+          )
+        }
+
         function MemoryBoard(props) {
           var sessionId = props && props.sessionId
           var dataState = React.useState(null)
@@ -460,6 +771,9 @@ window.__ModuleLoader__.load({
           var noticeState = React.useState('')
           var notice = noticeState[0]
           var setNotice = noticeState[1]
+          var viewState = React.useState('list')
+          var view = viewState[0]
+          var setView = viewState[1]
 
           var root = data && data.status && data.status.root ? data.status.root : undefined
 
@@ -571,6 +885,12 @@ window.__ModuleLoader__.load({
                 setQuery(value)
                 load(value)
               }, { placeholder: t('board.search'), width: 150 }),
+              button(t('board.list'), function () {
+                setView('list')
+              }, { primary: view === 'list', title: t('board.list') }),
+              button(t('board.graph'), function () {
+                setView('graph')
+              }, { primary: view === 'graph', title: t('board.graph') }),
               button(t('board.reindex'), reindex),
               button(t('board.refresh'), function () {
                 load(query)
@@ -581,6 +901,17 @@ window.__ModuleLoader__.load({
               { style: { fontSize: 11, color: C.sub, padding: '5px 12px', borderBottom: '1px solid ' + C.line, display: 'flex', gap: 12, flexWrap: 'wrap' } },
               h('span', null, t('board.nodes') + ': ' + nodes.length),
               health ? h('span', null, t('board.health') + ': ' + (health.stale ? t('board.healthBad') : t('board.healthOk'))) : null,
+              data && data.auto && (data.auto.queued || data.auto.fired || data.auto.skipped)
+                ? h(
+                    'span',
+                    { title: data.auto.lastReason ? t('board.auto') + ': ' + data.auto.lastReason : undefined },
+                    t('board.autoStats', {
+                      queued: data.auto.queued || 0,
+                      fired: data.auto.fired || 0,
+                      skipped: data.auto.skipped || 0,
+                    }) + (data.auto.lastReason ? ' · ' + data.auto.lastReason : ''),
+                  )
+                : null,
               notice ? h('span', { style: { color: C.accent } }, notice) : null,
             ),
             h(
@@ -588,6 +919,13 @@ window.__ModuleLoader__.load({
               { style: { flex: 1, minHeight: 0, overflow: 'auto' } },
               nodes.length === 0
                 ? miss(t('board.empty'), '')
+                : view === 'graph'
+                ? h(GraphView, {
+                    nodes: nodes,
+                    onSelect: function (node) {
+                      open(node.id)
+                    },
+                  })
                 : nodes.map(function (node) {
                     return h(
                       'div',
@@ -652,7 +990,13 @@ window.__ModuleLoader__.load({
           var git = status.git || {}
           var dirty = (git.dirty || []).length
           var pressure = data && data.pressure
-          var rounds = data && data.auto ? data.auto.rounds : 0
+          var cont = pdshContinueState({ auto: data && data.auto, continue: data && data.continue, activeTask: active })
+          var contLabel =
+            cont.state === 'pending'
+              ? t('dock.continuePending')
+              : cont.state === 'running'
+              ? t('dock.rounds', { n: cont.rounds || 1 })
+              : t('dock.continueIdle')
           var pct = pressure && pressure.ratio ? Math.min(100, Math.round(pressure.ratio * 100)) : 0
           return h(
             'div',
@@ -673,7 +1017,7 @@ window.__ModuleLoader__.load({
                   h('span', null, pct + '%'),
                 )
               : null,
-            rounds ? h('span', null, '· ' + t('dock.rounds', { n: rounds })) : null,
+            enabled ? h('span', { title: t('board.auto') + ': ' + (cont.reason || '—') }, '· ' + contLabel) : null,
             h('span', { style: { flex: 1 } }),
             button(t('dock.open'), function () {
               openBoard(sessionId)

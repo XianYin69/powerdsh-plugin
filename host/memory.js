@@ -260,13 +260,23 @@ export async function startTask(root, { goal, worktree = true }) {
   // `PowerDSH` collides on case-insensitive filesystems.
   const branch = `${MEMORY_BRANCH}-${taskId}`
   let worktreePath = null
+  let reusedBranch = false
   if (worktree) {
     const parking = path.join(path.dirname(path.resolve(root)), '.pdsh-worktrees')
     worktreePath = path.join(parking, `${path.basename(root)}-${taskId}`)
     await fs.mkdir(parking, { recursive: true })
     const branchTip = await revParse(root, `refs/heads/${branch}`)
-    if (!branchTip && !(await exists(path.join(worktreePath, '.git')))) {
-      const added = await git(root, 'worktree', 'add', '-b', branch, worktreePath, MEMORY_BRANCH)
+    reusedBranch = Boolean(branchTip)
+    const hasWorktree = await exists(path.join(worktreePath, '.git'))
+    if (!hasWorktree) {
+      // A branch without a worktree is a leftover: a task that was never closed,
+      // or one whose conflict a human resolved by hand. Attach to it instead of
+      // recording a directory that does not exist — every later git call inside
+      // a missing directory fails, and the failure used to be invisible.
+      const args = branchTip
+        ? ['worktree', 'add', worktreePath, branch]
+        : ['worktree', 'add', '-b', branch, worktreePath, MEMORY_BRANCH]
+      const added = await git(root, ...args)
       if (!added.ok) {
         return { ok: false, reason: added.stderr.trim() || added.stdout.trim() || 'git worktree add failed', worktreePath }
       }
@@ -283,12 +293,20 @@ export async function startTask(root, { goal, worktree = true }) {
   }
   await saveState(root, state)
   const journal = await appendJournal(root, taskId, `## 任务开始\n\n目标：${state.activeTask.goal || '（未填写）'}`)
-  return { ok: true, task: state.activeTask, journal: path.relative(root, journal) }
+  return {
+    ok: true,
+    task: state.activeTask,
+    journal: path.relative(root, journal),
+    ...(reusedBranch ? { reusedBranch: branch } : {}),
+  }
 }
 
 async function commitWorktreeCode(worktreePath, message) {
   const status = await git(worktreePath, 'status', '--porcelain=v1')
-  if (!status.ok || !status.stdout.trim()) return { ok: true, changed: false }
+  // `git status` failing means the worktree is gone or broken. Reporting that as
+  // "nothing to commit" hides the evidence, so it is surfaced instead.
+  if (!status.ok) return { ok: false, reason: status.stderr.trim() || 'git status failed in the task worktree' }
+  if (!status.stdout.trim()) return { ok: true, changed: false }
   const add = await git(worktreePath, 'add', '-A')
   if (!add.ok) return { ok: false, reason: add.stderr.trim() }
   const commit = await git(worktreePath, 'commit', '-m', message)

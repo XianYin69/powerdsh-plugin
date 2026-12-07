@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 9 个 `pdsh_*` 工具 + 4 条 HTTP 路由，客户端面给右侧栏看板、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 9 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（14 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -44,7 +44,7 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_task_done {summary, nodes[]}` | 收尾：蒸馏节点 → 删 journal → 合并任务分支 → 打 `pdsh/task/<id>` 标签 |
 | `pdsh_memory_search {query}` / `pdsh_memory_get {id}` | BM25 检索（标题/摘要/标签）→ 取全文（默认 4000 字符） |
 | `pdsh_fanout {goal, slices[]}` | 拆片：给出每片可直接粘贴的提示词 |
-| `pdsh_fetch {url, save?}` / `pdsh_download {url, filename?}` | 用本机网络抓网页/接口取正文；下载到 `.pdsh/downloads/`（50MB 上限，路径锁在项目内） |
+| `pdsh_fetch {url, save?}` / `pdsh_download {url, filename?}` | 用本机网络抓网页/接口取正文；下载到 `.pdsh/downloads/`（50MB 上限）。文件名里的 `..`、绝对路径和盘符会被剥掉，结果**锁在各自的基目录里**（`fetch` 存 `.pdsh/pages/`，下载存 `.pdsh/downloads/`），不会落到仓库根或覆盖源码 |
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
 
 ### 记忆从哪来
@@ -54,8 +54,10 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 ### 界面（面向人）
 
 - 右侧栏 **记忆看板**：检索、看节点、编辑保存、重建索引、索引健康检查。
+- 右侧栏 **关系图**：「清单 / 关系图」切换。边 = 同一任务或共享标签（同任务实线；共享标签虚线，越粗代表共享越多）；节点半径随度数增长、同任务同色；点节点进正文详情。布局用节点 id 播种，同样数据每次画出来是同一张图。
 - 输入框左下 **PowerDSH 开关**：只对当前会话生效（`~/.dsh/powerdsh/sessions.json`）。
-- 输入框下方 **状态条**：任务/分支/上下文压力条/自动续推轮次。
+- 输入框下方 **状态条**：任务/分支/上下文压力条/续推状态（`续推待命` = 没有活动任务、`续推待投递` = 宿主已排队等页面投递、`续推 N` = 本轮第 N 次；悬停看宿主给的 `lastReason`）。
+- 看板顶部 **续推计数**：`续推 x 排队 / y 投递 / z 跳过 · 最后原因`——「开关开着却不续推」现在能直接看出卡在哪。
 - **设置 → PowerDSH**：项目根目录、注入开关与上限、子智能体是否注入。
 
 ### 配置（`<项目>/.pdsh/config.json`）
@@ -78,9 +80,13 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 纯 `node:test`，无依赖、不需要 DSH 在跑；每个用例在临时 git 仓库里跑，`DSH_HOME` 指向临时目录，**不会碰你真实的项目注册表和会话开关**。
 
 ```bash
-npm test          # node --test test/
+npm test          # = node --test test/*.test.mjs（本机 node 不接受目录参数 test/）
 npm run test:watch
+npm run accept    # 按 README 逐条验收（临时仓库 + 临时 DSH_HOME，约 5 秒）
+npm run accept -- --live http://127.0.0.1:55204 --project <已授权项目>   # 外加活体 HTTP 与一轮真任务
 ```
+
+`npm run accept` 会把本文档的说法和实现做机械比对（工具表、路由数、配置默认值），再在临时仓库里跑完整链路；**文档漂移会被它挡下来**，不需要人肉核对。
 
 覆盖：git plumbing（不碰 HEAD/索引）、冲突与已合并判定、节点/索引/BM25/注入预算、授权脚手架、任务全链路（worktree → 提交 → 合并 → 打标 → journal 删除）、`/pdsh/api` 全部动作与守卫（跨源 403、未知动作 404、入参 400/409）、续推闸门与指令正文（`continueDecision` / `continuationDirective`）、对话落盘（`messageText` / `renderTurn` / `recordTurn`：顺序、续推标注、工具去重与 12 个上限、截断、游标不重复写）、`wire()` 接线（假 ctx 触发真 `session/event` → 真仓库里出现 journal 文件 + PowerDSH 前进一个提交）、以及**客户端半边**：用 `node:vm` 在假 window 里加载真的 `client.js`，断言 5 个 slot 的 id/order、tab 类型与 guide、`pdshComposerBusy` 的放行矩阵。
 
@@ -93,7 +99,8 @@ host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目�
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
 host/surface.js    HTTP 路由（/pdsh/api）+ 9 个工具 + 系统提示词 + Cordis 接线
 client.js          看板 tab、输入框开关、状态条、设置页、工具卡片
-test/              node:test 自测（helpers + core/project/memory/task-flow/surface）
+test/              node:test 自测（helpers + core/project/memory/task-flow/surface
+                   + continue/journal-turn/wiring/client-boot）
 docs/DETAIL.md     功能说明与设计取舍
 ```
 
@@ -103,4 +110,5 @@ docs/DETAIL.md     功能说明与设计取舍
 - 两个任务分支改同一处代码时合并会 `conflict: true` 并**保留原分支不动**，需要人工处理。
 - 索引是派生物，可随时从 markdown 重建；节点 id = 日期 + 标题 slug，同一天同标题会覆盖。
 - 自动续推仍需要**页面开着**：宿主无法往活会话追加消息（`cannot append outside a SessionStore`），指令由页面经 composer 同一条路提交。投递有守卫——输入框有草稿、有附件、或正在提交（`phase !== 'plain'`）时一律等待，绝不覆盖你正在打的字；队列 2 分钟过期，单任务上限 `autoContinueMaxRounds`（默认 8）轮。`client.js` 改动后要刷新页面才轮到新客户端。
+- 任务分支残留在盘上（冲突后人工处理过、或任务没收尾就退出）时，下次同名任务会**接管**该分支，返回里带 `reusedBranch`；worktree 目录被删掉时收尾会报 `worktree commit failed`，不再当成「没有改动」。
 - `pdsh_fanout` 只产出提示词，真正的并发由 Harness 的 `subagent` 执行，深浅与模型策略留在框架侧。

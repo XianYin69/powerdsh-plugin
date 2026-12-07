@@ -5,10 +5,11 @@
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import http from 'node:http'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
-import { createHandler } from '../host/surface.js'
+import { createHandler, createTools, resolveInProject, safeRelativePath } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
 import { MEMORY_BRANCH } from '../host/core.js'
 import { cleanupAll, isolateHome, makeRepo, readJsonFile } from './helpers.mjs'
@@ -209,3 +210,53 @@ async function gitBranchExists(root) {
   const { git } = await import('../host/core.js')
   return (await git(root, 'rev-parse', '--verify', '--quiet', `refs/heads/${MEMORY_BRANCH}`)).ok
 }
+
+describe('path safety (downloads and saved pages)', () => {
+  test('safeRelativePath drops traversal, absolute roots and query strings', () => {
+    assert.equal(safeRelativePath('../../escape.txt'), 'escape.txt')
+    assert.equal(safeRelativePath('a/b/c.md'), 'a/b/c.md')
+    assert.equal(safeRelativePath('/abs/path.txt'), 'abs/path.txt')
+    assert.equal(safeRelativePath('C:/windows/x.txt'), 'windows/x.txt')
+    assert.equal(safeRelativePath('file.md?v=1#frag'), 'file.md')
+    assert.equal(safeRelativePath('..'), '')
+    assert.equal(safeRelativePath(''), '')
+  })
+
+  test('every write resolves under its own base directory, never the repo root', () => {
+    const root = path.resolve('/tmp/pdsh-path-root')
+    const downloads = resolveInProject(root, '../../escape.txt', '.pdsh/downloads')
+    assert.equal(downloads, path.join(root, '.pdsh', 'downloads', 'escape.txt'))
+    assert.equal(resolveInProject(root, 'x.md', '.pdsh/pages'), path.join(root, '.pdsh', 'pages', 'x.md'))
+
+    for (const nasty of ['../../../../etc/passwd', '..', '/', '../src/index.js']) {
+      const resolved = resolveInProject(root, nasty, '.pdsh/downloads')
+      assert.ok(
+        resolved.startsWith(path.join(root, '.pdsh', 'downloads') + path.sep),
+        `${nasty} must stay in .pdsh/downloads, got ${resolved}`,
+      )
+    }
+  })
+
+  test('the download tool itself cannot write outside .pdsh/downloads', async () => {
+    const { root } = await makeRepo({ name: 'dl' })
+    const body = Buffer.from('payload-bytes')
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.end(body)
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    try {
+      const download = createTools({ logger: { warn() {} } }).find((tool) => tool.name === 'pdsh_download')
+      const result = JSON.parse(await download.execute({ url: `http://127.0.0.1:${port}/f.bin`, filename: '../../escape.bin', root }, {}))
+      assert.equal(result.ok, true)
+      assert.equal(result.bytes, body.length)
+      assert.equal(result.path.split(path.sep).join('/'), '.pdsh/downloads/escape.bin')
+      assert.equal(result.absolute, path.join(root, '.pdsh', 'downloads', 'escape.bin'))
+      assert.deepEqual(await fs.readdir(root).then((names) => names.filter((n) => n.endsWith('.bin'))), [])
+      assert.equal(await fs.readFile(result.absolute, 'utf8'), 'payload-bytes')
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+})

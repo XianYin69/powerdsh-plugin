@@ -18,6 +18,7 @@ import { authorizeProject, projectStatus } from './project.js'
 import {
   appendJournal,
   buildIndex,
+  renderExport,
   finishTask,
   injectText,
   loadIndex,
@@ -27,6 +28,7 @@ import {
   writeNode,
 } from './memory.js'
 import { readRegistry } from './core.js'
+import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
 
 /** Host-side project policy: how the agent should treat the user and unknowns. */
 const UNIVERSAL_PROMPT = [
@@ -274,6 +276,29 @@ export function createHandler(ctx, hooks) {
           await hooks?.onProjectChanged?.(root)
           return send(res, 200, { ok: true, node: entry, commit })
         }
+        case 'memory.export': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const entries = await loadIndex(root)
+          const nodes = []
+          for (const entry of entries.slice(0, 500)) {
+            const node = await readNode(root, entry.id)
+            if (node) nodes.push({ ...entry, body: node.body })
+          }
+          const markdown = renderExport({ project: path.basename(root), generatedAt: nowIso(), nodes })
+          const file = resolveInProject(root, `${nowIso().slice(0, 10)}-memory.md`, '.pdsh/exports')
+          await fs.mkdir(path.dirname(file), { recursive: true })
+          await fs.writeFile(file, markdown, 'utf8')
+          const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: export memory (${nodes.length} nodes)`)
+          await hooks?.onProjectChanged?.(root)
+          return send(res, 200, {
+            ok: true,
+            path: path.relative(root, file),
+            bytes: Buffer.byteLength(markdown, 'utf8'),
+            nodes: nodes.length,
+            commit,
+          })
+        }
         case 'memory.reindex': {
           const root = pick('root')
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
@@ -319,6 +344,7 @@ export function createHandler(ctx, hooks) {
               body.autoContinueMaxRounds != null ? Number(body.autoContinueMaxRounds) : current.autoContinueMaxRounds,
             injectTokenCap: body.injectTokenCap != null ? Number(body.injectTokenCap) : current.injectTokenCap,
             journalTurns: body.journalTurns ?? current.journalTurns,
+            distillWithLlm: body.distillWithLlm ?? current.distillWithLlm,
             updatedAt: nowIso(),
           }
           if (!Number.isFinite(next.injectTokenCap) || next.injectTokenCap < 200) next.injectTokenCap = current.injectTokenCap
@@ -355,6 +381,45 @@ async function sessionRoot(ctx, exec) {
   const resolved = await resolveSessionRoot(ctx, session)
   if (!resolved.root) ctx?.logger?.warn?.('[powerdsh] unresolved project root', JSON.stringify(resolved))
   return resolved.root
+}
+
+/**
+ * The optional LLM distillation callback (only built when the project turned
+ * `distillWithLlm` on). Provider/model come from the session's own request
+ * context, so the extra call rides the route the conversation already uses.
+ *
+ * Exported so the wiring can be tested with a fake `llm` — the real one costs
+ * money, and a broken callback here would silently fall back to the auto node.
+ */
+export function makeDistill(ctx, exec, config) {
+  return async ({ task, summary, journal }) => {
+    const llm = ctx?.llm ?? (typeof ctx?.get === 'function' ? ctx.get('llm') : undefined)
+    if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
+    const context = exec?.agent?.session?.requestContext?.()
+    const provider = context?.provider
+    const model = context?.model
+    if (!provider || !model) throw new Error('no provider/model in this session context')
+    const maxNodes = Number(config?.distillMaxNodes ?? 4)
+    const prompt = buildDistillPrompt({ task, summary, journal })
+    let text = ''
+    for await (const chunk of llm.stream({
+      provider,
+      model,
+      system: prompt.system,
+      messages: prompt.messages,
+      temperature: 0.2,
+      maxTokens: Math.max(400, Math.min(2000, maxNodes * 320)),
+      signal: exec?.signal,
+    })) {
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+      if (chunk?.type === 'finish' && chunk.reason && chunk.reason.kind !== 'stop') {
+        throw new Error(`distill stopped: ${chunk.reason.kind}`)
+      }
+    }
+    const nodes = parseDistilledNodes(text, { max: maxNodes })
+    if (!nodes.length) throw new Error('distill reply had no usable nodes')
+    return nodes
+  }
 }
 
 export function createTools(ctx) {
@@ -478,10 +543,12 @@ export function createTools(ctx) {
       execute: async (args, exec) => {
         const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
-        const result = await finishTask(root, {
-          summary: args.summary,
-          nodes: Array.isArray(args.nodes) ? args.nodes : [],
-        })
+        const config = await loadConfig(root)
+        const nodes = Array.isArray(args.nodes) ? args.nodes : []
+        // Only when the caller brought nothing AND the project opted in: the
+        // extra call costs money, so it never happens by surprise.
+        const distill = !nodes.length && config.distillWithLlm === true ? makeDistill(ctx, exec, config) : undefined
+        const result = await finishTask(root, { summary: args.summary, nodes, distill })
         // The task is closed: stop the auto-continue loop for this session.
         const sessionId = exec?.agent?.session?.id
         if (sessionId) {
@@ -1044,12 +1111,32 @@ function findAgent(live, sessionId) {
 const journalCursor = new Map()
 const journalDebug = { turns: 0, chars: 0, skipped: 0, lastError: '' }
 
+/**
+ * Harness-injected wrappers that ride inside a user turn but are NOT what the
+ * human said (they can be several KB each turn and would drown the journal).
+ */
+const HARNESS_BLOCKS = ['system-reminder', 'referenced-sessions', 'attachments', 'dsh-context']
+
+/** Drop harness wrappers, keep the human text. */
+export function stripHarnessBlocks(value) {
+  let text = String(value ?? '')
+  for (const tag of HARNESS_BLOCKS) {
+    text = text.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?</${tag}>`, 'gi'), ' ')
+  }
+  return text
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 /** Plain text of one message: text blocks only (reasoning and tool blocks are noise here). */
 export function messageText(message) {
   const blocks = Array.isArray(message?.content) ? message.content : []
   const parts = []
   for (const block of blocks) {
-    if (block && block.type === 'text' && typeof block.text === 'string' && block.text.trim()) parts.push(block.text.trim())
+    if (!block || block.type !== 'text' || typeof block.text !== 'string') continue
+    const text = stripHarnessBlocks(block.text)
+    if (text) parts.push(text)
   }
   return parts.join('\n')
 }
@@ -1061,20 +1148,28 @@ export function messageText(message) {
  * can use survives — user text, assistant text, and the names of tools that ran.
  */
 export function renderTurn({ turn, reason, events, maxChars = 4000, at } = {}) {
-  const lines = []
+  const blocks = []
   const tools = []
   const seen = new Set()
+  // One turn interleaves streamed assistant text with tool calls, so the same
+  // speaker shows up many times; consecutive blocks of one speaker are merged
+  // (never across the 自动续推 label, which marks a different author).
+  const push = (label, body) => {
+    const last = blocks[blocks.length - 1]
+    if (last && last.label === label) last.parts.push(body)
+    else blocks.push({ label, parts: [body] })
+  }
   for (const event of Array.isArray(events) ? events : []) {
     if (!event || typeof event !== 'object') continue
     if (event.type === 'user/message') {
       const body = messageText(event.data)
       if (!body) continue
       const auto = event.data?.source?.kind === 'powerdsh'
-      lines.push(`**用户${auto ? '（自动续推）' : ''}**：`, '', body, '')
+      push(auto ? '用户（自动续推）' : '用户', body)
     } else if (event.type === 'assistant/message') {
       const body = messageText(event.data?.message)
       if (!body) continue
-      lines.push('**助手**：', '', body, '')
+      push('助手', body)
     } else if (event.type === 'tool/call') {
       const name = String(event.data?.name ?? '').trim()
       if (name && !seen.has(name) && tools.length < 12) {
@@ -1083,7 +1178,9 @@ export function renderTurn({ turn, reason, events, maxChars = 4000, at } = {}) {
       }
     }
   }
-  if (!lines.length && !tools.length) return ''
+  if (!blocks.length && !tools.length) return ''
+  const lines = []
+  for (const block of blocks) lines.push(`**${block.label}**：`, '', block.parts.join('\n\n'), '')
   const header = `### 第 ${turn ?? '?'} 轮 · ${at ?? nowIso()} · ${reason ?? 'completed'}`
   if (tools.length) lines.push(`工具：${tools.join(', ')}`, '')
   const text = `${header}\n\n${lines.join('\n').trim()}\n`
@@ -1264,7 +1361,7 @@ export function wire(ctx, config = {}) {
   // Agent tools + the services root resolution needs. A service must be
   // declared here: the visitor context throws on undeclared services, and a
   // swallowed throw would silently resolve every session to "no project root".
-  ctx.inject(['tools', 'workingDirectory', 'workspaceRegistry', 'agents', 'tokenMeter'], (child) => {
+  ctx.inject(['tools', 'workingDirectory', 'workspaceRegistry', 'agents', 'tokenMeter', 'llm'], (child) => {
     hostCtx = child
     void (async () => {
       try {

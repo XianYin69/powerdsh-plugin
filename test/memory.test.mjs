@@ -11,6 +11,7 @@ import {
   journalPathFor,
   loadIndex,
   parseNodeFile,
+  renderExport,
   readNode,
   search,
   writeNode,
@@ -203,5 +204,47 @@ describe('state file', () => {
     assert.deepEqual(empty, { activeTask: null, taskSeq: 0, lastCommit: null, warnings: [] })
     await saveState(root, { ...empty, taskSeq: 3 })
     assert.equal((await loadState(root)).taskSeq, 3)
+  })
+})
+
+describe('renderExport (one markdown file for the whole store)', () => {
+  test('an empty store still produces a readable document', () => {
+    const text = renderExport({ project: 'demo', generatedAt: '2026-12-07T00:00:00.000Z', nodes: [] })
+    assert.match(text, /^# demo 记忆导出/)
+    assert.match(text, /- 节点数：0/)
+    assert.match(text, /- 涉及任务：0/)
+    assert.match(text, /## 目录/)
+    assert.match(text, /## 节点/)
+    assert.match(text, /（没有记忆节点）/)
+    assert.doesNotMatch(text, /\n{3,}/, 'no triple blank lines')
+  })
+
+  test('each node appears in the table of contents and as a section', () => {
+    const text = renderExport({
+      project: 'demo',
+      generatedAt: '2026-12-07T00:00:00.000Z',
+      nodes: [
+        { id: '2026-12-07-a', title: '标题甲', summary: '摘要甲', tags: ['验收', '文档'], task: 'task-001', created: '2026-12-07T01:00:00.000Z', body: '正文甲' },
+        { id: '2026-12-07-b', title: '标题乙', summary: '摘要乙', tags: [], task: 'task-002', created: '2026-12-07T02:00:00.000Z', body: '' },
+      ],
+    })
+    assert.match(text, /- 节点数：2/)
+    assert.match(text, /- 涉及任务：2/)
+    assert.match(text, /- \[2026-12-07-a\] 标题甲 — 摘要甲 \(验收, 文档\)/)
+    assert.match(text, /### 标题甲/)
+    assert.match(text, /> 摘要甲/)
+    assert.match(text, /正文甲/)
+    assert.match(text, /- 标签：—/, 'an untagged node says so')
+    assert.match(text, /（无正文）/, 'an empty body says so')
+  })
+
+  test('nodes of one task count as one task', () => {
+    const text = renderExport({
+      nodes: [
+        { id: 'a', title: '甲', task: 'task-001' },
+        { id: 'b', title: '乙', task: 'task-001' },
+      ],
+    })
+    assert.match(text, /- 涉及任务：1/)
   })
 })

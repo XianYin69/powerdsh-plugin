@@ -6,7 +6,7 @@ import path from 'node:path'
 
 import { authorizeProject } from '../host/project.js'
 import { MEMORY_BRANCH, git, journalDir, loadState, saveState, tasksDir } from '../host/core.js'
-import { finishTask, startTask } from '../host/memory.js'
+import { finishTask, loadIndex as loadIndexSafe, startTask } from '../host/memory.js'
 import { branchTip, cleanupAll, isolateHome, listFiles, makeRepo, read, revOut, treeFiles } from './helpers.mjs'
 
 before(isolateHome)
@@ -177,6 +177,69 @@ describe('finishTask', () => {
     assert.equal(report.merge.ok, true)
     assert.equal(report.merge.note, 'no-task-branch')
     assert.doesNotMatch(report.warnings.join('\n'), /merge held/)
+  })
+
+  test('the distill hook runs only when no nodes were supplied', async () => {
+    const { root } = await makeRepo({ name: 'distill-off' })
+    await authorizeProject(root)
+    await startTask(root, { goal: '带节点收尾', worktree: false })
+    let called = 0
+    const report = await finishTask(root, {
+      summary: '自己给了节点',
+      nodes: [{ title: '给定节点', summary: 's' }],
+      distill: async () => {
+        called += 1
+        return [{ title: '不该出现', summary: 's' }]
+      },
+    })
+    assert.equal(report.ok, true)
+    assert.equal(called, 0, 'a supplied node list wins; no model call')
+    assert.equal(report.nodes.length, 1)
+    assert.equal(report.distilled, undefined)
+  })
+
+  test('distilled nodes are written as real nodes', async () => {
+    const { root } = await makeRepo({ name: 'distill-on' })
+    await authorizeProject(root)
+    await startTask(root, { goal: '让模型蒸馏', worktree: false })
+    const report = await finishTask(root, {
+      summary: '蒸馏收尾',
+      distill: async ({ task, summary, journal }) => {
+        assert.equal(task.id, 'task-001')
+        assert.equal(summary, '蒸馏收尾')
+        assert.ok(typeof journal === 'string', 'the journal is handed over before deletion')
+        return [{ title: '模型产出节点', summary: '一句话结论', tags: ['蒸馏'] }]
+      },
+    })
+    assert.equal(report.ok, true)
+    assert.equal(report.distilled, 1)
+    assert.equal(report.nodes.length, 1)
+    const ids = (await loadIndexSafe(root)).map((entry) => entry.id)
+    assert.ok(ids.includes(report.nodes[0]))
+  })
+
+  test('a failing distill hook falls back to the auto node with a warning', async () => {
+    const { root } = await makeRepo({ name: 'distill-fail' })
+    await authorizeProject(root)
+    await startTask(root, { goal: '蒸馏失败', worktree: false })
+    const report = await finishTask(root, {
+      summary: '还是收尾',
+      distill: async () => {
+        throw new Error('model said no')
+      },
+    })
+    assert.equal(report.ok, true)
+    assert.equal(report.nodes.length, 1, 'the fallback node keeps the task closed')
+    assert.match(report.warnings.join('\n'), /distill failed: model said no/)
+  })
+
+  test('an empty distill result also falls back', async () => {
+    const { root } = await makeRepo({ name: 'distill-empty' })
+    await authorizeProject(root)
+    await startTask(root, { goal: '蒸馏返回空', worktree: false })
+    const report = await finishTask(root, { summary: '收尾', distill: async () => [] })
+    assert.equal(report.nodes.length, 1)
+    assert.match(report.warnings.join('\n'), /distill returned no nodes/)
   })
 
   test('task ids keep increasing across tasks', async () => {

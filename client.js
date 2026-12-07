@@ -229,6 +229,9 @@ window.__ModuleLoader__.load({
       'board.search': '检索记忆…',
       'board.empty': '还没有记忆节点。跑完一个任务后会自动生成。',
       'board.reindex': '重建索引',
+      'board.export': '导出',
+      'board.exported': '已导出 {path}（{n} 条）',
+      'board.exportFailed': '导出失败',
       'board.refresh': '刷新',
       'board.save': '保存',
       'board.saved': '已保存',
@@ -253,6 +256,8 @@ window.__ModuleLoader__.load({
       'settings.subagentsHint': '默认关闭：每一片的提示词已经足够窄，给子智能体再注入整份记忆目录是纯浪费。',
       'settings.journal': '记录每轮对话原文',
       'settings.journalHint': '默认开启：每轮结束把这一轮的用户/助手正文追加到任务流水，任务收尾时随流水一起删除。',
+      'settings.distill': '收尾时用模型蒸馏记忆（花钱）',
+      'settings.distillHint': '默认关闭：只有收尾时没给节点才触发，每次任务多一次模型调用；失败会回落到一条自动节点，不影响收尾。',
       'settings.cap': '注入上限（tokens）',
       'settings.autoContinue': '自动续推对话',
       'settings.autoContinueHint': '干净结束的一轮之后，如果任务还没收尾，就用一条紧凑指令把 agent 唤醒继续（受轮数上限约束）。',
@@ -267,6 +272,15 @@ window.__ModuleLoader__.load({
       'dock.off': '已关',
       'dock.open': '看板',
       'dock.changed': '{n} 个改动',
+      'card.pdsh_project': '项目状态',
+      'card.pdsh_task_start': '开始任务',
+      'card.pdsh_task_done': '任务收尾',
+      'card.pdsh_fanout': '分片派发',
+      'card.pdsh_memory_search': '记忆检索',
+      'card.pdsh_memory_get': '记忆全文',
+      'card.pdsh_fetch': '网页抓取',
+      'card.pdsh_download': '下载文件',
+      'card.pdsh_journal_note': '任务流水',
       'dock.rounds': '续推 {n}',
       'dock.continueIdle': '续推待命',
       'dock.continuePending': '续推待投递',
@@ -282,6 +296,9 @@ window.__ModuleLoader__.load({
       'board.search': 'Search memory…',
       'board.empty': 'No memory nodes yet. They appear after a task finishes.',
       'board.reindex': 'Rebuild index',
+      'board.export': 'Export',
+      'board.exported': 'Exported {path} ({n} nodes)',
+      'board.exportFailed': 'Export failed',
       'board.refresh': 'Refresh',
       'board.save': 'Save',
       'board.saved': 'Saved',
@@ -306,6 +323,8 @@ window.__ModuleLoader__.load({
       'settings.subagentsHint': 'Off by default: a slice prompt is already narrow, so handing every child the whole memory directory is pure waste.',
       'settings.journal': 'Record each turn of the dialogue',
       'settings.journalHint': 'On by default: every finished turn appends its user/assistant text to the task journal, which is deleted when the task closes.',
+      'settings.distill': 'Distill memory with the model (costs money)',
+      'settings.distillHint': 'Off by default: runs only when a closing task brings no nodes, and costs one extra model call per task. A failure falls back to one automatic node and never blocks closing.',
       'settings.cap': 'Injection cap (tokens)',
       'settings.autoContinue': 'Auto-continue the conversation',
       'settings.autoContinueHint': 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
@@ -320,6 +339,15 @@ window.__ModuleLoader__.load({
       'dock.off': 'off',
       'dock.open': 'Board',
       'dock.changed': '{n} changed',
+      'card.pdsh_project': 'Project status',
+      'card.pdsh_task_start': 'Start task',
+      'card.pdsh_task_done': 'Finish task',
+      'card.pdsh_fanout': 'Fan out',
+      'card.pdsh_memory_search': 'Memory search',
+      'card.pdsh_memory_get': 'Memory body',
+      'card.pdsh_fetch': 'Fetch page',
+      'card.pdsh_download': 'Download',
+      'card.pdsh_journal_note': 'Journal note',
       'dock.rounds': 'continued {n}',
       'dock.continueIdle': 'continue idle',
       'dock.continuePending': 'continuation pending',
@@ -774,11 +802,16 @@ window.__ModuleLoader__.load({
           var viewState = React.useState('list')
           var view = viewState[0]
           var setView = viewState[1]
+          var selectedState = React.useState('')
+          var selected = selectedState[0]
+          var setSelected = selectedState[1]
 
           var root = data && data.status && data.status.root ? data.status.root : undefined
+          var projects = (data && data.projects) || []
 
-          var load = React.useCallback(function (nextQuery) {
-            apiGet('state', { session: sessionId }).then(function (payload) {
+          var load = React.useCallback(function (nextQuery, rootOverride) {
+            var target = rootOverride || selected || undefined
+            apiGet('state', { session: sessionId, root: target }).then(function (payload) {
               setData(payload)
               var activeRoot = payload && payload.status && payload.status.root
               if (!activeRoot) return
@@ -786,7 +819,7 @@ window.__ModuleLoader__.load({
                 setNodes((list && list.nodes) || [])
               })
             })
-          }, [sessionId])
+          }, [sessionId, selected])
 
           React.useEffect(function () {
             load('')
@@ -798,7 +831,19 @@ window.__ModuleLoader__.load({
             apiPost('memory.reindex', { root: root, force: false }).then(function (report) {
               setHealth(report)
               setNotice('')
-              load(query)
+              load(query, root)
+            })
+          }
+
+          function exportMemory() {
+            if (!root) return
+            setNotice(t('settings.running'))
+            apiPost('memory.export', { root: root }).then(function (result) {
+              setNotice(
+                result && result.ok
+                  ? t('board.exported', { path: result.path, n: result.nodes })
+                  : t('board.exportFailed'),
+              )
             })
           }
 
@@ -819,7 +864,7 @@ window.__ModuleLoader__.load({
             }).then(function () {
               setNotice(t('board.saved'))
               setDetail(null)
-              load(query)
+              load(query, root)
             })
           }
 
@@ -879,7 +924,33 @@ window.__ModuleLoader__.load({
               'div',
               { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid ' + C.line, flexWrap: 'wrap' } },
               h('strong', { style: { fontSize: 12 } }, t('board.title')),
-              chip(basename(root)),
+              projects.length > 1
+                ? h(
+                    'select',
+                    {
+                      value: root,
+                      title: t('board.project'),
+                      onChange: function (event) {
+                        var next = event.target.value
+                        setSelected(next)
+                        load(query, next)
+                      },
+                      style: {
+                        height: 24,
+                        borderRadius: 6,
+                        border: '1px solid ' + C.line,
+                        background: C.layer,
+                        color: C.text,
+                        fontSize: 11,
+                        padding: '0 6px',
+                        maxWidth: 190,
+                      },
+                    },
+                    projects.map(function (project) {
+                      return h('option', { key: project.root, value: project.root }, project.title || basename(project.root))
+                    }),
+                  )
+                : chip(basename(root)),
               h('span', { style: { flex: 1 } }),
               input(query, function (value) {
                 setQuery(value)
@@ -892,8 +963,9 @@ window.__ModuleLoader__.load({
                 setView('graph')
               }, { primary: view === 'graph', title: t('board.graph') }),
               button(t('board.reindex'), reindex),
+              button(t('board.export'), exportMemory),
               button(t('board.refresh'), function () {
-                load(query)
+                load(query, root)
               }),
             ),
             h(
@@ -1093,18 +1165,8 @@ window.__ModuleLoader__.load({
         function PowerdshToolView(props) {
           var name = (props && props.toolName) || 'pdsh'
           var phase = props && props.phase
-          var labels = {
-            pdsh_project: '项目状态',
-            pdsh_task_start: '开始任务',
-            pdsh_task_done: '任务收尾',
-            pdsh_fanout: '分片派发',
-            pdsh_memory_search: '记忆检索',
-            pdsh_memory_get: '记忆全文',
-            pdsh_fetch: '网页抓取',
-            pdsh_download: '下载文件',
-            pdsh_journal_note: '任务流水',
-          }
-          var label = labels[name] || name
+          var label = t('card.' + name)
+          if (label === 'card.' + name) label = name
           var data = payloadOf(props)
           if (!data || data.ok === false) {
             return card(
@@ -1306,6 +1368,9 @@ window.__ModuleLoader__.load({
                   row(t('settings.journal'), toggle(config.journalTurns !== false, function (value) {
                     saveConfig({ journalTurns: value })
                   }), t('settings.journalHint')),
+                  row(t('settings.distill'), toggle(config.distillWithLlm === true, function (value) {
+                    saveConfig({ distillWithLlm: value })
+                  }), t('settings.distillHint')),
                   row(
                     t('settings.cap'),
                     input(String(config.injectTokenCap || 2400), function (value) {

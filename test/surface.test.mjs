@@ -9,7 +9,7 @@ import http from 'node:http'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
-import { createHandler, createTools, resolveInProject, safeRelativePath } from '../host/surface.js'
+import { createHandler, createTools, makeDistill, resolveInProject, safeRelativePath } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
 import { MEMORY_BRANCH } from '../host/core.js'
 import { cleanupAll, isolateHome, makeRepo, readJsonFile } from './helpers.mjs'
@@ -25,8 +25,8 @@ before(async () => {
 after(cleanupAll)
 
 /** Call one action the way the GUI does. */
-async function call(action, { method = 'GET', body, headers = {}, session } = {}) {
-  const qs = new URLSearchParams({ action })
+async function call(action, { method = 'GET', body, headers = {}, session, query = {} } = {}) {
+  const qs = new URLSearchParams({ action, ...query })
   if (session) qs.set('session', session)
   const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
   req.method = method
@@ -138,6 +138,43 @@ describe('authorize -> memory -> config over HTTP', () => {
     assert.match(bad.json.error, /root/)
     const badSave = await call('memory.save', { method: 'POST', body: { title: 'x' } })
     assert.equal(badSave.status, 400)
+  })
+
+  test('memory.export writes one markdown file into .pdsh/exports and commits it', async () => {
+    const { root } = await makeRepo({ name: 'http-export' })
+    await authorizeProject(root)
+    await call('memory.save', { method: 'POST', body: { root, title: '导出用节点', summary: '一句话摘要', tags: ['导出'], body: '正文' } })
+
+    const exported = await call('memory.export', { method: 'POST', body: { root } })
+    assert.equal(exported.status, 200)
+    assert.equal(exported.json.ok, true)
+    assert.equal(exported.json.nodes, 1)
+    assert.match(exported.json.path.split(path.sep).join('/'), /^\.pdsh\/exports\/\d{4}-\d{2}-\d{2}-memory\.md$/)
+    assert.ok(exported.json.bytes > 0)
+    assert.equal(exported.json.commit.changed, true)
+
+    const written = await fs.readFile(path.join(root, exported.json.path), 'utf8')
+    assert.match(written, /记忆导出/)
+    assert.match(written, /导出用节点/)
+    assert.match(written, /一句话摘要/)
+
+    const missing = await call('memory.export', { method: 'POST', body: {} })
+    assert.equal(missing.status, 400)
+  })
+
+  test('state honours an explicit root, which is what the board switcher uses', async () => {
+    const first = await makeRepo({ name: 'switch-a' })
+    const second = await makeRepo({ name: 'switch-b' })
+    await authorizeProject(first.root)
+    await authorizeProject(second.root) // newest first in the registry
+
+    const fallback = await call('state')
+    assert.equal(fallback.json.status.root, second.root, 'no root -> the newest project')
+
+    const explicit = await call('state', { query: { root: first.root } })
+    assert.equal(explicit.json.status.root, first.root, 'an explicit root wins')
+    assert.equal(explicit.json.status.authorized, true)
+    assert.ok(Array.isArray(explicit.json.projects) && explicit.json.projects.length >= 2)
   })
 
   test('config.save clamps a nonsensical token cap and snapshots the change', async () => {
@@ -258,5 +295,40 @@ describe('path safety (downloads and saved pages)', () => {
     } finally {
       await new Promise((resolve) => server.close(resolve))
     }
+  })
+})
+
+describe('LLM distillation wiring (fake llm, no money spent)', () => {
+  const exec = { agent: { session: { requestContext: () => ({ provider: 'deepseek', model: 'v4' }) } } }
+  const streamOf = (...chunks) =>
+    async function* () {
+      for (const chunk of chunks) yield chunk
+    }
+
+  test('turns streamed text into nodes', async () => {
+    const ctx = {
+      llm: {
+        stream: streamOf(
+          { type: 'text-delta', text: '[{"title":"甲","summary":"乙",' },
+          { type: 'text-delta', text: '"tags":["丙"]}]' },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ),
+      },
+    }
+    const nodes = await makeDistill(ctx, exec, { distillMaxNodes: 4 })({ task: { id: 't' }, summary: 's', journal: 'j' })
+    assert.equal(nodes.length, 1)
+    assert.equal(nodes[0].title, '甲')
+  })
+
+  test('a non-stop finish is an error, not a silent empty result', async () => {
+    const ctx = { llm: { stream: streamOf({ type: 'text-delta', text: '[]' }, { type: 'finish', reason: { kind: 'error' } }) } }
+    await assert.rejects(() => makeDistill(ctx, exec, {})({ task: { id: 't' } }), /distill stopped: error/)
+  })
+
+  test('missing pieces fail with a reason the caller can log', async () => {
+    await assert.rejects(() => makeDistill({}, exec, {})({ task: { id: 't' } }), /llm service unavailable/)
+    await assert.rejects(() => makeDistill({ llm: { stream: streamOf() } }, {}, {})({ task: { id: 't' } }), /no provider\/model/)
+    const empty = { llm: { stream: streamOf({ type: 'finish', reason: { kind: 'stop' } }) } }
+    await assert.rejects(() => makeDistill(empty, exec, {})({ task: { id: 't' } }), /no usable nodes/)
   })
 })

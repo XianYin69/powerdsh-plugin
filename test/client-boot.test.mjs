@@ -239,13 +239,27 @@ describe('localization (flat dictionaries only)', () => {
     // addressed exactly as written at the call site
     for (const key of Object.keys(zh)) {
       assert.equal(key.includes(' '), false, `${key} looks like a sentence, not a key`)
-      assert.match(key, /^[a-z][a-zA-Z0-9]*(\.[a-zA-Z0-9]+)+$/, `${key} is not dotted`)
+      assert.match(key, /^[a-z][a-zA-Z0-9]*(\.[a-zA-Z0-9_]+)+$/, `${key} is not dotted`)
+    }
+  })
+
+  test('every tool card has its own label in both locales', () => {
+    const { module } = boot()
+    const mod = module.factory(() => react)
+    const fake = fakeCtx()
+    mod.apply(fake.ctx)
+    const tools = fake.slots.filter((slot) => slot.name === 'tool.call.toolview').map((slot) => slot.id ?? slot.key)
+    assert.ok(tools.length >= 6, `expected the registered tool views, got ${tools.length}`)
+    for (const tool of tools) {
+      for (const [locale, dict] of Object.entries({ zh, en })) {
+        assert.equal(typeof dict[`card.${tool}`], 'string', `${locale} is missing card.${tool}`)
+      }
     }
   })
 
   test('every t(...) literal in the source resolves in both locales', () => {
     const used = new Set()
-    for (const match of source.matchAll(/\bt\('([a-zA-Z][\w.]*)'/g)) used.add(match[1])
+    for (const match of source.matchAll(/\bt\('([a-zA-Z][\w.]*)'\s*[,)]/g)) used.add(match[1])
     assert.ok(used.size > 20, `expected the UI to use many keys, found ${used.size}`)
     for (const key of used) {
       assert.ok(key in zh, `zh is missing "${key}" (it would render as the raw key)`)

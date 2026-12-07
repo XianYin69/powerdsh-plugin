@@ -51,9 +51,12 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 
 每轮结束把**这一轮的对话正文**追加到 `.pdsh/journal/<日期>-<任务>.md`：用户/助手文本保留，工具只记名字（去重、最多 12 个），推理块丢弃，单轮上限 `journalTurnMaxChars`（默认 4000 字符，超出截断并标注原文长度）。子智能体的会话不落盘——那是工作细节，不是项目记忆。任务收尾时流水与新节点在同一个提交里处理，流水随即删除。
 
+**蒸馏的两个来源**：默认由主模型在 `pdsh_task_done` 里给出节点（零额外计费）；如果你把 `distillWithLlm` 打开，且收尾时**没给节点**，插件会拿这份流水调一次模型蒸馏（provider/model 取当前会话的 `requestContext()`，输出只接受中文 JSON 数组，最多 `distillMaxNodes` 条，失败自动回落到单条兜底节点并记 warning）。
+
 ### 界面（面向人）
 
-- 右侧栏 **记忆看板**：检索、看节点、编辑保存、重建索引、索引健康检查。
+- 右侧栏 **记忆看板**：检索、看节点、编辑保存、重建索引、索引健康检查；有多个已授权项目时，标题旁是**项目切换**（选择即换库，刷新保持当前选择）。
+- 右侧栏 **导出**：把整库记忆写成一份 markdown（`.pdsh/exports/<日期>-memory.md`，最多 500 条）并提交到 `PowerDSH` 分支——可分享、可 grep、可 diff。
 - 右侧栏 **关系图**：「清单 / 关系图」切换。边 = 同一任务或共享标签（同任务实线；共享标签虚线，越粗代表共享越多）；节点半径随度数增长、同任务同色；点节点进正文详情。布局用节点 id 播种，同样数据每次画出来是同一张图。
 - 输入框左下 **PowerDSH 开关**：只对当前会话生效（`~/.dsh/powerdsh/sessions.json`）。
 - 输入框下方 **状态条**：任务/分支/上下文压力条/续推状态（`续推待命` = 没有活动任务、`续推待投递` = 宿主已排队等页面投递、`续推 N` = 本轮第 N 次；悬停看宿主给的 `lastReason`）。
@@ -73,6 +76,8 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `autoContinueMaxRounds` | `8` | 自动续推轮次上限 |
 | `journalTurns` | `true` | 每轮结束把对话正文追加到任务流水（关掉就只留 `pdsh_journal_note` 的手写记录） |
 | `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
+| `distillWithLlm` | `false` | `pdsh_task_done` 没给节点时，用 `ctx.llm` 读流水自动蒸馏（**一次任务一次模型调用**，默认关） |
+| `distillMaxNodes` | `4` | 自动蒸馏的节点数上限 |
 | `fetchMaxChars` / `downloadMaxBytes` | 6000 / 50MB | 抓取与下载上限 |
 
 ## 自测
@@ -111,4 +116,5 @@ docs/DETAIL.md     功能说明与设计取舍
 - 索引是派生物，可随时从 markdown 重建；节点 id = 日期 + 标题 slug，同一天同标题会覆盖。
 - 自动续推仍需要**页面开着**：宿主无法往活会话追加消息（`cannot append outside a SessionStore`），指令由页面经 composer 同一条路提交。投递有守卫——输入框有草稿、有附件、或正在提交（`phase !== 'plain'`）时一律等待，绝不覆盖你正在打的字；队列 2 分钟过期，单任务上限 `autoContinueMaxRounds`（默认 8）轮。`client.js` 改动后要刷新页面才轮到新客户端。
 - 任务分支残留在盘上（冲突后人工处理过、或任务没收尾就退出）时，下次同名任务会**接管**该分支，返回里带 `reusedBranch`；worktree 目录被删掉时收尾会报 `worktree commit failed`，不再当成「没有改动」。
+- 打开 `distillWithLlm` 后，每次收尾没带节点就产生**一次模型调用**；这是唯一会自己花钱的路径，默认关闭。蒸馏失败不会阻断收尾（回落成一条自动节点 + warning）。
 - `pdsh_fanout` 只产出提示词，真正的并发由 Harness 的 `subagent` 执行，深浅与模型策略留在框架侧。

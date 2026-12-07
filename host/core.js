@@ -37,6 +37,11 @@ export const DEFAULT_CONFIG = {
   // the task closes, so it never outlives the session that produced it.
   journalTurns: true,
   journalTurnMaxChars: 4000,
+  // Optional: when `pdsh_task_done` is called WITHOUT nodes, ask the model to
+  // distill the task journal into nodes. Costs one model call per task, so it is
+  // off unless the user turns it on.
+  distillWithLlm: false,
+  distillMaxNodes: 4,
   // Inject the "user-first, think, verify, search" working policy into every
   // session of this profile.
   universalPrompt: true,

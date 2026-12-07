@@ -41,6 +41,17 @@ export async function appendJournal(root, taskId, text) {
   return file
 }
 
+/** The journal text of one task, before it is deleted. */
+export async function readJournalText(root, taskId) {
+  const dir = journalDir(root)
+  const parts = []
+  for (const entry of (await fs.readdir(dir).catch(() => [])).sort()) {
+    if (!entry.endsWith(`-${taskId}.md`)) continue
+    parts.push(await fs.readFile(path.join(dir, entry), 'utf8').catch(() => ''))
+  }
+  return parts.join('\n').trim()
+}
+
 async function deleteJournal(root, taskId) {
   const removed = []
   const dir = journalDir(root)
@@ -244,6 +255,50 @@ export async function readNode(root, id) {
   return { ...entry, text, ...parseNodeFile(text) }
 }
 
+/**
+ * One markdown file for the whole store: shareable, grep-able, diffable.
+ *
+ * Pure: the caller supplies the already-read nodes. Kept separate from the route
+ * so the layout can be asserted without touching a repository.
+ */
+export function renderExport({ project, generatedAt, nodes } = {}) {
+  const list = Array.isArray(nodes) ? nodes : []
+  const tasks = new Set(list.map((node) => node?.task).filter(Boolean))
+  const lines = [
+    `# ${project ? `${project} ` : ''}记忆导出`,
+    '',
+    `- 生成时间：${generatedAt ?? nowIso()}`,
+    `- 节点数：${list.length}`,
+    `- 涉及任务：${tasks.size}`,
+    '',
+    '## 目录',
+    '',
+  ]
+  if (!list.length) lines.push('（没有记忆节点）')
+  for (const node of list) {
+    const tags = (node?.tags ?? []).length ? ` (${node.tags.join(', ')})` : ''
+    lines.push(`- [${node?.id}] ${node?.title} — ${node?.summary || '（无摘要）'}${tags}`)
+  }
+  lines.push('', '## 节点', '')
+  if (!list.length) lines.push('（没有记忆节点）', '')
+  for (const node of list) {
+    lines.push(
+      `### ${node?.title}`,
+      '',
+      `- id：${node?.id}`,
+      `- 任务：${node?.task || '—'}`,
+      `- 创建：${node?.created || '—'}`,
+      `- 标签：${(node?.tags ?? []).join(', ') || '—'}`,
+      '',
+      `> ${node?.summary || '（无摘要）'}`,
+      '',
+      String(node?.body ?? '').trim() || '（无正文）',
+      '',
+    )
+  }
+  return `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`
+}
+
 // -------------------------------------------------------------------- tasks
 
 export async function startTask(root, { goal, worktree = true }) {
@@ -315,14 +370,33 @@ async function commitWorktreeCode(worktreePath, message) {
   return { ok: true, changed: true, commit: head }
 }
 
-export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true } = {}) {
+export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true, distill } = {}) {
   const state = await loadState(root)
   const task = state.activeTask
   if (!task) return { ok: false, reason: 'no active task' }
   const report = { ok: true, task: task.id, nodes: [], commits: {}, journalDeleted: [], tag: null, merge: null, warnings: [] }
 
+  // 0. no nodes supplied + a distill hook: let it read the journal (which is
+  //    still on disk here) and produce them. Strictly fail-open: any failure
+  //    falls through to the single fallback node below.
+  let supplied = Array.isArray(nodes) ? nodes.filter(Boolean) : []
+  if (!supplied.length && typeof distill === 'function') {
+    try {
+      const journal = await readJournalText(root, task.id)
+      const produced = await distill({ task, summary, journal })
+      if (Array.isArray(produced) && produced.length) {
+        supplied = produced
+        report.distilled = produced.length
+      } else {
+        report.warnings.push('distill returned no nodes')
+      }
+    } catch (error) {
+      report.warnings.push(`distill failed: ${error?.message ?? error}`)
+    }
+  }
+
   // 1. distilled nodes (markdown truth + index entries)
-  for (const node of nodes) {
+  for (const node of supplied) {
     try {
       report.nodes.push((await writeNode(root, node, task.id)).id)
     } catch (error) {

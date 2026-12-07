@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { messageText, recordTurn, renderTurn } from '../host/surface.js'
+import { messageText, recordTurn, renderTurn, stripHarnessBlocks } from '../host/surface.js'
 import { journalDir, saveState } from '../host/core.js'
 import { cleanupAll, listFiles, makeFakeSession, makeRepo, read } from './helpers.mjs'
 
@@ -40,6 +40,37 @@ describe('messageText', () => {
   })
 })
 
+describe('harness wrappers (the journal records the human, not the context)', () => {
+  test('stripHarnessBlocks removes injected wrappers and keeps the words', () => {
+    const raw = '已重启\n\n<system-reminder>\n## PowerDSH 项目记忆\n一大段注入\n</system-reminder>'
+    assert.equal(stripHarnessBlocks(raw), '已重启')
+    assert.equal(stripHarnessBlocks('<referenced-sessions>[{"a":1}]</referenced-sessions>真问题'), '真问题')
+    assert.equal(stripHarnessBlocks('<system-reminder>只有注入</system-reminder>'), '')
+    // ordinary prose that merely contains < and > is untouched
+    assert.equal(stripHarnessBlocks('a < b 且 c > d'), 'a < b 且 c > d')
+    assert.equal(stripHarnessBlocks(undefined), '')
+  })
+
+  test('a turn whose user text is only a reminder records no user section', () => {
+    const text = renderTurn({
+      turn: 1,
+      events: [userEvent('<system-reminder>整段注入</system-reminder>'), assistantEvent('好的')],
+    })
+    assert.doesNotMatch(text, /\*\*用户\*\*/)
+    assert.doesNotMatch(text, /整段注入/)
+    assert.match(text, /\*\*助手\*\*/)
+  })
+
+  test('a real question beside a reminder keeps the question only', () => {
+    const text = renderTurn({
+      turn: 2,
+      events: [userEvent('这个项目还能跑吗\n\n<system-reminder>注入</system-reminder>')],
+    })
+    assert.match(text, /这个项目还能跑吗/)
+    assert.doesNotMatch(text, /注入/)
+  })
+})
+
 describe('renderTurn', () => {
   test('renders user and assistant text in order, under a turn header', () => {
     const text = renderTurn({
@@ -55,6 +86,30 @@ describe('renderTurn', () => {
     assert.match(text, /自测 60 例全绿/)
     assert.ok(text.indexOf('帮我看下自测') < text.indexOf('自测 60 例全绿'), 'chronological order')
     assert.ok(text.endsWith('\n'))
+  })
+
+  test('consecutive blocks by one speaker merge into a single section', () => {
+    const text = renderTurn({
+      turn: 1,
+      events: [
+        userEvent('做吧'),
+        assistantEvent('先看日志'),
+        { type: 'tool/call', data: { name: 'Read' } },
+        assistantEvent('问题在字典'),
+        assistantEvent('改好了'),
+      ],
+    })
+    assert.equal((text.match(/\*\*助手\*\*/g) || []).length, 1, 'one turn = one assistant section')
+    for (const part of ['先看日志', '问题在字典', '改好了']) assert.ok(text.includes(part))
+    assert.match(text, /工具：Read/)
+  })
+
+  test('a continuation directive is never merged into a human message', () => {
+    const text = renderTurn({
+      turn: 2,
+      events: [userEvent('我自己打的'), userEvent('[PowerDSH 自动续推] 推进', { kind: 'powerdsh' })],
+    })
+    assert.equal((text.match(/\*\*用户/g) || []).length, 2, 'different authors, different sections')
   })
 
   test('marks a plugin-generated continuation as such', () => {

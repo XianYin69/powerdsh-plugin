@@ -10,7 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
-import { createHandler, createTools, makeDistill, resolveInProject, safeRelativePath } from '../host/surface.js'
+import { createHandler, createTools, makeDistill, resolveInProject, safeRelativePath, wire } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
 import { MEMORY_BRANCH } from '../host/core.js'
 import { cleanupAll, isolateHome, makeRepo, readJsonFile } from './helpers.mjs'
@@ -304,6 +304,34 @@ describe('continue.grant (the decision card at the round budget)', () => {
   })
 })
 
+describe('pdsh_project pause/resume (the "I am done" exit)', () => {
+  test('pause turns the session-scoped loop off and resume turns it back on', async () => {
+    const { root } = await makeRepo({ name: 'pause' })
+    await authorizeProject(root)
+    const project = createTools({ logger: { warn() {} } }).find((tool) => tool.name === 'pdsh_project')
+
+    const paused = JSON.parse(await project.execute({ action: 'pause', root }, {}))
+    assert.equal(paused.ok, true)
+    assert.equal(paused.autoContinueWithoutTask, false)
+    assert.match(paused.note, /会话级续推已停/)
+
+    const config = JSON.parse(await fs.readFile(path.join(root, '.pdsh', 'config.json'), 'utf8'))
+    assert.equal(config.autoContinueWithoutTask, false)
+
+    const resumed = JSON.parse(await project.execute({ action: 'resume', root }, {}))
+    assert.equal(resumed.ok, true)
+    assert.equal(resumed.autoContinueWithoutTask, true)
+  })
+
+  test('config.save accepts the same switch over HTTP', async () => {
+    const { root } = await makeRepo({ name: 'pause-http' })
+    await authorizeProject(root)
+    const off = await call('config.save', { method: 'POST', body: { root, autoContinueWithoutTask: false } })
+    assert.equal(off.status, 200)
+    assert.equal(off.json.config.autoContinueWithoutTask, false)
+  })
+})
+
 describe('path safety (downloads and saved pages)', () => {
   test('safeRelativePath drops traversal, absolute roots and query strings', () => {
     assert.equal(safeRelativePath('../../escape.txt'), 'escape.txt')
@@ -388,3 +416,113 @@ describe('LLM distillation wiring (fake llm, no money spent)', () => {
     await assert.rejects(() => makeDistill(empty, exec, {})({ task: { id: 't' } }), /no usable nodes/)
   })
 })
+// The board used to name the registry default while the write path resolved the
+// session's workspace: two different answers for "which project is this?".
+describe('state follows the session workspace, not the registry default', () => {
+  test('a session living in another workspace is displayed as that workspace', async () => {
+    const mine = await makeRepo({ name: 'ws-session' })
+    const other = await makeRepo({ name: 'ws-default' })
+    await authorizeProject(mine.root)
+    await authorizeProject(other.root) // newest first in the registry
+
+    assert.equal((await call('state')).json.status.root, other.root, 'the registry default is the other project')
+
+    const session = { id: 'ses-wire', header: { id: 'ses-wire' }, requestContext: () => ({}) }
+    const agent = { id: 'agent-wire', session }
+    const disposer = () => {}
+    const child = {
+      logger: { info() {} },
+      webServer: { register: () => disposer },
+      systemPrompt: { section: () => disposer },
+      agents: { list: () => [agent], get: () => undefined },
+      workingDirectory: { get: () => mine.root },
+      workspaceRegistry: { list: () => [{ path: mine.root, sessionIds: ['ses-wire'] }] },
+      tokenMeter: { contextPressure: () => ({ pressureTokens: 1000, contextWindow: 100000 }) },
+      llm: {},
+      tools: { register: () => disposer },
+      on: () => disposer,
+      effect: (fn) => {
+        const out = fn()
+        return typeof out === 'function' ? out : disposer
+      },
+      inject: (names, callback) => callback(child),
+    }
+    wire(
+      {
+        logger: { info() {} },
+        inject: (names, callback) => callback(child),
+        effect: (fn) => {
+          fn()
+          return disposer
+        },
+        on: () => disposer,
+      },
+      {},
+    )
+
+    const scoped = await call('state', { session: 'ses-wire' })
+    assert.equal(scoped.json.status.root, mine.root, 'the session workspace wins over the registry default')
+    const pinned = await call('state', { session: 'ses-wire', query: { root: other.root } })
+    assert.equal(pinned.json.status.root, other.root, 'an explicit root (the board switcher) still wins')
+
+    // The plugin's own compaction backend is a backend: the board must not call
+    // it "unavailable" just because the platform slot is empty.
+    // the board must be able to say where the project came from and whether this
+    // conversation will compact (a 15s poll used to show the process-wide value)
+    assert.equal(scoped.json.scope.source, 'workspace-session')
+    assert.equal(scoped.json.scope.root, mine.root)
+    assert.equal(scoped.json.compact.mine.verdict, 'below-line')
+    assert.equal(scoped.json.compact.mine.threshold, 0.5)
+    assert.equal(scoped.json.compact.platform, false)
+    assert.equal(scoped.json.compact.self, true)
+    assert.equal(scoped.json.compact.available, true)
+  })
+
+  test('a write that names only the session lands in the session project', async () => {
+    const mine = await makeRepo({ name: 'ws-write' })
+    const other = await makeRepo({ name: 'ws-default-write' })
+    await authorizeProject(mine.root)
+    await authorizeProject(other.root) // the registry default is the other one
+
+    const session = { id: 'ses-write', header: { id: 'ses-write' }, requestContext: () => ({}) }
+    const agent = { id: 'agent-write', session }
+    const disposer = () => {}
+    const child = {
+      logger: { info() {} },
+      webServer: { register: () => disposer },
+      systemPrompt: { section: () => disposer },
+      agents: { list: () => [agent], get: () => undefined },
+      workingDirectory: { get: () => mine.root },
+      workspaceRegistry: { list: () => [{ path: mine.root, sessionIds: ['ses-write'] }] },
+      tokenMeter: { contextPressure: () => ({ pressureTokens: 1000, contextWindow: 100000 }) },
+      llm: {},
+      tools: { register: () => disposer },
+      on: () => disposer,
+      effect: (fn) => {
+        const out = fn()
+        return typeof out === 'function' ? out : disposer
+      },
+      inject: (names, callback) => callback(child),
+    }
+    wire(
+      {
+        logger: { info() {} },
+        inject: (names, callback) => callback(child),
+        effect: (fn) => {
+          fn()
+          return disposer
+        },
+        on: () => disposer,
+      },
+      {},
+    )
+
+    const saved = await call('config.save', { method: 'POST', body: { session: 'ses-write', injectTokenCap: 1234 } })
+    assert.equal(saved.status, 200, 'a session-only write must not be refused')
+    const written = await readJsonFile(path.join(mine.root, '.pdsh', 'config.json'))
+    assert.equal(written.injectTokenCap, 1234, 'the write lands in the session project')
+    const untouched = await readJsonFile(path.join(other.root, '.pdsh', 'config.json'))
+    assert.notEqual(untouched.injectTokenCap, 1234, 'the registry default is untouched')
+  })
+})
+

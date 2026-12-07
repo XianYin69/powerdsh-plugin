@@ -9,12 +9,14 @@
 import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 
-import { wire } from '../host/surface.js'
+import { shouldAutoAuthorize, wire } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
+import { git } from '../host/core.js'
 import { journalDir } from '../host/core.js'
-import { branchTip, cleanupAll, eventually, isolateHome, listFiles, makeFakeSession, makeRepo, read } from './helpers.mjs'
+import { branchTip, cleanupAll, eventually, isolateHome, listFiles, makeFakeSession, makeRepo, read, revOut, tmpDir } from './helpers.mjs'
 
 after(cleanupAll)
 
@@ -22,7 +24,7 @@ after(cleanupAll)
  * The smallest ctx that satisfies wire(): every `inject` group gets the same
  * child, and the child records what the plugin registers on it.
  */
-function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 } }) {
+function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 }, platformCompaction = true, llm } = {}) {
   const recorded = { listeners: {}, agentListeners: {}, tools: [], definitions: [], routes: [], sections: [], effects: 0, compaction: [] }
   const agent = {
     session,
@@ -81,13 +83,17 @@ function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 } }
     tokenMeter: {
       contextPressure: () => ({ pressureTokens: pressure.tokens, contextWindow: pressure.window }),
     },
-    compaction: {
+  }
+  // A profile without the platform backend: the plugin has to compact itself.
+  if (platformCompaction) {
+    child.compaction = {
       compactNow: async () => {
         recorded.compaction.push('compactNow')
         return { compactionId: 'c1', summarySeq: 9, startSeq: 1, endSeq: 8, summary: [], shadowedRange: { start: 1, end: 8 }, shadowedSeqs: [], shadowedTokenCount: 12345 }
       },
-    },
+    }
   }
+  if (llm) child.llm = llm
   const ctx = {
     logger: { info() {}, warn() {} },
     effect(fn) {
@@ -107,6 +113,38 @@ function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 } }
   return { ctx, recorded, agent }
 }
 
+/**
+ * A session rich enough for the plugin's own compaction: it needs `append`, a
+ * surface, and a requestContext (provider/model for the summariser).
+ */
+function selfCompactionSession(events, { id = 'ses-self' } = {}) {
+  const log = events.map((event, seq) => ({ ...event, seq }))
+  const appended = []
+  return {
+    id,
+    appended,
+    header: { id },
+    firstLiveSeq: 0,
+    seq: log.length,
+    surface: { nodes: log.map((event) => event.seq) },
+    snapshotEvents: (from, to) => log.filter((event) => event.seq >= from && event.seq < to),
+    requestContext: () => ({ provider: 'fake', model: 'fake' }),
+    append(type, data, opts) {
+      appended.push({ type, data, opts })
+      return { type, data, seq: log.length + appended.length }
+    },
+  }
+}
+
+/** An llm stub that answers every summarise call with one finished line. */
+function fakeSummariser() {
+  return {
+    stream: async function* () {
+      yield { type: 'text-delta', text: '这段对话做过：把自测补上。' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+}
 async function wiredProject({ name = 'wiring', withTask = false, pressure } = {}) {
   await isolateHome()
   const { root } = await makeRepo({ name })
@@ -129,6 +167,48 @@ async function wiredProject({ name = 'wiring', withTask = false, pressure } = {}
   wire(ctx, {})
   return { root, session, recorded }
 }
+
+describe('auto-adoption of the workspace (no manual authorise)', () => {
+  test('adopts a plain git repo root on the first agent', async () => {
+    const { root } = await wiredProject({ name: 'auto-adopt' })
+    // wiredProject 只建仓库，不授权；wire() 应该已经把它接管了
+    // 等分支出现，而不是只等脚手架文件——两者之间有一个间隙
+    const adopted = await eventually(async () => Boolean(await branchTip(root, 'PowerDSH')))
+    assert.ok(adopted, 'the project adopted itself (memory branch exists)')
+  })
+
+  test('never adopts the host home, a drive root, temp fixtures or the default workspace', () => {
+    assert.equal(shouldAutoAuthorize(os.homedir()), false)
+    assert.equal(shouldAutoAuthorize(path.parse(os.homedir()).root), false)
+    assert.equal(shouldAutoAuthorize(os.tmpdir(), { temp: os.tmpdir() }), false)
+    assert.equal(shouldAutoAuthorize(path.join(os.homedir(), 'Documents', 'deepseek-harness-default-workspace')), false)
+    assert.equal(shouldAutoAuthorize(path.join(os.homedir(), 'work', 'real-repo')), true)
+    assert.equal(shouldAutoAuthorize(''), false)
+  })
+})
+
+describe('auto-adoption works without a git repo too', () => {
+  test('a plain directory gets git init + an initial commit + the project scaffold', async () => {
+    // fixtures live under the OS temp dir, which the guard normally refuses
+    process.env.PDSH_ALLOW_TEMP_ADOPT = '1'
+    const parent = await tmpDir('pdsh-nogit-')
+    const root = path.join(parent, 'plain-workspace')
+    await fs.mkdir(root, { recursive: true })
+    await fs.writeFile(path.join(root, 'notes.md'), '# 一个还没版本管理的目录\n', 'utf8')
+
+    const session = makeFakeSession([], { id: 'ses-nogit' })
+    const { ctx } = fakeHost({ root, session })
+    wire(ctx, {})
+
+    const adopted = await eventually(async () => Boolean(await branchTip(root, 'PowerDSH')))
+    assert.ok(adopted, 'the plain directory was adopted (memory branch exists)')
+    assert.equal(revOut(await git(root, 'rev-parse', '--is-inside-work-tree')), 'true', 'git init ran')
+    assert.match(revOut(await git(root, 'log', '-1', '--format=%s')), /PowerDSH adopted this workspace/)
+    // the user's own file is untouched and committed
+    assert.match(await read(path.join(root, 'notes.md')), /还没版本管理/)
+    delete process.env.PDSH_ALLOW_TEMP_ADOPT
+  })
+})
 
 describe('wire()', () => {
   test('registers the HTTP route, the policy sections and all nine tools', async () => {
@@ -206,6 +286,81 @@ describe('wire()', () => {
     assert.equal(recorded.compaction[0], 'compactNow')
   })
 
+  // Regression: the turn/end hook used to hand the plugin's own compaction the
+  // turn it had just closed. DSH's loader compares compaction/start's turn with
+  // the OPEN turn, so that log could never be loaded again ("compaction/start
+  // does not match the open turn"): a whole session was lost this way.
+  // A failure must not be remembered as a completed compaction: that guard made
+  // the next attempt wait for +2 pressure points, so one bad summariser call
+  // silently disabled the 50% line for the rest of the session.
+  test('a failed self-compaction is retried on the next turn, not swallowed', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-self-retry' })
+    await authorizeProject(root)
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      ...Array.from({ length: 14 }, (_, index) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: `第 ${index} 句` }] } })),
+      { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '好' }] } } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const session = selfCompactionSession(events)
+    const brokenLlm = {
+      stream: async function* () {
+        throw new Error('summariser exploded')
+      },
+    }
+    const { ctx, recorded } = fakeHost({ root, session, pressure: { tokens: 70000, window: 100000 }, platformCompaction: false, llm: brokenLlm })
+    wire(ctx, {})
+
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+    const first = await eventually(async () => session.appended.some((entry) => entry.type === 'compaction/end'))
+    assert.ok(first, 'the first attempt ran and closed with an error')
+    const firstEnd = session.appended.find((entry) => entry.type === 'compaction/end')
+    assert.match(String(firstEnd.data.error), /summariser exploded/)
+
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 2, reason: { kind: 'completed' } } })
+    const retried = await eventually(async () => session.appended.filter((entry) => entry.type === 'compaction/end').length >= 2)
+    assert.ok(retried, 'the same pressure must be retried: a failure is not a completed compaction')
+  })
+  test('self-compaction at turn end records turn: null, so the log stays loadable', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-self-compact' })
+    await authorizeProject(root)
+    const turn = { type: 'turn/start', data: { turn: 1 } }
+    const text = (index) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: `第 ${index} 句` }] } })
+    const session = selfCompactionSession([
+      turn,
+      ...Array.from({ length: 14 }, (_, index) => text(index)),
+      { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '好' }] } } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ])
+    const { ctx, recorded } = fakeHost({
+      root,
+      session,
+      pressure: { tokens: 70000, window: 100000 },
+      platformCompaction: false,
+      llm: fakeSummariser(),
+    })
+    wire(ctx, {})
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+
+    const compacted = await eventually(async () => session.appended.some((entry) => entry.type === 'compaction/start'))
+    assert.ok(compacted, 'the plugin compacted without a platform backend')
+    const start = session.appended.find((entry) => entry.type === 'compaction/start')
+    const end = session.appended.find((entry) => entry.type === 'compaction/end')
+    assert.equal(start.data.turn, null, 'a closed turn number would make the log unloadable')
+    assert.equal(end.data.turn, null)
+    // The real gate that stopped this in production: the replacing checkpoint has
+    // to cite every shadowed node, and the summary has to land before the replace.
+    const summaryIndex = session.appended.findIndex((entry) => entry.type === 'compaction/summary')
+    const replaceIndex = session.appended.findIndex((entry) => entry.type === 'user/message' && entry.opts && entry.opts.surfaceOp)
+    assert.ok(summaryIndex >= 0 && replaceIndex > summaryIndex, 'summary lands before the replacing checkpoint')
+    const replace = session.appended[replaceIndex]
+    const shadowedSeqs = session.appended[summaryIndex].data.shadowedSeqs
+    assert.ok(shadowedSeqs.length > 0, 'a real span was folded')
+    for (const seq of shadowedSeqs) assert.ok(replace.opts.sourceEventSeqs.includes(seq), `cites ${seq}`)
+    assert.equal(recorded.compaction.length, 0, 'no platform backend was used')
+  })
   test('an open task distils first at the line, and compaction still runs if that fails', async () => {
     const { session, recorded } = await wiredProject({
       name: 'wiring-compact-task',

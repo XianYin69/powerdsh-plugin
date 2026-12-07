@@ -357,8 +357,11 @@ window.__ModuleLoader__.load({
       'board.graphHint': '连线＝同一任务或共享标签；点节点看正文。',
       'settings.title': 'PowerDSH',
       'settings.root': '项目根目录',
-      'settings.rootHint': '必须是 git 仓库根。授权后会在该目录写入 .pdsh/ 并创建 PowerDSH 分支。',
+      'settings.rootHint': '自动接管：你打开哪个工作区，就把哪个目录接管为项目（写入 .pdsh/ 并建 PowerDSH 分支）。这个目录没有 git 会先 git init 再接管；盘根、home、临时目录与 DSH 默认工作区除外。',
       'settings.authorize': '授权为项目',
+      'settings.noProjectYet': '还没有自动接管到项目',
+      'settings.autoAuthorize': '自动接管工作区',
+      'settings.autoAuthorizeHint': '默认开启：进入工作区就接管，不必手动授权；关掉后退回只读状态（不建 .pdsh/）。',
       'settings.autoCommit': '每轮结束自动提交到 PowerDSH',
       'settings.inject': '注入记忆目录到系统上下文',
       'settings.subagents': '子智能体也注入记忆',
@@ -404,6 +407,10 @@ window.__ModuleLoader__.load({
       'board.auto': '自动续推',
       'board.autoStats': '续推 {queued} 排队 / {fired} 投递 / {skipped} 跳过',
       'board.compactOff': '到线压缩不可用（宿主无 compaction 服务）',
+      'board.compactSelf': '到线压缩：自实现（平台未注册）',
+      'dock.compacted': '压缩 {n}',
+      'dock.pendingCompact': '到线待压（下一轮先压）',
+      'dock.compactFailed': '压缩失败',
     }
     var en = {
       'tab.title': 'PowerDSH memory',
@@ -437,8 +444,11 @@ window.__ModuleLoader__.load({
       'board.graphHint': 'Links = same task or shared tag; click a node to read it.',
       'settings.title': 'PowerDSH',
       'settings.root': 'Project root',
-      'settings.rootHint': 'Must be a git repository root. Authorizing writes .pdsh/ there and creates the PowerDSH branch.',
+      'settings.rootHint': 'Auto-adopted: whichever workspace you open becomes the project (.pdsh/ plus a PowerDSH branch). A directory without git gets `git init` first; drive roots, your home, temp dirs and the DSH default workspace are skipped.',
       'settings.authorize': 'Authorize project',
+      'settings.noProjectYet': 'No project adopted yet',
+      'settings.autoAuthorize': 'Auto-adopt the workspace',
+      'settings.autoAuthorizeHint': 'On by default: opening a workspace adopts it, no manual authorising. Off falls back to read-only (no .pdsh/ is created).',
       'settings.autoCommit': 'Commit to PowerDSH at the end of each turn',
       'settings.inject': 'Inject the memory directory into the system context',
       'settings.subagents': 'Inject memory into subagents too',
@@ -484,6 +494,10 @@ window.__ModuleLoader__.load({
       'board.auto': 'Auto-continue',
       'board.autoStats': 'continue {queued} queued / {fired} fired / {skipped} skipped',
       'board.compactOff': 'at-line compaction unavailable (host has no compaction service)',
+      'board.compactSelf': 'at-line compaction: plugin backend (no platform service)',
+      'dock.compacted': 'compacted {n}',
+      'dock.pendingCompact': 'at the line — compacts before the next turn',
+      'dock.compactFailed': 'compaction failed',
     }
 
     /**
@@ -1259,6 +1273,9 @@ window.__ModuleLoader__.load({
               data && data.compact && data.compact.available === false
                 ? h('span', { title: data.compact.unavailableReason || '', style: { color: '#c0392b' } }, t('board.compactOff'))
                 : null,
+              data && data.compact && data.compact.available !== false && data.compact.self === true && data.compact.platform === false
+                ? h('span', { title: data.compact.unavailableReason || '', style: { color: C.sub } }, t('board.compactSelf'))
+                : null,
               notice ? h('span', { style: { color: C.accent } }, notice) : null,
             ),
             h(
@@ -1333,6 +1350,8 @@ window.__ModuleLoader__.load({
           var contLabel = t(labelSpec.key, labelSpec.params)
           var pct = pressure && pressure.ratio ? Math.min(100, Math.round(pressure.ratio * 100)) : 0
           var decision = data && data.decision
+          var lastCompacted = data && data.compact && data.compact.last ? data.compact.last.compaction : null
+          var verdict = data && data.compact && data.compact.mine ? data.compact.mine.verdict : null
           return h(
             'div',
             { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
@@ -1356,6 +1375,19 @@ window.__ModuleLoader__.load({
                 )
               : null,
             enabled ? h('span', { title: t('board.auto') + ': ' + (cont.reason || '—') }, '· ' + contLabel) : null,
+            // "did it actually compact?" — the backend label is not an answer, the
+            // last report is.
+            lastCompacted && lastCompacted.ok === true && lastCompacted.shadowedSeqs
+              ? h('span', { title: 'shadowed ' + (lastCompacted.shadowedTokenCount || 0) + ' tokens' }, '· ' + t('dock.compacted', { n: lastCompacted.shadowedSeqs.length }))
+              : null,
+            lastCompacted && lastCompacted.ok === false
+              ? h('span', { title: String(lastCompacted.error || lastCompacted.reason || '') }, '· ' + t('dock.compactFailed'))
+              : null,
+            // Compaction is not a background timer: it runs at a turn boundary. Say
+            // so instead of leaving a full window looking ignored.
+            verdict === 'pending-at-next-turn'
+              ? h('span', { style: { color: C.accent } }, '· ' + t('dock.pendingCompact'))
+              : null,
             h('span', { style: { flex: 1 } }),
             button(t('dock.open'), function () {
               openBoard(sessionId)
@@ -1571,9 +1603,6 @@ window.__ModuleLoader__.load({
           var state = React.useState(null)
           var data = state[0]
           var setData = state[1]
-          var rootState = React.useState('')
-          var rootInput = rootState[0]
-          var setRootInput = rootState[1]
           var noticeState = React.useState('')
           var notice = noticeState[0]
           var setNotice = noticeState[1]
@@ -1610,14 +1639,6 @@ window.__ModuleLoader__.load({
               })
           }
 
-          function authorize() {
-            if (!rootInput) return
-            setNotice(t('settings.running'))
-            apiPost('authorize', { root: rootInput }).then(function (result) {
-              setNotice(result && result.ok ? t('settings.ok') : t('settings.refused') + ': ' + JSON.stringify(result.issues || result.reason || ''))
-              load()
-            })
-          }
 
           return h(
             'div',
@@ -1625,14 +1646,14 @@ window.__ModuleLoader__.load({
             h('h3', { style: { fontSize: 14, margin: '6px 0 10px' } }, t('settings.title')),
             row(
               t('settings.root'),
-              h(
-                'div',
-                { style: { display: 'flex', gap: 8 } },
-                input(rootInput, setRootInput, { placeholder: 'D:\\work\\my-project', width: 260 }),
-                button(t('settings.authorize'), authorize, { primary: true }),
-              ),
+              h('span', { style: { fontSize: 12, color: C.sub } }, root || t('settings.noProjectYet')),
               t('settings.rootHint'),
             ),
+            root
+              ? row(t('settings.autoAuthorize'), toggle(config.autoAuthorize !== false, function (value) {
+                  saveConfig({ autoAuthorize: value })
+                }), t('settings.autoAuthorizeHint'))
+              : null,
             projects.length
               ? row(
                   t('settings.projects'),

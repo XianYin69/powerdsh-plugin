@@ -41,6 +41,33 @@ export async function appendJournal(root, taskId, text) {
   return file
 }
 
+/**
+ * Keep an ad-hoc journal from growing without bound.
+ *
+ * A task's journal is deleted when the task closes; the ad-hoc one has no closing
+ * event, and every turn-end snapshot commits it to the memory branch — so without
+ * this it grows for as long as the project lives (37 KB in one afternoon here).
+ * Only the newest `keepTurns` turn sections are retained.
+ */
+export async function trimJournal(root, taskId, keepTurns = 40) {
+  if (String(taskId) !== 'ad-hoc') return { trimmed: 0 }
+  const dir = journalDir(root)
+  for (const entry of await fs.readdir(dir).catch(() => [])) {
+    if (!entry.endsWith('-ad-hoc.md')) continue
+    const file = path.join(dir, entry)
+    const text = await fs.readFile(file, 'utf8').catch(() => null)
+    if (text === null) continue
+    const parts = text.split(/\n(?=### )/)
+    const head = parts[0]
+    const turns = parts.slice(1)
+    if (turns.length <= keepTurns) return { trimmed: 0 }
+    const kept = turns.slice(-keepTurns)
+    await writeText(file, `${head}${kept.join('\n')}`)
+    return { trimmed: turns.length - kept.length, kept: kept.length }
+  }
+  return { trimmed: 0 }
+}
+
 /** The journal text of one task, before it is deleted. */
 export async function readJournalText(root, taskId) {
   const dir = journalDir(root)

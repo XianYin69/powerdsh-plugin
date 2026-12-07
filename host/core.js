@@ -24,6 +24,9 @@ export const DEFAULT_CONFIG = {
   // memory directory in every child context is the main avoidable cost.
   injectInSubagents: false,
   orchestrate: true,
+  // 进入一个 git 仓库根就自动接管为项目（建 .pdsh/ + PowerDSH 分支），不用先去设置里点授权。
+  // 公共默认工作区、盘根、home、临时目录除外（见 surface.js 的 shouldAutoAuthorize）。
+  autoAuthorize: true,
   // Auto-continue: after a clean turn ends with an open task, queue one compact
   // directive. Host-side appends are refused in this composition ("cannot
   // append outside a SessionStore"), so an open page delivers it through the
@@ -40,6 +43,7 @@ export const DEFAULT_CONFIG = {
   // the task closes, so it never outlives the session that produced it.
   journalTurns: true,
   journalTurnMaxChars: 4000,
+  journalKeepTurns: 40, // ad-hoc 流水只留最近 N 轮（任务流水在收尾时整份删除）
   // Optional: when `pdsh_task_done` is called WITHOUT nodes, ask the model to
   // distill the task journal into nodes. Costs one model call per task, so it is
   // off unless the user turns it on.
@@ -332,17 +336,26 @@ export async function resolveSessionRoot(ctx, session) {
     workspaces = []
   }
   const sid = session?.id
-  const own = workspaces.find((w) => Array.isArray(w.sessionIds) && sid && w.sessionIds.includes(sid))
-  if (own?.path) return { root: own.path, source: 'workspace-session', sessionCwd: cwd }
-  if (cwd) {
-    const byLength = [...workspaces].sort((a, b) => String(b.path).length - String(a.path).length)
-    const hit = byLength.find((w) => {
-      const p = String(w.path).replace(/[\\/]+$/, '')
-      return cwd === p || cwd.startsWith(`${p}${path.sep}`) || cwd.startsWith(`${p}/`)
-    })
-    if (hit?.path) return { root: hit.path, source: 'workspace-ancestor', sessionCwd: cwd }
-    return { root: cwd, source: 'session-cwd', sessionCwd: cwd }
+  const members = workspaces.filter((w) => Array.isArray(w.sessionIds) && sid && w.sessionIds.includes(sid))
+  const cleanPath = (w) => String(w?.path ?? '').replace(/[\\/]+$/, '')
+  const under = (w) => {
+    const p = cleanPath(w)
+    if (!p || !cwd) return false
+    return cwd === p || cwd.startsWith(`${p}${path.sep}`) || cwd.startsWith(`${p}/`)
   }
+  // Moving a session to another workspace leaves the old membership behind, so
+  // membership alone names the project the session *was* in (the dock kept
+  // showing the previous workspace for exactly that reason). The directory the
+  // session actually runs in wins; membership is the fallback for a cwd outside
+  // every workspace (a task worktree), which must still resolve to its repo.
+  if (cwd) {
+    const byLength = workspaces.filter(under).sort((a, b) => cleanPath(b).length - cleanPath(a).length)
+    const member = byLength.find((w) => members.includes(w))
+    if (member?.path) return { root: member.path, source: 'workspace-session', sessionCwd: cwd }
+    if (byLength[0]?.path) return { root: byLength[0].path, source: 'workspace-ancestor', sessionCwd: cwd }
+  }
+  if (members[0]?.path) return { root: members[0].path, source: 'workspace-session', sessionCwd: cwd }
+  if (cwd) return { root: cwd, source: 'session-cwd', sessionCwd: cwd }
   return { root: undefined, source: 'unresolved', sessionCwd: undefined }
 }
 

@@ -100,8 +100,11 @@ describe('performCompaction (the four-event protocol)', () => {
       surface: { nodes: list.map((event) => event.seq) },
       snapshotEvents: () => list,
       append(type, data, opts) {
-        log.push({ type, data, opts })
-        return { type, data, seq: 999 }
+        // real sessions answer with the appended event, and its seq is what the
+        // replace intent has to cite as provenance — so the log keeps the event
+        const event = { type, data, opts, seq: list.length + log.length }
+        log.push(event)
+        return event
       },
     }
   }
@@ -112,7 +115,7 @@ describe('performCompaction (the four-event protocol)', () => {
     userSay('最后一句'),
   ]
 
-  test('writes start → summary replace → summary event → end, in that order', async () => {
+  test('writes start → summary → the replacing checkpoint → end, in that order', async () => {
     const session = fakeSession(manyEvents())
     const result = await performCompaction({
       session,
@@ -126,17 +129,42 @@ describe('performCompaction (the four-event protocol)', () => {
     assert.equal(result.ok, true)
     assert.equal(session.log[0].type, 'compaction/start')
     assert.equal(session.log[0].data.turn, 7)
-    const replace = session.log[1]
+    // The summary comes first on purpose: its shadowedSeqs must still be an
+    // exact *current* surface span, which stops being true once the replace
+    // lands. DSH's own backend commits in this order.
+    assert.equal(session.log[1].type, 'compaction/summary')
+    assert.equal(session.log[1].data.provider, 'deepseek')
+    assert.ok(session.log[1].data.shadowedSeqs.length > 0)
+    const replace = session.log[2]
     assert.equal(replace.type, 'user/message')
-    assert.equal(replace.opts.op, 'replace')
+    assert.equal(replace.opts.surfaceOp.op, 'replace', 'the op must be wrapped in surfaceOp')
     assert.equal(replace.data.source.kind, 'compact-checkpoint')
     assert.match(replace.data.content[0].text, /这是摘要/)
-    assert.equal(session.log[2].type, 'compaction/summary')
-    assert.equal(session.log[2].data.provider, 'deepseek')
-    assert.ok(session.log[2].data.shadowedSeqs.length > 0)
     assert.equal(session.log[3].type, 'compaction/end')
     assert.equal(session.log[3].data.error, undefined)
     assert.equal(result.compactionId, session.log[0].data.compactionId, 'end carries the same id')
+  })
+
+  // Regression for the production failure: the append was refused with
+  // "surface replace: sourceEventSeqs must include every shadowed surface node",
+  // so the checkpoint silently never replaced anything.
+  test('the replacing checkpoint cites every shadowed node plus the start and summary', async () => {
+    const session = fakeSession(manyEvents())
+    const result = await performCompaction({ session, summarize: async () => '摘要', provider: 'p', model: 'm', retainTail: 3, minNodes: 4 })
+    assert.equal(result.ok, true)
+    const start = session.log[0]
+    const summary = session.log[1]
+    const replace = session.log[2]
+    const sources = replace.opts.sourceEventSeqs
+    assert.ok(Array.isArray(sources) && sources.length > 0, 'sourceEventSeqs must be a non-empty array')
+    assert.equal(new Set(sources).size, sources.length, 'no duplicates: the gate refuses them')
+    for (const seq of session.log[1].data.shadowedSeqs) {
+      assert.ok(sources.includes(seq), `shadowed node ${seq} must be cited`)
+    }
+    assert.ok(sources.includes(start.seq), 'the compaction/start event is cited too')
+    assert.ok(sources.includes(summary.seq), 'the summary event is cited too')
+    for (const seq of sources) assert.ok(seq < replace.seq, 'provenance must point at earlier events')
+    assert.equal(result.shadowedSeqs.length, summary.data.shadowedSeqs.length)
   })
 
   test('a failing summariser closes the lock with the error and appends no summary', async () => {
@@ -175,5 +203,22 @@ describe('performCompaction (the four-event protocol)', () => {
   test('missing session or summariser is reported, not thrown', async () => {
     assert.equal((await performCompaction({})).reason, 'no-session')
     assert.equal((await performCompaction({ session: fakeSession([]) })).reason, 'no-summarizer')
+  })
+  test('outside a turn the log records turn: null, so the session stays loadable', async () => {
+    const session = fakeSession(manyEvents())
+    const result = await performCompaction({
+      session,
+      summarize: async () => '越线摘要',
+      provider: 'p',
+      model: 'm',
+      retainTail: 3,
+      minNodes: 4,
+    })
+    assert.equal(result.ok, true)
+    // The turn/end hook compacts AFTER the turn closed: naming that turn makes
+    // DSH's loader reject the whole session (compaction/start does not match
+    // the open turn), which is exactly how a real session was lost.
+    assert.equal(session.log[0].data.turn, null)
+    assert.equal(session.log[3].data.turn, null)
   })
 })

@@ -105,7 +105,7 @@ const newId = (prefix) =>
  * @param {string} deps.model
  * @param {number} [deps.retainTail]
  * @param {number} [deps.minNodes]
- * @param {number} [deps.turn]
+ * @param {number|null} [deps.turn]  the open turn, or null between turns
  * @param {AbortSignal} [deps.signal]
  */
 export async function performCompaction({
@@ -115,11 +115,16 @@ export async function performCompaction({
   model,
   retainTail = 24,
   minNodes = 12,
-  turn = 0,
+  turn = null,
   signal,
 } = {}) {
   if (!session || typeof session.append !== 'function') return { ok: false, reason: 'no-session' }
   if (typeof summarize !== 'function') return { ok: false, reason: 'no-summarizer' }
+  // A compaction that runs between turns (the turn/end hook) has no open turn to
+  // name. Recording the finished turn number makes the durable log unloadable:
+  // the loader's assertCompactionTurn compares the owner with the *open* turn and
+  // rejects the whole session ("compaction/start does not match the open turn").
+  const ownerTurn = Number.isSafeInteger(turn) ? turn : null
   const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : []
   const bySeq = new Map()
   for (const event of session.snapshotEvents(0, session.seq) ?? []) bySeq.set(Number(event.seq), event)
@@ -134,7 +139,7 @@ export async function performCompaction({
   if (!text.trim()) return { ok: false, reason: 'empty-range' }
 
   const compactionId = newId('c')
-  session.append('compaction/start', { compactionId, turn })
+  const startEvent = session.append('compaction/start', { compactionId, turn: ownerTurn })
   try {
     signal?.throwIfAborted?.()
     const summary = String(
@@ -150,17 +155,16 @@ export async function performCompaction({
     if (!summary) throw new Error('summary was empty')
 
     const shadowedTokenCount = Math.ceil(text.length / 3)
-    session.append(
-      'user/message',
-      {
-        id: newId('msg'),
-        role: 'user',
-        content: [{ type: 'text', text: `（上下文已压缩，以下是此前对话的摘要）\n\n${summary}` }],
-        source: { kind: 'compact-checkpoint', compactionId },
-      },
-      { op: 'replace', startSeq: range.start, endSeq: range.end },
-    )
-    session.append('compaction/summary', {
+    // DSH's own backend appends the summary FIRST — while the folded span is
+    // still the current surface — and only then the checkpoint that replaces it:
+    //   · `compaction/summary.shadowedSeqs` must be an exact *current* span
+    //     (assertCurrentSurfaceSpan), so replacing first makes it unreachable;
+    //   · the replacing message must carry `sourceEventSeqs` covering every
+    //     shadowed node, or the append is refused with "surface replace:
+    //     sourceEventSeqs must include every shadowed surface node".
+    // Both were measured on a live session: the failure lands in
+    // `compaction/end { error }` and nothing is folded.
+    const summaryEvent = session.append('compaction/summary', {
       compactionId,
       summary: [{ type: 'text', text: summary }],
       shadowedRange: { start: range.start, end: range.end },
@@ -169,10 +173,29 @@ export async function performCompaction({
       provider,
       model,
     })
-    session.append('compaction/end', { compactionId, turn })
+    const sources = [...new Set([startEvent?.seq, summaryEvent?.seq, ...range.shadowedSeqs])]
+      .filter((seq) => Number.isSafeInteger(seq))
+    session.append(
+      'user/message',
+      {
+        id: newId('msg'),
+        role: 'user',
+        content: [{ type: 'text', text: `（上下文已压缩，以下是此前对话的摘要）\n\n${summary}` }],
+        source: { kind: 'compact-checkpoint', compactionId },
+      },
+      // The intent carries the span and the provenance together: a bare
+      // { surfaceOp } is refused ("requires a surfaceOp marker" is the older,
+      // weaker check; the provenance list is what the surface gate demands).
+      {
+        surfaceOp: { op: 'replace', startSeq: range.start, endSeq: range.end },
+        sourceEventSeqs: sources,
+      },
+    )
+    session.append('compaction/end', { compactionId, turn: ownerTurn })
     return {
       ok: true,
       compactionId,
+      summarySeq: summaryEvent?.seq ?? null,
       startSeq: range.start,
       endSeq: range.end,
       shadowedSeqs: range.shadowedSeqs,
@@ -181,7 +204,7 @@ export async function performCompaction({
   } catch (error) {
     const message = String(error?.message ?? error)
     try {
-      session.append('compaction/end', { compactionId, turn, error: message })
+      session.append('compaction/end', { compactionId, turn: ownerTurn, error: message })
     } catch {
       /* the lock is best-effort here */
     }

@@ -1,16 +1,21 @@
 /** Host surface: HTTP routes (client face), agent tools, and Cordis wiring. */
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import os from 'node:os'
 import {
   MEMORY_BRANCH,
   commitPathsToBranch,
   configPath,
   estimateTokens,
+  git,
   loadConfig,
   loadState,
   nowIso,
   readSessionPrefs,
   resolveSessionRoot,
+  revParse,
+  run,
+  validateProject,
   writeJson,
   writeSessionPref,
 } from './core.js'
@@ -22,6 +27,7 @@ import {
   finishTask,
   distillJournalNow,
   injectText,
+  trimJournal,
   loadIndex,
   readNode,
   readNodeBody,
@@ -201,7 +207,27 @@ export function createHandler(ctx, hooks) {
       const action = url.searchParams.get('action') ?? 'state'
       const method = (req.method ?? 'GET').toUpperCase()
       const body = method === 'GET' || method === 'HEAD' ? {} : await readBody(req)
-      const pick = (key) => body[key] ?? url.searchParams.get(key) ?? undefined
+      const rawPick = (key) => body[key] ?? url.searchParams.get(key) ?? undefined
+      // A caller that names a session but no project means "the project this
+      // session works in": resolving it here keeps every write on the same root
+      // the turn path uses, so a stale page cannot write into another project.
+      // An explicit root always wins.
+      let sessionRoot
+      let sessionScope = null
+      let liveAgent
+      if (rawPick('root') === undefined && rawPick('session') !== undefined) {
+        const sid = rawPick('session')
+        liveAgent = findAgent(hostCtx ?? {}, sid)
+        if (liveAgent?.session) {
+          const resolved = await resolveSessionRoot(hostCtx ?? {}, liveAgent.session)
+          sessionRoot = resolved?.root ?? agentRoots.get(sid)
+          sessionScope = { source: resolved?.source ?? 'agent-cache', sessionCwd: resolved?.sessionCwd ?? null }
+        } else {
+          sessionRoot = agentRoots.get(sid)
+          sessionScope = { source: 'agent-cache', sessionCwd: null }
+        }
+      }
+      const pick = (key) => (key === 'root' ? rawPick('root') ?? sessionRoot : rawPick(key))
 
       switch (action) {
         case 'projects': {
@@ -209,10 +235,29 @@ export function createHandler(ctx, hooks) {
         }
         case 'state': {
           const projects = await readRegistry()
-          const explicit = pick('root')
-          const root = explicit ?? (await pickDefaultRoot(projects))
-          const status = root ? await projectStatus(root) : { ok: false, issues: ['no-project-root'] }
+          const explicit = rawPick('root')
           const sessionId = pick('session')
+          // `sessionRoot` was resolved above from the workspace registry — the same
+          // rule the write path uses — so the board names the project the session
+          // actually works in; the registry default is only a fallback.
+          const root = explicit ?? sessionRoot ?? (await pickDefaultRoot(projects))
+          const status = root ? await projectStatus(root) : { ok: false, issues: ['no-project-root'] }
+          // The board must answer "will this conversation compact?" with the same
+          // numbers the hook acts on, for THIS session — the process-wide debug
+          // fields below are the last attempt of *any* session and mislead when
+          // several conversations are open.
+          const livePressure = liveAgent?.session ? pressureOf(hostCtx ?? {}, liveAgent.session) : undefined
+          const mine = livePressure ?? (sessionId ? pressureBySession.get(sessionId) ?? null : null)
+          const threshold = Number(status?.config?.compactAtPressure ?? 0.5)
+          const lastReport = sessionId ? lastCompact.get(sessionId) ?? null : null
+          const ratio = Number(mine?.ratio)
+          const verdict = !Number.isFinite(ratio)
+            ? 'unknown'
+            : ratio < threshold
+              ? 'below-line'
+              : lastReport?.compaction?.ok === true
+                ? 'compacted'
+                : 'pending-at-next-turn'
           await refreshSessionPrefs()
           const pending = sessionId ? continueQueue.get(sessionId) : undefined
           const fresh = pending && Date.now() - pending.at < CONTINUE_TTL_MS ? pending : undefined
@@ -226,19 +271,36 @@ export function createHandler(ctx, hooks) {
             journal: { ...journalDebug },
             compact: {
               ...compactDebug,
-              last: sessionId ? lastCompact.get(sessionId) ?? null : null,
+              last: lastReport,
+              // Per-session answer: the pressure this conversation is at, the line
+              // it must cross, and whether the next turn will compact it.
+              mine: { ratio: Number.isFinite(ratio) ? ratio : null, threshold, verdict },
               // The honest answer to "did it compact?": a missing backend must not
-              // look like "nothing needed compacting".
-              available: compactDebug.serviceSeen === 'yes',
+              // look like "nothing needed compacting" — and the plugin's own
+              // backend (selfCompaction) is a real backend, not a degradation.
+              platform: compactDebug.serviceSeen === 'yes',
+              self: Boolean(status?.config) && status.config.enabled !== false && status.config.selfCompaction !== false,
+              available:
+                compactDebug.serviceSeen === 'yes' ||
+                (Boolean(status?.config) && status.config.enabled !== false && status.config.selfCompaction !== false),
               unavailableReason:
-                compactDebug.serviceSeen === 'yes' ? null : '宿主没有注册 ctx.compaction（本 profile 未启用 compaction 实现）',
+                compactDebug.serviceSeen === 'yes'
+                  ? null
+                  : Boolean(status?.config) && status.config.enabled !== false && status.config.selfCompaction !== false
+                    ? '宿主没有注册 ctx.compaction：由插件自实现压缩承担（selfCompaction）'
+                    : '宿主没有注册 ctx.compaction，且项目关闭了自实现压缩（selfCompaction）',
             },
             auto: {
               ...autoDebug,
               pending: autoTimers.size,
               rounds: sessionId ? autoRounds.get(sessionId)?.rounds ?? 0 : null,
             },
-            pressure: sessionId ? pressureBySession.get(sessionId) ?? null : null,
+            pressure: mine,
+            scope: {
+              root: root ?? null,
+              source: explicit ? 'explicit' : sessionRoot ? (sessionScope?.source ?? 'agent-cache') : 'registry-default',
+              sessionCwd: sessionScope?.sessionCwd ?? null,
+            },
             decision: sessionId ? autoDecision.get(sessionId) ?? null : null,
             continue: fresh ? { text: fresh.text, taskId: fresh.taskId, round: fresh.round, ageMs: Date.now() - fresh.at } : null,
           })
@@ -421,6 +483,7 @@ export function createHandler(ctx, hooks) {
             autoCommit: body.autoCommit ?? current.autoCommit,
             injectInSubagents: body.injectInSubagents ?? current.injectInSubagents,
             autoContinue: body.autoContinue ?? current.autoContinue,
+            autoContinueWithoutTask: body.autoContinueWithoutTask ?? current.autoContinueWithoutTask,
             autoContinueMaxRounds:
               body.autoContinueMaxRounds != null ? Number(body.autoContinueMaxRounds) : current.autoContinueMaxRounds,
             injectTokenCap: body.injectTokenCap != null ? Number(body.injectTokenCap) : current.injectTokenCap,
@@ -534,6 +597,33 @@ export function createTools(ctx) {
         if (args.action === 'authorize') {
           const result = await authorizeProject(root, { title: args.title })
           return JSON.stringify(result, null, 2)
+        }
+        if (args.action === 'pause' || args.action === 'resume') {
+          // "I am done" / "pick it back up" — the only supported way for the agent to
+          // stop the session-scoped continuation loop instead of letting it burn
+          // through its round budget.
+          const config = await loadConfig(root)
+          const next = {
+            ...config,
+            autoContinueWithoutTask: args.action === 'resume',
+            updatedAt: nowIso(),
+          }
+          await writeJson(configPath(root), next)
+          const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: ${args.action} session continuation`)
+          return JSON.stringify(
+            {
+              ok: true,
+              action: args.action,
+              autoContinueWithoutTask: next.autoContinueWithoutTask,
+              note:
+                args.action === 'pause'
+                  ? '会话级续推已停；任务级续推不受影响。要继续就 action=resume。'
+                  : '会话级续推已恢复。',
+              commit,
+            },
+            null,
+            2,
+          )
         }
         const status = await projectStatus(root)
         // Compact by default: a status call must not spend more tokens than the
@@ -1162,7 +1252,7 @@ export function continueDecision({ activeTask, config, reason, rounds, askedUser
  * facts are committed as nodes BEFORE the history is folded. Both steps are
  * fail-open — a compaction that cannot run must never end the turn.
  */
-async function maybeCompact({ agent, sessionId, root, config, pressure, turn = 0 }) {
+async function maybeCompact({ agent, sessionId, root, config, pressure, turn = null }) {
   const threshold = Number(config?.compactAtPressure ?? 0.5)
   if (!shouldCompact({ pressure, threshold, lastRatio: compactedAt.get(sessionId) })) return null
   const task = (await loadState(root)).activeTask
@@ -1293,8 +1383,20 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = 0
     compactDebug.lastReason = 'no-compaction-service'
   }
 
-  compactedAt.set(sessionId, Number(pressure?.ratio) || 0)
-  compactDebug.lastRatio = Number(pressure?.ratio) || 0
+  // What the "no progress" mark may and may not do:
+  //   · a real fold lowers the surface, so the ratio we compacted at is NOT the
+  //     new baseline — holding it would make the next trigger wait for
+  //     `old peak + 2%` instead of the 50% line (measured: one compaction at 76%
+  //     silenced the line until 78%);
+  //   · a failed attempt compacted nothing at all, so recording it as progress is
+  //     strictly wrong — one bad summariser call would disable the line for the
+  //     rest of the session.
+  // Only a successful fold may clear the mark, and failures are reported through
+  // compactDebug (selfReason / selfDetail / lastError) for /state instead.
+  if (report?.compaction && report.compaction.ok === true) {
+    compactedAt.delete(sessionId)
+    compactDebug.lastRatio = null
+  }
   return report
 }
 
@@ -1649,6 +1751,13 @@ export async function recordTurn(session, { turn, reason } = {}, root, config) {
     const state = await loadState(root)
     const taskId = state.activeTask?.id ?? 'ad-hoc'
     const file = await appendJournal(root, taskId, markdown)
+    // Ad-hoc journals have no closing event: keep only recent turns so the file
+    // (and every turn-end commit of it) stays bounded.
+    try {
+      await trimJournal(root, taskId, Number(config?.journalKeepTurns ?? 40))
+    } catch {
+      /* trimming is best-effort */
+    }
     journalDebug.turns += 1
     journalDebug.chars += markdown.length
     return { ok: true, task: taskId, file: path.relative(root, file), chars: markdown.length, lastAssistant }
@@ -1690,7 +1799,10 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         root,
         config,
         pressure: pressureBySession.get(sessionId),
-        turn: payload?.turn ?? 0,
+        // The turn has already ended here (this is the turn/end hook), so the
+        // compaction must not claim it: a closed turn number makes the log
+        // unloadable at the next start. See performCompaction's ownerTurn.
+        turn: null,
       })
       if (report) lastCompact.set(sessionId, report)
     } catch (error) {
@@ -1713,6 +1825,81 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
   }
 }
 
+/**
+ * Should this directory be adopted as a project without being asked?
+ *
+ * Adopting means writing `.pdsh/` and a PowerDSH branch into the user's repo, so
+ * the exceptions matter: drive roots and the home directory are not projects, a
+ * temporary fixture is not a project, and the Harness's own default workspace is
+ * the one place the user explicitly said not to touch.
+ */
+export function shouldAutoAuthorize(root, { home, temp, allowTemp } = {}) {
+  if (!root) return false
+  const resolved = path.resolve(root)
+  const homeDir = home ?? os.homedir()
+  const tempDir = temp ?? os.tmpdir()
+  if (resolved === path.parse(resolved).root) return false
+  if (path.resolve(homeDir) === resolved) return false
+  if (path.basename(resolved) === 'deepseek-harness-default-workspace') return false
+  const tempRoot = path.resolve(tempDir)
+  const inTemp = `${tempRoot}${path.sep}`
+  const permitTemp = allowTemp ?? process.env.PDSH_ALLOW_TEMP_ADOPT === '1'
+  if (!permitTemp) {
+    if (resolved.toLowerCase() === tempRoot.toLowerCase()) return false
+    if (resolved.toLowerCase().startsWith(inTemp.toLowerCase())) return false
+  }
+  return true
+}
+
+/**
+ * Make a directory able to hold a project, creating the repo when there is none.
+ *
+ * Adoption must not stop at "this is not a git repository" — the user wants the
+ * workspace taken over regardless. So a plain directory gets `git init` plus one
+ * empty commit (a branch needs a base), with an explicit identity so it works
+ * even when the machine has no global `user.name`/`user.email`.
+ */
+async function ensureRepoReady(root) {
+  const top = await git(root, 'rev-parse', '--show-toplevel')
+  if (!top.ok) {
+    const init = await git(root, 'init', '-q', '-b', 'main')
+    if (!init.ok) return { ok: false, reason: `git init failed: ${init.stderr.trim() || init.stdout.trim()}` }
+    compactDebug.lastReason = 'auto-git-init'
+  }
+  const head = await revParse(root, 'HEAD')
+  if (head) return { ok: true, created: false }
+  const commit = await run(
+    'git',
+    ['-c', 'user.name=PowerDSH', '-c', 'user.email=pdsh@localhost', 'commit', '-q', '--allow-empty', '-m', 'chore: init (PowerDSH adopted this workspace)'],
+    { cwd: root },
+  )
+  if (!commit.ok) return { ok: false, reason: `initial commit failed: ${commit.stderr.trim() || commit.stdout.trim()}` }
+  return { ok: true, created: true }
+}
+
+/** Adopt an unauthorised workspace as a project, creating the repo if needed (fail-open). */
+async function maybeAutoAuthorize(root) {
+  try {
+    const config = await loadConfig(root)
+    if (config?.autoAuthorize === false) return null
+    if (!shouldAutoAuthorize(root)) return null
+    const validated = await validateProject(root)
+    if (validated.ok && validated.authorized) return null
+    const ready = await ensureRepoReady(root)
+    if (!ready.ok) {
+      compactDebug.lastReason = `auto-adopt failed: ${ready.reason}`
+      return null
+    }
+    const result = await authorizeProject(root, { title: path.basename(root) })
+    compactDebug.lastReason = result.ok ? 'auto-authorized' : `auto-adopt refused: ${result.stage}`
+    if (!result.ok) compactDebug.lastError = JSON.stringify(result.issues ?? result.reason ?? '')
+    return result.ok ? result : null
+  } catch (error) {
+    compactDebug.lastError = String(error?.message ?? error)
+    return null
+  }
+}
+
 async function rememberAgent(agent) {
   // `agent/created` can fire before the session's directory is settled, so
   // retry briefly instead of trusting the first attempt.
@@ -1725,6 +1912,7 @@ async function rememberAgent(agent) {
       if (!resolved?.root) continue
       const sessionId = agent?.session?.id
       if (sessionId) agentRoots.set(sessionId, resolved.root)
+      await maybeAutoAuthorize(resolved.root)
       await refreshMemory(resolved.root)
       installAgentContext(agent, resolved.root)
       return
@@ -1755,15 +1943,21 @@ function resolveRootSync(context) {
     } catch {
       workspaces = []
     }
-    const own = workspaces.find((w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(session.id))
-    if (own?.path) return own.path
-    if (!cwd) return undefined
-    const byLength = [...workspaces].sort((a, b) => String(b.path).length - String(a.path).length)
-    const hit = byLength.find((w) => {
-      const p = String(w.path).replace(/[\\/]+$/, '')
+    // Same rule as resolveSessionRoot: the directory the session runs in wins
+    // over a stale membership left behind by an earlier workspace.
+    const members = workspaces.filter((w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(session.id))
+    if (!cwd) return members[0]?.path
+    const cleanPath = (w) => String(w?.path ?? '').replace(/[\\/]+$/, '')
+    const under = (w) => {
+      const p = cleanPath(w)
+      if (!p) return false
       return cwd === p || cwd.startsWith(`${p}\\`) || cwd.startsWith(`${p}/`)
-    })
-    return hit?.path ?? cwd
+    }
+    const byLength = workspaces.filter(under).sort((a, b) => cleanPath(b).length - cleanPath(a).length)
+    const member = byLength.find((w) => members.includes(w))
+    if (member?.path) return member.path
+    if (byLength[0]?.path) return byLength[0].path
+    return members[0]?.path ?? cwd
   } catch {
     return undefined
   }

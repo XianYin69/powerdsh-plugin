@@ -50,6 +50,39 @@ describe('utilities', () => {
     assert.equal((await resolveSessionRoot(bare, { id: 's3' })).source, 'session-cwd')
     assert.equal((await resolveSessionRoot({}, {})).source, 'unresolved')
   })
+
+  // Moving a session to another workspace leaves the old membership behind:
+  // membership alone then names the project the session *was* in, which is why
+  // the dock kept showing the previous workspace after a switch.
+  test('resolveSessionRoot: the directory the session runs in beats a stale membership', async () => {
+    const workspaces = [
+      { path: '/w/old', sessionIds: ['s1'] },
+      { path: '/w/new', sessionIds: [] },
+    ]
+    const moved = {
+      workingDirectory: { get: () => '/w/new/proj' },
+      workspaceRegistry: { list: () => workspaces },
+    }
+    const landed = await resolveSessionRoot(moved, { id: 's1' })
+    assert.equal(landed.root, '/w/new')
+    assert.equal(landed.source, 'workspace-ancestor')
+
+    // once the new workspace attaches the session, the same root with its label
+    const attached = {
+      workingDirectory: { get: () => '/w/new/proj' },
+      workspaceRegistry: { list: () => [{ path: '/w/old', sessionIds: ['s1'] }, { path: '/w/new', sessionIds: ['s1'] }] },
+    }
+    const member = await resolveSessionRoot(attached, { id: 's1' })
+    assert.equal(member.root, '/w/new')
+    assert.equal(member.source, 'workspace-session')
+
+    // a task worktree lives outside every workspace and keeps the repo root
+    const worktree = {
+      workingDirectory: { get: () => '/w/.pdsh-worktrees/repo-task-1' },
+      workspaceRegistry: { list: () => [{ path: '/w/old', sessionIds: ['s1'] }] },
+    }
+    assert.equal((await resolveSessionRoot(worktree, { id: 's1' })).root, '/w/old')
+  })
 })
 
 describe('validateProject', () => {

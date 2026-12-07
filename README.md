@@ -67,6 +67,16 @@ note: 重启后复查
 
 这套解析是纯函数 `pdshFenceModel()`，有 6 例单测；渲染失败最坏也只是显示原始代码块。
 
+### 项目是自动接管的
+
+不需要先去设置里点授权：进入一个会话，PowerDSH 会把这个会话所在的工作区**当场接管**为项目——
+
+- 已经是 git 仓库根 → 直接建 `.pdsh/` 与 `PowerDSH` 分支
+- **普通目录（没有 git）→ 先 `git init` + 一个空提交，再接管**（提交用 `PowerDSH <pdsh@localhost>` 身份，不依赖本机全局 git 配置）
+- 已有仓库但还没有提交 → 补一个空提交再接管
+
+会刻意跳过的：盘根、用户 home、系统临时目录，以及 DSH 自己的 `deepseek-harness-default-workspace`（你最早说过不要动公共工作区）。想彻底关掉：项目配置里 `autoAuthorize: false`。测试里用 `PDSH_ALLOW_TEMP_ADOPT=1` 才能接管临时目录。
+
 ### 记忆从哪来
 
 每轮结束把**这一轮的对话正文**追加到 `.pdsh/journal/<日期>-<任务>.md`：用户/助手文本保留，工具只记名字（去重、最多 12 个），推理块丢弃，单轮上限 `journalTurnMaxChars`（默认 4000 字符，超出截断并标注原文长度）。子智能体的会话不落盘——那是工作细节，不是项目记忆。任务收尾时流水与新节点在同一个提交里处理，流水随即删除。
@@ -82,7 +92,7 @@ note: 重启后复查
 - 输入框左下 **PowerDSH 开关**：只对当前会话生效（`~/.dsh/powerdsh/sessions.json`）。
 - 输入框下方 **状态条**：任务/分支/上下文压力条/续推状态（`续推待命` = 没有活动任务、`续推待投递` = 宿主已排队等页面投递、`续推 N` = 本轮第 N 次；悬停看宿主给的 `lastReason`）。
 - 看板顶部 **续推计数**：`续推 x 排队 / y 投递 / z 跳过 · 最后原因`——「开关开着却不续推」现在能直接看出卡在哪。
-- **设置 → PowerDSH**：项目根目录、注入开关与上限、子智能体是否注入。
+- **设置 → PowerDSH**：显示当前自动接管到的项目与已授权列表；开关有「自动接管工作区 / 自动提交 / 注入目录 / 子智能体注入 / 记录对话 / 蒸馏 / 到线压缩」以及注入上限。**没有手动填路径授权那一行了**——工作区进来就接管。
 
 ### 配置（`<项目>/.pdsh/config.json`）
 
@@ -95,6 +105,8 @@ note: 重启后复查
 | `orchestrate` | `true` | 注入编排规则 |
 | `autoContinue` | `true` | 自动续推：任务未收尾时，干净结束一轮后排一条续推指令；页面**只在输入框为空且空闲**时投递 |
 | `autoContinueMaxRounds` | `8` | 自动续推轮次上限 |
+| `autoContinueWithoutTask` | `true` | 没开任务时也续推（`pdsh_project action=pause` 就是关它） |
+| `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
 | `journalTurns` | `true` | 每轮结束把对话正文追加到任务流水（关掉就只留 `pdsh_journal_note` 的手写记录） |
 | `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
 | `distillWithLlm` | `false` | `pdsh_task_done` 没给节点时，用 `ctx.llm` 读流水自动蒸馏（**一次任务一次模型调用**，默认关） |
@@ -137,6 +149,12 @@ test/              node:test 自测（helpers + core/project/memory/task-flow/su
 docs/DETAIL.md     功能说明与设计取舍
 ```
 
+## 当前状态与交接
+
+- 已能用的能力、等重启才生效的修复、首次压缩的观察点，都写在 [docs/HANDOFF.md](docs/HANDOFF.md)。
+- 一句话：**核心链路（任务/记忆/注入/续推/导出/自检）现在就能用**；`selfCompaction` 的首次真跑要等下一次重启，代码与单测已就绪。
+- 自动续推当前是 **paused**（会话级），恢复：`pdsh_project {action:'resume'}`。
+
 ## 已知限制
 
 - 只接受**仓库根**作为项目（子目录会明确拒绝，`not-repo-root`）。
@@ -147,6 +165,7 @@ docs/DETAIL.md     功能说明与设计取舍
 - **上下文到 50% 先存事实再压缩**：`pressure.ratio ≥ compactAtPressure`（默认 0.5）时，插件先把这一轮的流水蒸馏成记忆节点并提交，再调用 `ctx.compaction.compactNow()` 强制压缩；压缩后如果压力只降了不到 2 个点，下一轮不会重复压（避免为一点波动连续烧模型调用）。两步都 fail-open，压缩失败不影响这一轮结束。
 - **自己当压缩后端**：宿主没装 compaction 实现时，PowerDSH 按平台协议自己折叠会话——`compaction/start` → 一条带 `compact-checkpoint` source、`surfaceOp: replace` 的摘要消息 → `compaction/summary` → `compaction/end`。安全规则：**只在工具调用/结果配平为 0 的切点动手**（否则会把工具调用和结果拆开，冷恢复直接崩）、保留尾部、任何失败只追加 `compaction/end{error}` 并放弃。区间选择是纯函数 `pickCompactionRange()`，12 例单测覆盖平衡切点、尾保留、最小规模与失败路径。
 - **发起对话前也会查**：除了轮末，`agent/pre-step` 在**每轮第 1 步进入模型之前**再查一次窗口——所以“上一轮攒满、这一轮开新对话”时是**先压缩再对话**，模型看到的就是压缩后的历史。中间步骤（step>1）不压，避免在自己正踩的那一步下面改写历史。
+- **"我做完了"有正式出口**：`pdsh_project {action:'pause'}` 停掉会话级续推（任务级不受影响），`action:'resume'` 恢复。没有这条出口时，agent 只能靠耗尽 8 轮预算才会停——那是拿轮次当停表。
 - **插话不消耗轮次、也不取消续推**：只有「指令驱动」的轮次才算一轮预算；你自己打字插一句，预算会被清零（人在掌舵时"是不是在空转"这个判据不成立），续推继续。
 - **轮次用完不静默停**：到 `autoContinueMaxRounds`（默认 8）时 dock 会弹一张决策卡——「续推轮次用完（8/8）：继续推进还是现在收尾？」。点「继续推进」= 轮次重置并立刻排一条授权指令；点「现在收尾」= 排一条收尾指令让 agent 蒸馏并关任务。两个按钮都走同一条页面投递路径。
 - `client.js` 改动后要刷新页面才轮到新客户端；`host/` 改动不会热重载，必须重启 DSH。

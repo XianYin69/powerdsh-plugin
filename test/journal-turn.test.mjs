@@ -12,6 +12,7 @@ import path from 'node:path'
 
 import { messageText, recordTurn, renderTurn, stripHarnessBlocks } from '../host/surface.js'
 import { journalDir, saveState } from '../host/core.js'
+import { appendJournal, trimJournal } from '../host/memory.js'
 import { cleanupAll, listFiles, makeFakeSession, makeRepo, read } from './helpers.mjs'
 
 after(cleanupAll)
@@ -214,5 +215,32 @@ describe('recordTurn', () => {
     assert.equal(result.reason, 'empty-turn')
     // nothing was written by any of the above
     assert.deepEqual(await listFiles(journalDir(root)), [])
+  })
+})
+
+describe('trimJournal (an ad-hoc journal must not grow forever)', () => {
+  test('keeps only the newest N turns and preserves the header', async () => {
+    const { root } = await makeRepo()
+    for (let i = 1; i <= 12; i += 1) {
+      await appendJournal(root, 'ad-hoc', `### 第 ${i} 轮 · 2026-12-07T00:00:0${i % 10}.000Z · completed\n\n**用户**：\n\n第 ${i} 句\n`)
+    }
+    const before = await read(`${journalDir(root)}/${(await listFiles(journalDir(root)))[0]}`)
+    assert.equal((before.match(/### 第 /g) || []).length, 12)
+    const result = await trimJournal(root, 'ad-hoc', 5)
+    assert.equal(result.trimmed, 7)
+    const after = await read(`${journalDir(root)}/${(await listFiles(journalDir(root)))[0]}`)
+    assert.match(after, /^# Journal ad-hoc/, 'header survives')
+    assert.equal((after.match(/### 第 /g) || []).length, 5)
+    assert.match(after, /第 12 句/, 'the newest turn survives')
+    assert.doesNotMatch(after, /第 1 句\b/)
+  })
+
+  test('does nothing for task journals (they are deleted at close) or small files', async () => {
+    const { root } = await makeRepo({ name: 'trim-task' })
+    await appendJournal(root, 'task-001', '### 第 1 轮\n\nx\n')
+    assert.deepEqual(await trimJournal(root, 'task-001', 1), { trimmed: 0 })
+    const small = await makeRepo({ name: 'trim-small' })
+    await appendJournal(small.root, 'ad-hoc', '### 第 1 轮\n\nx\n')
+    assert.deepEqual(await trimJournal(small.root, 'ad-hoc', 5), { trimmed: 0 })
   })
 })

@@ -106,6 +106,11 @@ note: 重启后复查
 | `autoContinue` | `true` | 自动续推：任务未收尾时，干净结束一轮后排一条续推指令；页面**只在输入框为空且空闲**时投递 |
 | `autoContinueMaxRounds` | `8` | 自动续推轮次上限 |
 | `autoContinueWithoutTask` | `true` | 没开任务时也续推（`pdsh_project action=pause` 就是关它） |
+| `reflectEnabled` | `true` | **反思**：一轮结束时判定这一轮是不是"没把用户的事办完"（结尾抛疑问 / 这一轮异常结束） |
+| `reflectForceContinue` | `true` | 判定没办完就**无视"等你回答"与轮次闸门**强制续推；决策卡（`ask_user_question`）除外 |
+| `reflectDistill` | `true` | 判定没办完就把**这一轮**的流水蒸馏成记忆节点（一次模型调用；模型不可用时回落成一条机械节点） |
+| `reflectMaxRounds` | `12` | 反思续推的熔断：**只数「事没办完」的连续链条**。连续 N 轮没办完就停下留决策卡（不静默停）；**事办完的那一轮（`completed`）打破链条，熔断重新从 0 起**——一个已完成的会话不会把 12 轮烧完 |
+| `reflectPromise` | `true` | 「只给了建议/待办却一件没做」也算没办完（已经动过手的轮次里出现「下一步」是回顾，不算） |
 | `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
 | `journalTurns` | `true` | 每轮结束把对话正文追加到任务流水（关掉就只留 `pdsh_journal_note` 的手写记录） |
 | `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
@@ -116,6 +121,8 @@ note: 重启后复查
 | `selfCompaction` | `true` | 宿主没有 `ctx.compaction` 时**由 PowerDSH 自己折叠会话**（协议与官方后端一致）；关掉就只蒸馏不压缩 |
 | `compactionRetainTail` / `compactionMinNodes` | `24` / `12` | 保留尾部多少个事件、至少折叠多少个才值得一次模型调用 |
 | `fetchMaxChars` / `downloadMaxBytes` | 6000 / 50MB | 抓取与下载上限 |
+
+- **跑的是哪版**：`/pdsh/api?action=state` 返回 `boot: { startedAt, pid, commit, branch, root }`——`host/` 不热重载，这一项直接回答「现在的进程是不是我刚改的那版」，不用再去比进程启动时间和提交时间。
 
 ## 自测
 
@@ -161,7 +168,12 @@ docs/DETAIL.md     功能说明与设计取舍
 - 两个任务分支改同一处代码时合并会 `conflict: true` 并**保留原分支不动**，需要人工处理。
 - 索引是派生物，可随时从 markdown 重建；节点 id = 日期 + 标题 slug，同一天同标题会覆盖。
 - 自动续推仍需要**页面开着**：宿主无法往活会话追加消息（`cannot append outside a SessionStore`），指令由页面经 composer 同一条路提交。投递有守卫——输入框有草稿、有附件、或正在提交（`phase !== 'plain'`）时一律等待，绝不覆盖你正在打的字；队列 2 分钟过期。
-- **提问 = 暂停，不是收尾**：一轮结束时如果 agent 最后一句是在问用户（句末问号、「要不要 / 需不需要」开头、或短句里的「A 还是 B」），续推会暂停（dock 显示「等你回答」），任务保持打开、轮次保留；你回答的那一轮结束后续推自动接上。需要拍板的场景建议用 `ask_user_question`（带选项的卡片），它不会打断续推。
+- **事办完就不续推（普通 + 反思两条线都认）**：干净收尾（`completed`）且助手明确声明「无待办 / 无未完成 / 任务已完成 / 已交付」时，`continueDecision` 直接 `no-work` 不排——普通自动续推和反思强制都不再为「无未完成事项」空转。异常（`error`）收尾不能靠文案脱身，仍判没办完。
+- **反思：没办完就不许停**（`reflectEnabled`，默认开）。一轮结束后先自问一句「我是不是没把用户的事办完」，两个信号算没办完：结尾在抛疑问（句末问号、「要不要 / 需不需要」开头、短句里的「A 还是 B」），或这一轮异常结束（error / 超步数；**你自己按的取消不算**）。这时做两件事：① 把**这一轮**的流水当场蒸馏成记忆节点（`reflectDistill`，只蒸这一轮，不重蒸整份流水）；② 续推**无视**「等你回答」和轮次闸门继续推进，指令会让它先把那个疑问自己回答掉（查资料 / 读代码 / 跑命令），而不是把问题再抛回来。熔断是 `reflectMaxRounds`（默认 12），到线留一张决策卡，不静默停。
+- **决策卡仍然是真的暂停**：`ask_user_question` / `computer_ask` 是「必须你拍板」，不是「它在犯犹豫」——这种轮次照旧停下等你（dock 显示「等你回答」），任务保持打开、轮次保留，只做蒸馏。所以：**要我拍板就弹卡，不拍板就别问**。
+- - **承诺未履行也算没办完**（`reflectPromise`）：一轮**没有任何写操作**却以「如果只做三件：A → B → C」这类清单收尾，就是要用户替它开工——判成没办完，强制续推。已经改过文件的轮次里出现「下一步/后续」是回顾，不触发，所以总结轮不会自己救火。
+- **反思熔断只数「没办完」的链**：连续 N 轮没办完才熔断（`reflectMaxRounds`）；**事办完的那一轮（`completed`）打破链条，轮次重置**——已完成的会话不会把 12 轮烧完。异常（`error`）收尾仍是同一条链，不重置。
+- 反思的现场证据在 `/pdsh/api?action=state` 的 `reflect` 段：`checked`（判了几轮）、`unfulfilled`（判成没办完几轮）、`forced`（真的无视闸门逼了几次续推）、`deferred`（决策卡停下等你的次数）、`distilled`（蒸出几个节点）。
 - **上下文到 50% 先存事实再压缩**：`pressure.ratio ≥ compactAtPressure`（默认 0.5）时，插件先把这一轮的流水蒸馏成记忆节点并提交，再调用 `ctx.compaction.compactNow()` 强制压缩；压缩后如果压力只降了不到 2 个点，下一轮不会重复压（避免为一点波动连续烧模型调用）。两步都 fail-open，压缩失败不影响这一轮结束。
 - **自己当压缩后端**：宿主没装 compaction 实现时，PowerDSH 按平台协议自己折叠会话——`compaction/start` → 一条带 `compact-checkpoint` source、`surfaceOp: replace` 的摘要消息 → `compaction/summary` → `compaction/end`。安全规则：**只在工具调用/结果配平为 0 的切点动手**（否则会把工具调用和结果拆开，冷恢复直接崩）、保留尾部、任何失败只追加 `compaction/end{error}` 并放弃。区间选择是纯函数 `pickCompactionRange()`，12 例单测覆盖平衡切点、尾保留、最小规模与失败路径。
 - **发起对话前也会查**：除了轮末，`agent/pre-step` 在**每轮第 1 步进入模型之前**再查一次窗口——所以“上一轮攒满、这一轮开新对话”时是**先压缩再对话**，模型看到的就是压缩后的历史。中间步骤（step>1）不压，避免在自己正踩的那一步下面改写历史。

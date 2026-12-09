@@ -178,6 +178,26 @@ describe('authorize -> memory -> config over HTTP', () => {
     assert.ok(Array.isArray(explicit.json.projects) && explicit.json.projects.length >= 2)
   })
 
+  // The settings page writes a switch, the server dropped keys it did not know
+  // (autoAuthorize was one), and the default came back after a restart.
+  test('every documented knob survives a save, and unknown keys are refused', async () => {
+    const { root } = await makeRepo({ name: 'http-config-all' })
+    await authorizeProject(root)
+    const { DEFAULT_CONFIG } = await import('../host/core.js')
+    const patch = {}
+    for (const [key, value] of Object.entries(DEFAULT_CONFIG)) {
+      if (typeof value === 'boolean') patch[key] = !value
+      else if (typeof value === 'number') patch[key] = value === 0 ? 1 : value
+    }
+    const saved = await call('config.save', { method: 'POST', body: { root, ...patch, nonsenseKey: 'x' } })
+    assert.equal(saved.status, 200)
+    assert.deepEqual(saved.json.rejected, ['nonsenseKey'], 'an unknown key is reported, not silently kept')
+    assert.deepEqual(saved.json.accepted.sort(), Object.keys(patch).sort(), 'every known key was accepted')
+    const reread = await readJsonFile(path.join(root, '.pdsh', 'config.json'))
+    for (const key of Object.keys(patch)) assert.equal(reread[key], patch[key], `${key} persisted`)
+    assert.equal(reread.nonsenseKey, undefined)
+  })
+
   test('config.save clamps a nonsensical token cap and snapshots the change', async () => {
     const { root } = await makeRepo({ name: 'http-config' })
     await authorizeProject(root)
@@ -476,6 +496,164 @@ describe('state follows the session workspace, not the registry default', () => 
     assert.equal(scoped.json.compact.platform, false)
     assert.equal(scoped.json.compact.self, true)
     assert.equal(scoped.json.compact.available, true)
+  })
+
+  // The settings page names no session, and used to fall back to the registry's
+  // first live project: switches were saved into a project the user was not in.
+  // An idle conversation is not in the agent list, and the dock used to name the
+  // registry default instead. DSH's own sessions layout is the durable answer.
+  // The open-time compaction used to file its report under the agent's id, so
+  // /state?session=<id> kept showing an older failed attempt.
+  test('a compaction started at open is reported against the session id', async () => {
+    const mine = await makeRepo({ name: 'ws-open-report' })
+    await authorizeProject(mine.root)
+    await fs.rm(path.join(home, 'powerdsh', 'session-roots.json'), { force: true })
+    const session = { id: 'ses-open', header: { id: 'ses-open' }, requestContext: () => ({}) }
+    const agent = { id: 'agent-other-id', session }
+    const disposer = () => {}
+    const llm = {
+      stream: async function* () {
+        yield { type: 'text-delta', text: '摘要' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    const appended = []
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      ...Array.from({ length: 14 }, (_, index) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: `第 ${index} 句` }] } })),
+    ]
+    const live = {
+      id: 'ses-open',
+      appended,
+      header: { id: 'ses-open' },
+      firstLiveSeq: 0,
+      seq: events.length,
+      surface: { nodes: events.map((_, index) => index) },
+      snapshotEvents: (from, to) => events.map((event, seq) => ({ ...event, seq })).filter((event) => event.seq >= from && event.seq < to),
+      requestContext: () => ({ provider: 'fake', model: 'fake' }),
+      append(type, data, opts) {
+        const event = { type, data, opts, seq: events.length + appended.length }
+        appended.push(event)
+        return event
+      },
+    }
+    agent.session = live
+    const listeners = {}
+    const child = {
+      logger: { info() {} },
+      webServer: { register: () => disposer },
+      systemPrompt: { section: () => disposer },
+      agents: { list: () => [agent], get: (id) => (id === 'ses-open' ? agent : undefined) },
+      workingDirectory: { get: () => mine.root },
+      workspaceRegistry: { list: () => [{ path: mine.root, sessionIds: ['ses-open'] }] },
+      tokenMeter: { contextPressure: () => ({ pressureTokens: 80000, contextWindow: 100000 }) },
+      llm,
+      tools: { register: () => disposer },
+      on: (event, handler) => {
+        listeners[event] = handler
+        return disposer
+      },
+      effect: (fn) => {
+        const out = fn()
+        return typeof out === 'function' ? out : disposer
+      },
+      inject: (names, callback) => callback(child),
+    }
+    wire(
+      {
+        logger: { info() {} },
+        inject: (names, callback) => callback(child),
+        effect: (fn) => {
+          fn()
+          return disposer
+        },
+        on: (event, handler) => {
+          listeners[event] = handler
+          return disposer
+        },
+      },
+      {},
+    )
+    listeners['agent/created']({ agent })
+
+    let state
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      state = await call('state', { session: 'ses-open' })
+      if (state.json.compact.last && state.json.compact.last.compaction) break
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    assert.ok(appended.some((entry) => entry.type === 'compaction/end'), 'the fold ran at open')
+    assert.equal(state.json.compact.last.compaction.ok, true, 'the report is filed under the session id')
+  })
+
+  test('an idle session keeps its project from the sessions layout', async () => {
+    const mine = await makeRepo({ name: 'ws-idle' })
+    const other = await makeRepo({ name: 'ws-idle-default' })
+    await authorizeProject(mine.root)
+    await authorizeProject(other.root) // registry default = other
+    const idle = 'session-idle-1'
+    const encoded = `--${mine.root.replace(/[^A-Za-z0-9]+/g, '-').replace(/-+$/, '')}--`
+    await fs.mkdir(path.join(home, 'sessions', encoded, idle), { recursive: true })
+
+    const state = await call('state', { session: idle })
+    assert.equal(state.json.status.root, mine.root, 'the sessions layout names the project')
+    assert.equal(state.json.scope.source, 'sessions-dir')
+  })
+
+  test('with no session the board opens the project that was last used', async () => {
+    const mine = await makeRepo({ name: 'ws-last' })
+    const other = await makeRepo({ name: 'ws-first' })
+    await authorizeProject(mine.root)
+    await authorizeProject(other.root) // registry default = other
+    // other cases in this file already remembered sessions; start from a blank map
+    await fs.rm(path.join(home, 'powerdsh', 'session-roots.json'), { force: true })
+    assert.equal((await call('state')).json.scope.source, 'registry-default', 'nothing remembered yet')
+
+    const session = { id: 'ses-last', header: { id: 'ses-last' }, requestContext: () => ({}) }
+    const agent = { id: 'agent-last', session }
+    const disposer = () => {}
+    const child = {
+      logger: { info() {} },
+      webServer: { register: () => disposer },
+      systemPrompt: { section: () => disposer },
+      agents: { list: () => [agent], get: () => undefined },
+      workingDirectory: { get: () => mine.root },
+      workspaceRegistry: { list: () => [{ path: mine.root, sessionIds: ['ses-last'] }] },
+      tokenMeter: { contextPressure: () => ({ pressureTokens: 1000, contextWindow: 100000 }) },
+      llm: {},
+      tools: { register: () => disposer },
+      on: () => disposer,
+      effect: (fn) => {
+        const out = fn()
+        return typeof out === 'function' ? out : disposer
+      },
+      inject: (names, callback) => callback(child),
+    }
+    wire(
+      {
+        logger: { info() {} },
+        inject: (names, callback) => callback(child),
+        effect: (fn) => {
+          fn()
+          return disposer
+        },
+        on: () => disposer,
+      },
+      {},
+    )
+
+    assert.equal((await call('state', { session: 'ses-last' })).json.status.root, mine.root)
+    // remembering is fire-and-forget: give it a moment, like the real board does
+    let remembered
+    for (let attempt = 0; attempt < 40 && !remembered; attempt += 1) {
+      remembered = await readJsonFile(path.join(home, 'powerdsh', 'session-roots.json')).catch(() => null)
+      if (!remembered) await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.ok(remembered && remembered.sessions['ses-last'], 'the resolution is persisted for idle sessions')
+
+    const board = await call('state')
+    assert.equal(board.json.status.root, mine.root, 'the board follows the project that was last used')
+    assert.equal(board.json.scope.source, 'last-session')
   })
 
   test('a write that names only the session lands in the session project', async () => {

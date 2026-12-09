@@ -2,16 +2,21 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
+import { fileURLToPath } from 'node:url'
 import {
+  DEFAULT_CONFIG,
   MEMORY_BRANCH,
   commitPathsToBranch,
   configPath,
+  dshHome,
   estimateTokens,
   git,
   loadConfig,
   loadState,
   nowIso,
   readSessionPrefs,
+  readSessionRoots,
+  rememberSessionRoot,
   resolveSessionRoot,
   revParse,
   run,
@@ -26,6 +31,7 @@ import {
   renderExport,
   finishTask,
   distillJournalNow,
+  distillTurnNow,
   injectText,
   trimJournal,
   loadIndex,
@@ -38,6 +44,31 @@ import {
 import { readRegistry } from './core.js'
 import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
 import { eventDelta, performCompaction, pickCompactionRange } from './compaction.js'
+
+/**
+ * Which build is actually running.
+ *
+ * The dev loop restarts DSH by hand, so "I changed the code" and "the process is
+ * running the code" are different facts — today we compared a commit time with a
+ * process start time by hand. This answers it from the running process instead.
+ */
+const bootAt = Date.now()
+const bootInfo = { startedAt: new Date(bootAt).toISOString(), pid: process.pid, commit: null, branch: null, root: null, error: '' }
+let bootInfoRead = false
+async function readBootInfo() {
+  if (bootInfoRead) return bootInfo
+  bootInfoRead = true
+  try {
+    bootInfo.root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+    const head = await run('git', ['-C', bootInfo.root, 'rev-parse', '--short', 'HEAD'])
+    if (head.ok) bootInfo.commit = head.stdout.trim()
+    const branch = await run('git', ['-C', bootInfo.root, 'rev-parse', '--abbrev-ref', 'HEAD'])
+    if (branch.ok) bootInfo.branch = branch.stdout.trim()
+  } catch (error) {
+    bootInfo.error = String(error?.message ?? error)
+  }
+  return bootInfo
+}
 
 /** Host-side project policy: how the agent should treat the user and unknowns. */
 const UNIVERSAL_PROMPT = [
@@ -215,6 +246,21 @@ export function createHandler(ctx, hooks) {
       let sessionRoot
       let sessionScope = null
       let liveAgent
+      // No session named (settings page): default to the project of the session the
+      // user was last in, not the first entry of the registry.
+      if (rawPick('root') === undefined && rawPick('session') === undefined) {
+        try {
+          const remembered = await readSessionRoots()
+          const newest = Object.values(remembered).reduce((best, entry) =>
+            entry && entry.root && (!best || String(entry.at) > String(best.at)) ? entry : best, null)
+          if (newest?.root) {
+            sessionRoot = newest.root
+            sessionScope = { source: 'last-session', sessionCwd: null }
+          }
+        } catch {
+          /* no memory yet */
+        }
+      }
       if (rawPick('root') === undefined && rawPick('session') !== undefined) {
         const sid = rawPick('session')
         liveAgent = findAgent(hostCtx ?? {}, sid)
@@ -222,9 +268,20 @@ export function createHandler(ctx, hooks) {
           const resolved = await resolveSessionRoot(hostCtx ?? {}, liveAgent.session)
           sessionRoot = resolved?.root ?? agentRoots.get(sid)
           sessionScope = { source: resolved?.source ?? 'agent-cache', sessionCwd: resolved?.sessionCwd ?? null }
+          // Idle conversations get no workspace entry: remember the truth while we
+          // can still see it, so the board does not fall back to the registry.
+          if (sessionRoot) void rememberSessionRoot(sid, sessionRoot, sessionScope.source)
         } else {
-          sessionRoot = agentRoots.get(sid)
-          sessionScope = { source: 'agent-cache', sessionCwd: null }
+          // An idle conversation has no live agent: ask the cache, then the last
+          // resolution, then DSH's own sessions layout — the registry default is
+          // the last resort, not the first answer.
+          const remembered = (await readSessionRoots().catch(() => ({})))[sid]
+          const fromDir = await rootFromSessionsDir(sid, hostCtx ?? {})
+          sessionRoot = agentRoots.get(sid) ?? remembered?.root ?? fromDir
+          sessionScope = {
+            source: agentRoots.has(sid) ? 'agent-cache' : remembered?.root ? 'remembered' : fromDir ? 'sessions-dir' : 'unknown',
+            sessionCwd: null,
+          }
         }
       }
       const pick = (key) => (key === 'root' ? rawPick('root') ?? sessionRoot : rawPick(key))
@@ -267,6 +324,7 @@ export function createHandler(ctx, hooks) {
             projects,
             status,
             session: sessionId ? { id: sessionId, enabled: isSessionActive(sessionId) } : null,
+            boot: await readBootInfo(),
             inject: { ...injectDebug, cacheKeys: [...memoryCache.keys()] },
             journal: { ...journalDebug },
             compact: {
@@ -295,6 +353,7 @@ export function createHandler(ctx, hooks) {
               pending: autoTimers.size,
               rounds: sessionId ? autoRounds.get(sessionId)?.rounds ?? 0 : null,
             },
+            reflect: { ...reflectDebug },
             pressure: mine,
             scope: {
               root: root ?? null,
@@ -303,6 +362,7 @@ export function createHandler(ctx, hooks) {
             },
             decision: sessionId ? autoDecision.get(sessionId) ?? null : null,
             continue: fresh ? { text: fresh.text, taskId: fresh.taskId, round: fresh.round, ageMs: Date.now() - fresh.at } : null,
+            queue: sessionId ? (pending ? { taskId: pending.taskId, round: pending.round, fresh: Boolean(fresh), ageMs: Date.now() - pending.at } : null) : undefined,
           })
         }
         case 'continue.ack': {
@@ -477,28 +537,40 @@ export function createHandler(ctx, hooks) {
           const root = pick('root')
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
           const current = await loadConfig(root)
-          const next = {
-            ...current,
-            injectEnabled: body.injectEnabled ?? current.injectEnabled,
-            autoCommit: body.autoCommit ?? current.autoCommit,
-            injectInSubagents: body.injectInSubagents ?? current.injectInSubagents,
-            autoContinue: body.autoContinue ?? current.autoContinue,
-            autoContinueWithoutTask: body.autoContinueWithoutTask ?? current.autoContinueWithoutTask,
-            autoContinueMaxRounds:
-              body.autoContinueMaxRounds != null ? Number(body.autoContinueMaxRounds) : current.autoContinueMaxRounds,
-            injectTokenCap: body.injectTokenCap != null ? Number(body.injectTokenCap) : current.injectTokenCap,
-            journalTurns: body.journalTurns ?? current.journalTurns,
-            distillWithLlm: body.distillWithLlm ?? current.distillWithLlm,
-            compactAtPressure:
-              body.compactAtPressure != null ? Number(body.compactAtPressure) : current.compactAtPressure,
-            compactDistill: body.compactDistill ?? current.compactDistill,
-            updatedAt: nowIso(),
+          // Every knob that exists in DEFAULT_CONFIG is savable — a hand-kept
+          // whitelist is how `autoAuthorize` silently did nothing: the switch wrote,
+          // the server dropped it, and the default came back on the next load.
+          const next = { ...current }
+          const accepted = []
+          const rejected = []
+          for (const [key, value] of Object.entries(body)) {
+            if (key === 'root' || key === 'session') continue
+            if (!Object.prototype.hasOwnProperty.call(DEFAULT_CONFIG, key)) {
+              rejected.push(key)
+              continue
+            }
+            const sample = DEFAULT_CONFIG[key]
+            if (typeof sample === 'number') {
+              const numeric = Number(value)
+              if (!Number.isFinite(numeric)) {
+                rejected.push(key)
+                continue
+              }
+              next[key] = numeric
+            } else if (typeof sample === 'boolean') {
+              next[key] = Boolean(value)
+            } else {
+              next[key] = value
+            }
+            accepted.push(key)
           }
+          next.updatedAt = nowIso()
           if (!Number.isFinite(next.injectTokenCap) || next.injectTokenCap < 200) next.injectTokenCap = current.injectTokenCap
+          if (!Number.isFinite(next.compactAtPressure)) next.compactAtPressure = current.compactAtPressure
           await writeJson(configPath(root), next)
           const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: update config`)
           await hooks?.onProjectChanged?.(root)
-          return send(res, 200, { ok: true, config: next, commit })
+          return send(res, 200, { ok: true, config: next, commit, accepted, rejected })
         }
         case 'journal.append': {
           const root = pick('root')
@@ -1015,6 +1087,58 @@ let subagentInjectEnabled = false
 const subagentInjection = () => subagentInjectEnabled
 
 /** Context pressure is the cheapest honest token signal the Harness exposes. */
+/**
+ * The session's protected system head: the seq of the current first
+ * `system/message`. DSH moves it forward every time the system prompt is
+ * re-rendered, and no surface replacement or compaction may include it — a fold
+ * that does makes the log unloadable.
+ */
+/**
+ * Which workspace owns a session that is not running?
+ *
+ * DSH stores every conversation under `<dshHome>/sessions/--<workspace path with
+ * non-alphanumerics collapsed>--/<sessionId>`, and the sidebar groups by exactly
+ * that directory. Reading it is the only durable answer for an idle session —
+ * without it the board fell back to the registry default and named a project the
+ * user was not in.
+ */
+async function rootFromSessionsDir(sessionId, live) {
+  try {
+    let workspaces = []
+    try {
+      workspaces = live?.workspaceRegistry?.list?.() ?? []
+    } catch {
+      workspaces = []
+    }
+    const projects = await readRegistry()
+    const candidates = [...new Set([...workspaces.map((w) => w?.path), ...projects.map((p) => p?.root)].filter(Boolean))]
+    const base = path.join(dshHome(), 'sessions')
+    for (const candidate of candidates) {
+      const encoded = `--${String(candidate).replace(/[^A-Za-z0-9]+/g, '-').replace(/-+$/, '')}--`
+      const stat = await fs.stat(path.join(base, encoded, String(sessionId))).catch(() => null)
+      if (stat?.isDirectory()) return String(candidate)
+    }
+  } catch {
+    /* unknown layout: no answer is better than a wrong one */
+  }
+  return undefined
+}
+
+function protectedHeadOf(session) {
+  let head
+  try {
+    for (const event of session?.snapshotEvents?.(0, session.seq) ?? []) {
+      if (event?.type !== 'system/message') continue
+      const op = event.surfaceOp
+      if (op === 'append' && head === undefined) head = event.seq
+      else if (op && typeof op === 'object' && (op.startSeq === head || op.endSeq === head)) head = event.seq
+    }
+  } catch {
+    head = undefined
+  }
+  return head
+}
+
 function pressureOf(ctx, session) {
   try {
     const meter = ctx?.tokenMeter
@@ -1055,12 +1179,32 @@ const injectDebug = { calls: 0, hits: 0, misses: 0, lastRoot: null, lastBytes: 0
  * gets one more turn, with a compact directive, until the round budget runs out.
  */
 const autoRounds = new Map() // sessionId -> { taskId, rounds }
+// 计数去重：同一会话同一任务对「同一次跳过/强制」只记一次。
+// 否则 queued: 14 配 fired: 16，板子看起来像投递链路坏了。
+const lastSkipped = new Map() // sessionId -> [ taskId, why ]
+const lastForced = new Map() // sessionId -> [ taskId, why ]
 const autoTimers = new Map() // sessionId -> timer
 const pressureBySession = new Map()
 const autoDebug = {
   scheduled: 0,
   queued: 0,
   fired: 0,
+  skipped: 0,
+  errors: 0,
+  lastReason: '',
+  lastError: '',
+}
+
+/**
+ * 反思记账。三个数就是"反思到底有没有在工作"的全部证据：判了几次没办完、
+ * 逼了几次续推、蒸了几条、以及有多少次是停下来等我拍板（deferred）。
+ */
+const reflectDebug = {
+  checked: 0,
+  unfulfilled: 0,
+  forced: 0, // 真的无视闸门排了续推的次数
+  deferred: 0, // 决策卡：停下来等人，只蒸馏
+  distilled: 0, // 写进索引的节点数
   skipped: 0,
   errors: 0,
   lastReason: '',
@@ -1186,6 +1330,131 @@ export function detectQuestion(text) {
   return last.length <= 40 && /还是/.test(last)
 }
 
+/** Tools that hand the decision to the human: that is a decision, not a doubt. */
+export const ASK_TOOLS = ['ask_user_question', 'computer_ask']
+
+/** Tools that change the project. A turn that used none of them only talked. */
+export const MUTATING_TOOLS = [
+  'write',
+  'ops_write_file',
+  'edit',
+  'ops_edit_file',
+  'apply_patch',
+  'patch',
+  'multi_edit',
+  'str_replace',
+  'create_file',
+]
+
+/**
+ * 这一轮是不是"给了建议/待办却一件没做"？
+ *
+ * 只在**没有任何写操作**的轮次上算数：列了「如果只做三件：A → B → C」就收尾，
+ * 是最典型的"把活留给用户"。已经动手的一轮里出现「下一步」是回顾，不是偷懒。
+ */
+export function detectPromise(text) {
+  const source = String(text ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .trim()
+  if (!source) return false
+  const lines = source
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const tail = lines.slice(-6).join('\n')
+  if (!tail) return false
+  const offered = /(如果只做|下一步|接下来我|我建议|建议先|待办|TODO|后续(可以|再做)?|可以先做|还需要(改|做|补)|我会(去|来)?(改|做|补|拆))/.test(tail)
+  if (!offered) return false
+  const listed = /(^|\n)\s*(\d+[.、)]|[①②③④⑤]|[-*]\s)/.test(tail) || /→/.test(tail)
+  return listed || /(我建议|建议先|如果只做|下一步我)/.test(tail)
+}
+
+/** 把内部判定码翻成人话——续推指令要说人话。 */
+export function reflectReasonLabel(why) {
+  const key = String(why ?? '')
+  if (key === 'question') return '抛疑问'
+  if (key === 'decision-card') return '等你拍板'
+  if (key === 'promise') return '只给了建议/待办却没动手'
+  if (key.startsWith('turn-')) return `异常结束（${key.slice(5)}）`
+  return key || '未完成'
+}
+
+/**
+ * 反思：这一轮是不是"没把用户的事办完"？
+ *
+ * 纯函数，事实进、判断出。三个信号：
+ * - 结尾在抛疑问（`detectQuestion`）→ 没办完：强制续推；
+ * - 这一轮弹了决策卡（`ask_user_question`）→ 那是等我拍板，不算"抛疑问"：仍暂停，只蒸馏；
+ * - 这一轮异常结束（error / 超步数 …）→ 没办完；我自己按的取消/中止不算。
+ *
+ * @returns {{unfulfilled: boolean, why: string, forceContinue: boolean, distill: boolean}}
+ */
+/**
+ * 这一轮是不是"事已经办完、没有可做的活"？
+ *
+ * 纯函数。干净收尾（completed）且助手明确声明「无待办 / 无未完成 / 任务已完成 /
+ * 已交付」时算 no-work——普通自动续推和反思都不该再为它排轮次，否则模型会被
+ * 自己的「无未完成事项」逼出新一轮空转（截图里的 1/8 → 2/8 → 3/8 就是这个）。
+ * 异常收尾（error）不能靠文案脱身。
+ */
+export function isNoWorkTurn(lastAssistant, reason) {
+  if (String(reason ?? '').trim() !== 'completed') return false
+  const tail = String(lastAssistant ?? '').slice(-400)
+  return /无(待办|未完成|新输入|新工作|后续)|没有(未完成|待办|新输入|新工作)|无新工作|任务(已|早已)?完成|已(全部)?交付|没有(需要|要)(做|改|补)|无未办|无未办事项/.test(tail)
+}
+
+export function reflectOnTurn({ lastAssistant, tools, reason, config, mutated } = {}) {
+  const cfg = config ?? {}
+  if (cfg.reflectEnabled === false) return { unfulfilled: false, why: 'disabled', forceContinue: false, distill: false }
+  const used = Array.isArray(tools) ? tools.map((name) => String(name)) : []
+  const distill = cfg.reflectDistill !== false
+  if (used.some((name) => ASK_TOOLS.includes(name))) {
+    return { unfulfilled: true, why: 'decision-card', forceContinue: false, distill }
+  }
+  if (detectQuestion(lastAssistant)) {
+    return { unfulfilled: true, why: 'question', forceContinue: cfg.reflectForceContinue !== false, distill }
+  }
+  // 事已经办完、没有可做的活：不续推、不蒸馏。
+  if (isNoWorkTurn(lastAssistant, reason)) {
+    return { unfulfilled: false, why: 'no-work', forceContinue: false, distill: false }
+  }
+  // 承诺未履行：列了「如果只做三件 A → B → C」却一件没做就收尾。已经动过手的
+  // 轮次里出现「下一步」是回顾，不是偷懒——这条判据就是为了不误伤总结轮。
+  const wrote = mutated ?? (Array.isArray(tools) ? tools.some((name) => MUTATING_TOOLS.includes(String(name))) : false)
+  if (!wrote && detectPromise(lastAssistant) && cfg.reflectPromise !== false) {
+    return { unfulfilled: true, why: 'promise', forceContinue: cfg.reflectForceContinue !== false, distill }
+  }
+  const kind = String(reason ?? '').trim()
+  const stoppedByHuman = kind === 'cancelled' || kind === 'aborted'
+  if (kind && kind !== 'completed' && !stoppedByHuman) {
+    return { unfulfilled: true, why: `turn-${kind}`, forceContinue: cfg.reflectForceContinue !== false, distill }
+  }
+  return { unfulfilled: false, why: 'fulfilled', forceContinue: false, distill: false }
+}
+
+/**
+ * The directive a reflection-forced continuation carries.
+ *
+ * On purpose unlike `continuationDirective`: the model just ended on a question,
+ * so the first job is to ANSWER it itself (search / read / run) instead of
+ * handing the same question back to the human.
+ */
+export function reflectionDirective({ task, root, round, maxRounds, pressure, why } = {}) {
+  const lines = [
+    `[PowerDSH 反思续推 ${round}/${maxRounds}] 上一轮以「${reflectReasonLabel(why || 'question')}」收尾：这件事没办完，我不打算停下等你回答。`,
+    task ? `任务 ${task.id}：「${task.goal || '（未填写目标）'}」　任务分支：${task.branch}` : '（没有开任务：把刚才那件事接着做完）',
+    `项目根：${root}`,
+    pressure ? `上下文压力：${Math.round((pressure.ratio || 0) * 100)}%` : '',
+    '',
+    '做法：',
+    '1. 先把上一条里那个疑问自己回答掉——能查就查（`web_search` / 读代码 / 跑命令验证），能试就试，不要用提问换进度；',
+    '2. 按你自己的回答继续把事做完，做完给结论，不要复述过程；',
+    '3. 只有「必须我拍板、且从上下文/代码/文档都推不出来」时才用 `ask_user_question`（那会真的停下等我）；',
+    '4. 真的做完了就一句话说明并停下，不要为了续推而造工作。',
+  ]
+  return lines.filter(Boolean).join('\n')
+}
+
 /**
  * Should this turn force a context compaction?
  *
@@ -1232,17 +1501,32 @@ export function continueBudget({ previous, taskId, wasAutonomous, maxRounds } = 
  *
  * @returns `{queue: false, why}` for any refusal, `{queue: true, rounds, maxRounds, why}` when a directive should be queued.
  */
-export function continueDecision({ activeTask, config, reason, rounds, askedUser }) {
+export function continueDecision({ activeTask, config, reason, rounds, askedUser, reflect, lastAssistant } = {}) {
   if (config?.autoContinue === false) return { queue: false, why: 'disabled' }
-  if (!activeTask && config?.autoContinueWithoutTask === false) return { queue: false, why: 'no-active-task' }
+  // 事办完、没有可做的活：普通自动续推也不许再排——否则「无待办事项，结束」
+  // 之后还会 1/8 → 2/8 → 3/8 空转。反思路径的 no-work 在 reflectOnTurn 里已经
+  // 判过（不强制）；这里兜住非反思的普通续推。
+  if (isNoWorkTurn(lastAssistant, reason)) return { queue: false, why: 'no-work' }
+  // Reflection takes the decision away from the gates: the turn ended with a
+  // question or an error, so "waiting for the human" and "the round budget is
+  // spent" are not reasons to stop — the fuse below is the only stop.
+  const forced = Boolean(reflect?.forceContinue)
+  if (!activeTask && config?.autoContinueWithoutTask === false && !forced) return { queue: false, why: 'no-active-task' }
   // Pause for the human: the task stays open and the round counter is kept, so
   // the answer's next turn picks the task back up instead of starting over.
-  if (askedUser) return { queue: false, why: 'awaiting-user' }
-  if (reason && reason !== 'completed') return { queue: false, why: `turn-${reason}` }
-  const maxRounds = Number(config?.autoContinueMaxRounds ?? 8)
-  const used = Math.max(0, Number(rounds) || 0)
+  if (askedUser && !forced) return { queue: false, why: 'awaiting-user' }
+  if (reason && reason !== 'completed' && !forced) return { queue: false, why: `turn-${reason}` }
+  const raw = Number(forced ? config?.reflectMaxRounds ?? 12 : config?.autoContinueMaxRounds ?? 8)
+  const maxRounds = Number.isFinite(raw) && raw > 0 ? raw : forced ? 12 : 8
+  const spent = Math.max(0, Number(rounds) || 0)
+  // 熔断只数「反思强制」的链。事办完（completed）的那一轮打破链条、从 0 重起；
+  // 异常（error）收尾仍是同一条链——事没办完，熔断不该重置。
+  // （no-work 的轮次在上面已被拦下，不会走到这里。）
+  const chain = forced && spent > 0 && reason === 'completed'
+  const used = chain ? 0 : spent
   if (used >= maxRounds) return { queue: false, why: 'round-budget', maxRounds }
-  return { queue: true, why: `round-${used + 1}`, rounds: used, round: used + 1, maxRounds }
+  const base = { queue: true, why: `round-${used + 1}`, rounds: used, round: used + 1, maxRounds }
+  return forced ? { ...base, forced: true, reflect: reflect?.why ?? 'question' } : base
 }
 
 /**
@@ -1346,11 +1630,15 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
       })) {
         if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
         if (chunk?.type === 'finish' && chunk.reason && chunk.reason.kind !== 'stop') {
-          throw new Error(`summariser stopped: ${chunk.reason.kind}`)
+          // Say WHY, or the next reader is stuck with "error".
+          const detail = chunk.error?.message ?? chunk.reason.message ?? JSON.stringify(chunk.reason)
+          throw new Error(`summariser stopped: ${chunk.reason.kind} (${detail})`)
         }
       }
       return text
     }
+    const mechanical = ({ text }) =>
+      `（模型摘要不可用的机械摘录：以下是被折叠历史的开头部分）\n\n${String(text ?? '').slice(0, 1800)}`
     try {
       const result = await performCompaction({
         session: agent.session,
@@ -1360,12 +1648,18 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
         retainTail: Number(config?.compactionRetainTail ?? 24),
         minNodes: Number(config?.compactionMinNodes ?? 12),
         turn,
+        fallback: mechanical,
+        protectedSeqs: (() => {
+          const head = protectedHeadOf(agent.session)
+          return head === undefined ? [] : [head]
+        })(),
         signal: new AbortController().signal,
       })
       report.compaction = result
       if (result.ok) {
         compactDebug.runs += 1
-        compactDebug.lastReason = 'self-compacted'
+        compactDebug.lastReason = result.summaryKind === 'fallback' ? 'self-compacted (mechanical summary)' : 'self-compacted'
+        if (result.summaryError) compactDebug.lastError = `summariser: ${result.summaryError}`
       } else {
         compactDebug.skipped += 1
         compactDebug.lastReason = `self-compaction ${result.reason}`
@@ -1419,7 +1713,10 @@ async function maybeCompactBeforeTurn(payload) {
   if (compactDebug.lastStep !== 1) return
   compactDebug.preTurn += 1
   try {
-    const sessionId = payload?.agent?.id
+    // Session id first: `agent.id` is the *agent's* id, and a report filed under it
+    // is invisible to /state?session=<session id> — the board then shows an older,
+    // failed attempt (measured: a successful fold still read as "压缩失败").
+    const sessionId = payload?.agent?.session?.id ?? payload?.agent?.id
     const live = hostCtx
     if (!live) {
       compactDebug.lastReason = 'no-host-ctx'
@@ -1462,7 +1759,10 @@ async function maybeCompactBeforeTurn(payload) {
     // nothing, and turns "will the next restart actually compact?" into evidence
     // available from /state before we ever mutate a surface.
     try {
-      const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes.map(Number) : []
+      const head = protectedHeadOf(session)
+      const nodes = (Array.isArray(session.surface?.nodes) ? session.surface.nodes.map(Number) : []).filter(
+        (seq) => seq !== head,
+      )
       if (nodes.length) {
         const bySeq = new Map()
         for (const event of session.snapshotEvents(0, session.seq) ?? []) bySeq.set(Number(event.seq), event)
@@ -1498,7 +1798,9 @@ async function maybeCompactBeforeTurn(payload) {
           : `no-progress ${pct}%（上次 ${((previousRatio ?? 0) * 100).toFixed(0)}%，涨幅不足 2 点）`
       return
     }
-    const report = await maybeCompact({ agent, sessionId, root, config, pressure, turn: payload?.turn ?? 0 })
+    // `?? null`: an open-time check has no turn to name, and turn 0 would not match
+    // the (absent) open turn on load.
+    const report = await maybeCompact({ agent, sessionId, root, config, pressure, turn: payload?.turn ?? null })
     if (report) {
       lastCompact.set(sessionId, report)
       compactDebug.preTurnCompacted += 1
@@ -1510,7 +1812,42 @@ async function maybeCompactBeforeTurn(payload) {
   }
 }
 
-async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser }) {
+/**
+ * 反思触发的蒸馏：只蒸**这一轮**，不是整份流水。
+ *
+ * 整份会在每一轮重复造同一批节点；这一轮的 markdown 已经在 recordTurn 里
+ * 渲染好了，直接拿去蒸。失败一律 fail-open——蒸馏坏了不能把这一轮吃掉。
+ */
+async function reflectDistill({ agent, root, config, reflect, turnMarkdown, task } = {}) {
+  const text = String(turnMarkdown ?? '').trim()
+  if (!text) {
+    reflectDebug.skipped += 1
+    reflectDebug.lastReason = 'empty-turn'
+    return null
+  }
+  const target = task ?? { id: 'ad-hoc', goal: '（没有开任务的会话）' }
+  const firstUser = text.split('\n').find((line) => line.startsWith('**用户')) ?? ''
+  const asked = firstUser.replace(/^\*\*用户(（自动续推）)?\*\*：/, '').trim()
+  try {
+    const report = await distillTurnNow(root, target, makeDistill(hostCtx ?? {}, { agent }, config), {
+      markdown: text,
+      summary: `本轮以「${reflect?.why ?? '未完成'}」收尾，已蒸馏`,
+      fallbackTitle: `反思：${asked || target.goal || '未完成的指令'}`,
+    })
+    reflectDebug.distilled += report?.nodes?.length ?? 0
+    if (!report?.ok) {
+      reflectDebug.skipped += 1
+      reflectDebug.lastReason = report?.reason ?? 'distill-failed'
+    }
+    return report
+  } catch (error) {
+    reflectDebug.errors += 1
+    reflectDebug.lastError = String(error?.message ?? error)
+    return null
+  }
+}
+
+async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant } = {}) {
   if (!sessionId) return
   const state = await loadState(root)
   const sessionScoped = !state.activeTask
@@ -1537,10 +1874,22 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
     maxRounds: Number(config?.autoContinueMaxRounds ?? 8),
   })
   const rounds = budget.used
-  const decision = continueDecision({ activeTask: state.activeTask, config, reason, rounds, askedUser })
+  const decision = continueDecision({ activeTask: state.activeTask, config, reason, rounds, askedUser, reflect, lastAssistant })
+  const forcedKey = `${taskId}:${reflect?.why ?? 'question'}`
+  if (decision.queue && decision.forced && lastForced.get(sessionId) !== forcedKey) {
+    reflectDebug.forced += 1
+    reflectDebug.lastReason = `reflect-${reflect?.why ?? 'question'}`
+    lastForced.set(sessionId, forcedKey)
+  }
   if (!decision.queue) {
-    autoDebug.skipped += 1
-    autoDebug.lastReason = decision.why
+    const skipKey = `${taskId}:${decision.why}`
+    if (lastSkipped.get(sessionId) !== skipKey) {
+      autoDebug.skipped += 1
+      autoDebug.lastReason = decision.why
+      lastSkipped.set(sessionId, skipKey)
+    } else {
+      autoDebug.lastReason = decision.why
+    }
     if (decision.why === 'round-budget') {
       // Never stop silently at the budget: leave a decision for the human, with
       // the task still open so "继续" can resume where it stopped.
@@ -1576,7 +1925,16 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
           autoDebug.lastReason = 'task-closed'
           return
         }
-        const directive = fresh.activeTask
+        const directive = decision.forced
+          ? reflectionDirective({
+              task: fresh.activeTask,
+              root,
+              round: budget.round,
+              maxRounds,
+              pressure: pressureBySession.get(sessionId),
+              why: reflect?.unfulfilled ? reflect.why : undefined,
+            })
+          : fresh.activeTask
           ? continuationDirective(fresh.activeTask, root, budget.round, maxRounds, pressureBySession.get(sessionId))
           : [
               `[PowerDSH 自动续推 ${budget.round}/${maxRounds}] 没有开任务，但你还有事情没做完——接着推进，不要问我"要不要继续"。`,
@@ -1595,6 +1953,8 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
         continueQueue.set(sessionId, { text: directive, taskId, round: budget.round, at: Date.now() })
         autoDebug.queued += 1
         autoDebug.lastReason = `round-${budget.round} queued`
+        lastSkipped.delete(sessionId)
+        lastForced.delete(sessionId)
       } catch (error) {
         autoDebug.errors += 1
         autoDebug.lastError = String(error?.message ?? error)
@@ -1738,15 +2098,30 @@ export async function recordTurn(session, { turn, reason } = {}, root, config) {
     const start = (fresh ?? []).findIndex((event) => event?.type === 'turn/start' && event?.data?.turn === turn)
     const scoped = start >= 0 ? fresh.slice(start) : fresh
     let lastAssistant = ''
+    // Which tools ran is the difference between "it asked me a question" and
+    // "it handed me a decision card": reflection treats them differently.
+    const tools = []
+    const seenTools = new Set()
+    let mutated = false
     for (const event of scoped) {
-      if (event?.type !== 'assistant/message') continue
-      const body = messageText(event.data?.message)
-      if (body) lastAssistant = body
+      if (event?.type === 'assistant/message') {
+        const body = messageText(event.data?.message)
+        if (body) lastAssistant = body
+        continue
+      }
+      if (event?.type === 'tool/call') {
+        const name = String(event.data?.name ?? '').trim()
+        if (name && MUTATING_TOOLS.includes(name)) mutated = true
+        if (name && !seenTools.has(name)) {
+          seenTools.add(name)
+          tools.push(name)
+        }
+      }
     }
     const markdown = renderTurn({ turn, reason, events: scoped, maxChars: Number(config?.journalTurnMaxChars ?? 4000) })
     if (!markdown) {
       journalDebug.skipped += 1
-      return { ok: false, reason: 'empty-turn', lastAssistant }
+      return { ok: false, reason: 'empty-turn', lastAssistant, tools, mutated }
     }
     const state = await loadState(root)
     const taskId = state.activeTask?.id ?? 'ad-hoc'
@@ -1760,7 +2135,7 @@ export async function recordTurn(session, { turn, reason } = {}, root, config) {
     }
     journalDebug.turns += 1
     journalDebug.chars += markdown.length
-    return { ok: true, task: taskId, file: path.relative(root, file), chars: markdown.length, lastAssistant }
+    return { ok: true, task: taskId, file: path.relative(root, file), chars: markdown.length, lastAssistant, tools, mutated, markdown }
   } catch (error) {
     journalDebug.skipped += 1
     journalDebug.lastError = String(error?.message ?? error)
@@ -1789,7 +2164,39 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     if (agent?.session?.header?.parentSession) return
     pressureBySession.set(sessionId, pressureOf(live, agent?.session))
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
-    const askedUser = detectQuestion(recorded?.lastAssistant)
+    const lastAssistant = recorded?.lastAssistant
+    const askedUser = detectQuestion(lastAssistant)
+    // 反思：这一轮没把用户的事办完（抛疑问 / 异常结束）时，先把事实存下来
+    // （只蒸这一轮），再让续推无视 awaiting-user 与轮次闸门。决策卡仍然停下等我。
+    let reflect = { unfulfilled: false, why: 'fulfilled', forceContinue: false, distill: false }
+    try {
+      reflect = reflectOnTurn({
+        lastAssistant: recorded?.lastAssistant,
+        tools: recorded?.tools,
+        mutated: recorded?.mutated,
+        reason: payload?.reason?.kind,
+        config,
+      })
+      reflectDebug.checked += 1
+      if (reflect.unfulfilled) {
+        reflectDebug.unfulfilled += 1
+        reflectDebug.lastReason = reflect.why
+        if (!reflect.forceContinue) reflectDebug.deferred += 1
+      }
+      if (reflect.distill && recorded?.ok !== false) {
+        await reflectDistill({
+          agent,
+          root,
+          config,
+          reflect,
+          turnMarkdown: recorded?.markdown,
+          task: (await loadState(root)).activeTask,
+        })
+      }
+    } catch (error) {
+      reflectDebug.errors += 1
+      reflectDebug.lastError = String(error?.message ?? error)
+    }
     // The user's rule: at/above the pressure line, compact now (distilling the
     // journal first) — before the history that carries the facts is folded away.
     try {
@@ -1818,7 +2225,7 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         `pdsh: snapshot ${nowIso()}${state.activeTask ? ` (${state.activeTask.id})` : ''}`,
       )
     }
-    await scheduleContinue({ agent, sessionId, root, config, payload, askedUser })
+    await scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant })
   } catch (error) {
     autoDebug.errors += 1
     autoDebug.lastError = String(error?.message ?? error)
@@ -1993,6 +2400,56 @@ export function wire(ctx, config = {}) {
     )
   })
 
+  // Project memory in the system prompt: the section the whole pipeline exists to
+  // feed. Without it every distilled node stayed on disk — measured:
+  // `inject.calls` was 0 because nothing ever read the cache.
+  ctx.inject(['systemPrompt'], (child) => {
+    child.effect(() =>
+      child.systemPrompt.section({
+        name: 'powerdsh:memory',
+        order: 190,
+        // Evaluated at every assembly, so a refreshed directory shows up on the
+        // next request without re-registering anything.
+        text: (context) => {
+          injectDebug.calls += 1
+          try {
+            const session = context?.agent?.session
+            // A subagent already carries a narrow slice prompt; paying for the
+            // directory in every child context is the main avoidable cost.
+            if (session?.header?.parentSession && !subagentInjection()) {
+              injectDebug.misses += 1
+              return ''
+            }
+            const root = resolveRootSync(context)
+            if (!root) {
+              injectDebug.misses += 1
+              return ''
+            }
+            const cached = memoryCache.get(keyOf(root))
+            if (cached === undefined) {
+              // First sight of this project: warm it for the next assembly.
+              void refreshMemory(root)
+              injectDebug.misses += 1
+              return ''
+            }
+            if (!cached) {
+              injectDebug.misses += 1
+              return ''
+            }
+            injectDebug.hits += 1
+            injectDebug.lastRoot = root
+            injectDebug.lastBytes = cached.length
+            injectDebug.lastSession = session?.id ?? null
+            return cached
+          } catch {
+            injectDebug.misses += 1
+            return ''
+          }
+        },
+      }),
+    )
+  })
+
   // User-first working policy: obey explicit instructions, think, verify, search.
   if (config?.universalPrompt !== false) {
     ctx.inject(['systemPrompt'], (child) => {
@@ -2068,6 +2525,11 @@ export function wire(ctx, config = {}) {
   // Per-agent project cache.
   ctx.on('agent/created', ({ agent }) => {
     void rememberAgent(agent)
+    // Opening a conversation is a turn boundary too: if it is already at the line,
+    // fold it now instead of making the user send a message to trigger it. Delayed
+    // once because the session's directory may not be settled yet.
+    const openCheck = () => void maybeCompactBeforeTurn({ agent, step: 1, turn: null, atOpen: true })
+    setTimeout(openCheck, 400)
   })
 
   // Timers must not outlive the plugin.

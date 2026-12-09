@@ -7,9 +7,7 @@
   "dock": {
     "noProject": "未绑定项目",
     "active": "任务进行中",
-    "idle": "空闲",
-    "finish": "完成任务",
-    "memory": "记忆"
+    "idle": "空闲"
   },
   "board": {
     "title": "记忆看板",
@@ -28,14 +26,16 @@
     "healthBad": "不一致"
   },
   "settings": {
-    "title": "PowerDSH 长程编排",
+    "title": "PowerDSH",
     "root": "项目根目录",
-    "rootHint": "必须是 git 仓库根。授权后会在该目录写入 .pdsh/ 并创建 PowerDSH 分支。",
+    "rootHint": "自动接管：你打开哪个工作区，就把哪个目录接管为项目（写入 .pdsh/ 并建 PowerDSH 分支）。这个目录没有 git 会先 git init 再接管；盘根、home、临时目录与 DSH 默认工作区除外。",
     "authorize": "授权为项目",
     "autoCommit": "每轮结束自动提交到 PowerDSH",
-    "inject": "注入记忆到系统上下文",
+    "inject": "注入记忆目录到系统上下文",
     "cap": "注入上限（tokens）",
     "projects": "已授权项目",
+    "reflect": "反思：没办完就续推并蒸馏",
+    "reflectHint": "一轮以疑问收尾或异常结束时强制续推（决策卡仍停下等你），并把这一轮蒸馏成记忆节点。",
     "ok": "已授权",
     "refused": "被拒绝"
   }

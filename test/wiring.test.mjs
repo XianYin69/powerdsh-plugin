@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 
 import { shouldAutoAuthorize, wire } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
@@ -216,7 +217,7 @@ describe('wire()', () => {
     assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
-    assert.deepEqual(sections, ['powerdsh:orchestration', 'powerdsh:user-first'])
+    assert.deepEqual(sections, ['powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:user-first'])
     assert.equal(recorded.tools.length, 9)
     for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_fanout', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
@@ -238,6 +239,38 @@ describe('wire()', () => {
     assert.match(policy.text, /ask_user_question/, 'questions go through the card tool, not prose')
     // and the section really is an instruction the model reads, not a comment
     assert.ok(policy.text.includes('pdsh_task_done'))
+  })
+
+  // The memory pipeline was complete except for the last metre: nothing put the
+  // distilled directory into the prompt (`inject.calls` was 0 in production).
+  test('the system prompt carries the project memory directory', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-inject' })
+    await authorizeProject(root)
+    const memory = await import('../host/memory.js')
+    await memory.writeNode(root, { title: '注入测试节点', summary: '一句话摘要', tags: ['注入'], body: '正文' }, 'ad-hoc')
+    await memory.buildIndex(root)
+    const session = makeFakeSession([], { id: 'ses-inject' })
+    const { ctx, recorded } = fakeHost({ root, session })
+    wire(ctx, {})
+
+    const section = recorded.sections.find((entry) => entry.name === 'powerdsh:memory')
+    assert.ok(section, 'the memory section is registered')
+    assert.equal(section.order, 190)
+
+    // the provider is asked at every assembly; the first ask warms the cache
+    let text = section.text({ agent: { session } })
+    for (let attempt = 0; attempt < 40 && !text; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      text = section.text({ agent: { session } })
+    }
+    assert.match(String(text), /PowerDSH 项目记忆/, 'the directory reaches the prompt')
+    assert.match(String(text), /注入测试节点/)
+
+    // a subagent gets nothing unless the project opted in
+    const sub = makeFakeSession([], { id: 'ses-sub' })
+    sub.header.parentSession = 'ses-inject'
+    assert.equal(section.text({ agent: { session: sub } }), '', 'subagents are skipped by default')
   })
 
   test('a finished turn lands in the journal of the project', async () => {
@@ -293,7 +326,31 @@ describe('wire()', () => {
   // A failure must not be remembered as a completed compaction: that guard made
   // the next attempt wait for +2 pressure points, so one bad summariser call
   // silently disabled the 50% line for the rest of the session.
-  test('a failed self-compaction is retried on the next turn, not swallowed', async () => {
+  // The user's expectation: a conversation that is already at the line should be
+  // folded when it is opened, not only when the next message triggers a turn.
+  test('opening a conversation that is already at the line compacts it', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-open-compact' })
+    await authorizeProject(root)
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      ...Array.from({ length: 14 }, (_, index) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: `第 ${index} 句` }] } })),
+      { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '好' }] } } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const session = selfCompactionSession(events)
+    const { ctx, recorded, agent } = fakeHost({ root, session, pressure: { tokens: 70000, window: 100000 }, platformCompaction: false, llm: fakeSummariser() })
+    wire(ctx, {})
+    recorded.listeners['agent/created']({ agent })
+    const compacted = await eventually(async () => session.appended.some((entry) => entry.type === 'compaction/end'))
+    assert.ok(compacted, 'opening the conversation was enough')
+    const start = session.appended.find((entry) => entry.type === 'compaction/start')
+    const end = session.appended.find((entry) => entry.type === 'compaction/end')
+    assert.equal(start.data.turn, null, 'no turn is open when a conversation is opened')
+    assert.equal(end.data.error, undefined)
+  })
+
+  test('a broken summariser degrades to a mechanical summary instead of leaving the window full', async () => {
     await isolateHome()
     const { root } = await makeRepo({ name: 'wiring-self-retry' })
     await authorizeProject(root)
@@ -313,14 +370,13 @@ describe('wire()', () => {
     wire(ctx, {})
 
     recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
-    const first = await eventually(async () => session.appended.some((entry) => entry.type === 'compaction/end'))
-    assert.ok(first, 'the first attempt ran and closed with an error')
-    const firstEnd = session.appended.find((entry) => entry.type === 'compaction/end')
-    assert.match(String(firstEnd.data.error), /summariser exploded/)
-
-    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 2, reason: { kind: 'completed' } } })
-    const retried = await eventually(async () => session.appended.filter((entry) => entry.type === 'compaction/end').length >= 2)
-    assert.ok(retried, 'the same pressure must be retried: a failure is not a completed compaction')
+    const done = await eventually(async () => session.appended.some((entry) => entry.type === 'compaction/end'))
+    assert.ok(done, 'the compaction ran')
+    const end = session.appended.find((entry) => entry.type === 'compaction/end')
+    assert.equal(end.data.error, undefined, 'a broken summariser must not leave the window full')
+    const summary = session.appended.find((entry) => entry.type === 'compaction/summary')
+    assert.match(summary.data.summary[0].text, /机械摘录/, 'it degrades to a mechanical summary')
+    assert.equal(summary.data.provider, 'fake', 'the real provider is kept when known')
   })
   test('self-compaction at turn end records turn: null, so the log stays loadable', async () => {
     await isolateHome()
@@ -444,5 +500,106 @@ describe('wire()', () => {
     // give the fire-and-forget handler a chance to (incorrectly) run
     await new Promise((resolve) => setTimeout(resolve, 400))
     assert.deepEqual(await listFiles(journalDir(root)), [])
+  })
+})
+
+/** Ask the plugin's HTTP face one question, the way the open page does. */
+async function askPlugin(route, query) {
+  const qs = new URLSearchParams(query)
+  const req = Readable.from([])
+  req.method = 'GET'
+  req.url = `/pdsh/api?${qs.toString()}`
+  req.headers = { host: '127.0.0.1:5544' }
+  const captured = { status: 0, text: '' }
+  const res = {
+    writeHead(status) {
+      captured.status = status
+    },
+    end(text) {
+      captured.text = text ?? ''
+    },
+  }
+  await route.handler(req, res)
+  return { status: captured.status, json: captured.text ? JSON.parse(captured.text) : undefined }
+}
+
+/** Poll until the fn returns something truthy, then hand that value back. */
+async function settle(fn, tries = 80) {
+  for (let attempt = 0; attempt < tries; attempt += 1) {
+    const value = await fn()
+    if (value) return value
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  return false
+}
+
+describe('反思（reflection）：一轮没办完就不许停', () => {
+  test('a turn that ends on a question is distilled and forced to continue', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-reflect' })
+    await authorizeProject(root)
+    const session = makeFakeSession(
+      [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '把登录页改成新配色' }] } },
+        {
+          type: 'assistant/message',
+          data: { message: { role: 'assistant', content: [{ type: 'text', text: '按钮配色已经改好。要我先跑一遍回归吗？' }] } },
+        },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      ],
+      { id: 'ses-reflect' },
+    )
+    // the distiller rides the session's own route: give the fake one a context
+    session.requestContext = () => ({ provider: 'fake', model: 'fake' })
+    const llm = {
+      stream: async function* () {
+        yield { type: 'text-delta', text: '[{"title":"登录页配色改动","summary":"按钮换成新配色，回归还没跑","tags":["反思"]}]' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    const { ctx, recorded } = fakeHost({ root, session, llm })
+    wire(ctx, {})
+    const readReflect = async () => {
+      const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id, root })
+      return state.status === 200 ? state.json.reflect : false
+    }
+    const before = await settle(readReflect)
+
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+
+    const memory = await import('../host/memory.js')
+    const entry = await settle(async () => (await memory.loadIndex(root)).find((item) => item.title === '登录页配色改动'))
+    assert.ok(entry, '以疑问收尾的那一轮被蒸馏成了节点')
+
+    // 强制续推是在蒸馏之后才排的，所以轮询 forced 的增量（而不是 unfulfilled）
+    const after = await settle(async () => {
+      const reflect = await readReflect()
+      return reflect && reflect.forced > before.forced ? reflect : false
+    })
+    assert.equal(after.unfulfilled - before.unfulfilled, 1, '判成"没办完"一次')
+    assert.equal(after.forced - before.forced, 1, '无视 awaiting-user + 轮次闸门排了一次续推')
+    assert.ok(after.distilled - before.distilled >= 1, '蒸出了节点')
+    assert.equal(after.lastReason.startsWith('reflect-'), true, `lastReason: ${after.lastReason}`)
+  })
+
+  test('a clean turn is left alone (the trigger is the question, not the turn end)', async () => {
+    const { root, session, recorded } = await wiredProject({ name: 'wiring-reflect-clean' })
+    const readReflect = async () => {
+      const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id, root })
+      return state.status === 200 ? state.json.reflect : false
+    }
+    const before = await settle(readReflect)
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+    await eventually(async () => (await listFiles(journalDir(root))).length > 0)
+    const after = await settle(async () => {
+      const reflect = await readReflect()
+      return reflect && reflect.checked > before.checked ? reflect : false
+    })
+    assert.equal(after.checked - before.checked, 1, '每一轮都问了"办完没"')
+    assert.equal(after.unfulfilled - before.unfulfilled, 0, '干净收尾不算没办完')
+    assert.equal(after.forced - before.forced, 0, '没有强制续推')
+    const memory = await import('../host/memory.js')
+    assert.deepEqual(await memory.loadIndex(root), [], '没有蒸馏，就没有节点')
   })
 })

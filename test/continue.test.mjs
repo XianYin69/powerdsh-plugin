@@ -7,7 +7,16 @@
 import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { continueBudget, continueDecision, continuationDirective, detectQuestion } from '../host/surface.js'
+import {
+  continueBudget,
+  continueDecision,
+  continuationDirective,
+  detectPromise,
+  detectQuestion,
+  reflectionDirective,
+  reflectOnTurn,
+  reflectReasonLabel,
+} from '../host/surface.js'
 import { DEFAULT_CONFIG } from '../host/core.js'
 import { cleanupAll } from './helpers.mjs'
 
@@ -189,5 +198,167 @@ describe('continueBudget (interjections do not eat the round budget)', () => {
       assert.equal(budget.used, 0, `previous ${JSON.stringify(previous)}`)
     }
     assert.equal(continueBudget({ maxRounds: 0 }).maxRounds, 8, 'a non-positive cap falls back to 8')
+  })
+})
+
+describe('reflectOnTurn (反思：没把用户的事办完就不许停)', () => {
+  test('a closing question is "unfinished": it forces continuation past the awaiting-user gate', () => {
+    const reflect = reflectOnTurn({ lastAssistant: '要我先跑一遍回归吗？', tools: ['run_command'], reason: 'completed', config: DEFAULT_CONFIG })
+    assert.deepEqual(reflect, { unfulfilled: true, why: 'question', forceContinue: true, distill: true })
+
+    // the same turn without reflection still pauses (the old rule is the fallback)
+    assert.equal(continueDecision({ activeTask: task, config: DEFAULT_CONFIG, rounds: 2, askedUser: true }).why, 'awaiting-user')
+    // 反思熔断只数「反思强制」的链：上一轮事已办完（completed）打破链条，轮次重置
+    const forced = continueDecision({ activeTask: task, config: DEFAULT_CONFIG, rounds: 2, reason: 'completed', askedUser: true, reflect })
+    assert.equal(forced.queue, true)
+    assert.equal(forced.forced, true)
+    assert.equal(forced.round, 1, 'completed 打破链条，轮次重置')
+    assert.equal(forced.rounds, 0)
+    assert.equal(forced.maxRounds, 12)
+    assert.equal(forced.reflect, 'question')
+    // 事没办完（异常收尾 error）的链条接着数，熔断不重置
+    const chained = continueDecision({ activeTask: task, config: DEFAULT_CONFIG, rounds: 4, reason: 'error', reflect: { ...reflect, why: 'turn-error' } })
+    assert.equal(chained.round, 5, 'error 链接着数')
+    assert.equal(chained.maxRounds, 12)
+    // 没办完但没异常（reason 未传）也接着数
+    const plain = continueDecision({ activeTask: task, config: DEFAULT_CONFIG, rounds: 3, reflect })
+    assert.equal(plain.round, 4)
+  })
+
+  test('a decision card is the human call: still pause, but distil', () => {
+    const reflect = reflectOnTurn({
+      lastAssistant: '这两个方案你要哪个？',
+      tools: ['ask_user_question'],
+      reason: 'completed',
+      config: DEFAULT_CONFIG,
+    })
+    assert.deepEqual(reflect, { unfulfilled: true, why: 'decision-card', forceContinue: false, distill: true })
+    assert.equal(continueDecision({ activeTask: task, config: DEFAULT_CONFIG, rounds: 1, askedUser: true, reflect }).why, 'awaiting-user')
+  })
+
+  test('an error turn counts as unfinished; a turn the human cancelled does not', () => {
+    assert.equal(reflectOnTurn({ reason: 'error', config: DEFAULT_CONFIG }).forceContinue, true)
+    assert.equal(reflectOnTurn({ reason: 'max-steps', config: DEFAULT_CONFIG }).why, 'turn-max-steps')
+    for (const reason of ['cancelled', 'aborted']) {
+      assert.equal(reflectOnTurn({ reason, config: DEFAULT_CONFIG }).unfulfilled, false, reason)
+    }
+    assert.equal(reflectOnTurn({ lastAssistant: '做完了，tag 已打。', reason: 'completed', config: DEFAULT_CONFIG }).unfulfilled, false)
+  })
+
+  test('both halves can be turned off independently', () => {
+    assert.equal(reflectOnTurn({ lastAssistant: '要我继续吗？', config: { ...DEFAULT_CONFIG, reflectEnabled: false } }).unfulfilled, false)
+    const quiet = reflectOnTurn({ lastAssistant: '要我继续吗？', config: { ...DEFAULT_CONFIG, reflectDistill: false } })
+    assert.equal(quiet.forceContinue, true)
+    assert.equal(quiet.distill, false)
+    const soft = reflectOnTurn({ lastAssistant: '要我继续吗？', config: { ...DEFAULT_CONFIG, reflectForceContinue: false } })
+    assert.equal(soft.forceContinue, false)
+    assert.equal(soft.distill, true)
+  })
+
+  test('the forced path uses the wider fuse, then stops for the human', () => {
+    const config = { ...DEFAULT_CONFIG, autoContinueMaxRounds: 2, reflectMaxRounds: 5 }
+    const reflect = { unfulfilled: true, why: 'question', forceContinue: true, distill: true }
+    // the normal gate is already spent...
+    assert.deepEqual(continueDecision({ activeTask: task, config, rounds: 2, askedUser: true }), { queue: false, why: 'awaiting-user' })
+    assert.equal(continueDecision({ activeTask: task, config, rounds: 2, askedUser: false }).why, 'round-budget')
+    // ...reflection keeps going up to its own cap（事没办完 → 链条内接着数）
+    assert.deepEqual(continueDecision({ activeTask: task, config, rounds: 4, reason: 'error', reflect }), {
+      queue: true,
+      why: 'round-5',
+      rounds: 4,
+      round: 5,
+      maxRounds: 5,
+      forced: true,
+      reflect: 'question',
+    })
+    assert.deepEqual(continueDecision({ activeTask: task, config, rounds: 5, reason: 'error', reflect }), {
+      queue: false,
+      why: 'round-budget',
+      maxRounds: 5,
+    })
+    // 事办完的那一轮（completed）打破链条，熔断重新从 0 起
+    assert.equal(continueDecision({ activeTask: task, config, rounds: 5, reason: 'completed', reflect }).round, 1, 'completed 断链，熔断重置')
+    // a project that switched auto-continue off still wins
+    assert.equal(continueDecision({ activeTask: task, config: { ...config, autoContinue: false }, rounds: 0, reflect }).why, 'disabled')
+  })
+
+  test('the default is on, with the documented numbers', () => {
+    assert.equal(DEFAULT_CONFIG.reflectEnabled, true)
+    assert.equal(DEFAULT_CONFIG.reflectForceContinue, true)
+    assert.equal(DEFAULT_CONFIG.reflectDistill, true)
+    assert.equal(DEFAULT_CONFIG.reflectMaxRounds, 12)
+  })
+})
+
+describe('detectPromise (给了建议却没动手)', () => {
+  const offered = '三条里最该补的是发布纪律。\n\n如果只做三件：\n1. boot 信息 + tag\n2. 会话自检\n3. 拆 surface.js'
+
+  test('a closing plan with no work done counts as a promise', () => {
+    assert.equal(detectPromise(offered), true)
+    assert.equal(detectPromise('下一步：A → B → C'), true)
+    assert.equal(detectPromise('我建议先把闸门收敛成一个 policy()'), true)
+  })
+
+  test('statements and results are not promises', () => {
+    for (const text of ['已完成：3 个提交、226 测试全绿。', '结论就是上面这些。', '', undefined, '这个函数返回一个数字。']) {
+      assert.equal(detectPromise(text), false, 'input ' + JSON.stringify(text))
+    }
+    const buried = offered + '\n\n' + ('补充说明。\n'.repeat(8)).trim()
+    assert.equal(detectPromise(buried), false, '待办被后面的正文挤出了结尾就不再算承诺')
+  })
+
+  test('work already done turns the same ending into a review, not a promise', () => {
+    const base = { lastAssistant: offered, reason: 'completed', config: DEFAULT_CONFIG }
+    assert.equal(reflectOnTurn(base).why, 'promise')
+    assert.equal(reflectOnTurn({ ...base, mutated: true }).unfulfilled, false)
+    assert.equal(reflectOnTurn({ ...base, tools: ['ops_edit_file'] }).unfulfilled, false)
+    assert.equal(reflectOnTurn({ ...base, config: { ...DEFAULT_CONFIG, reflectPromise: false } }).unfulfilled, false)
+  })
+
+  test('a clean closing that declares no work is NOT unfulfilled (no empty continuation)', () => {
+    // 事办完了、并且明说「无待办/无未完成事项」——这种收尾不该再被追问
+    for (const text of ['无待办事项，结束。', '没有未完成事项，模型选型建议已交付完毕。', '任务已完成，tag 已打，结束。']) {
+      const r0 = reflectOnTurn({ lastAssistant: text, reason: 'completed', config: DEFAULT_CONFIG })
+      assert.equal(r0.unfulfilled, false, 'input ' + JSON.stringify(text))
+      assert.equal(r0.why, 'no-work')
+      // 连普通续推的「没有开任务但还有事没做完」也不该为它排
+      const d = continueDecision({ activeTask: null, config: DEFAULT_CONFIG, reason: 'completed', rounds: 1, reflect: r0 })
+      assert.equal(d.queue, true, 'no-work 不是 unfulfilled，走普通闸门')
+    }
+    // 异常收尾 + 「无未完成事项」仍算没办完（事没做完就 error，不能当没活）
+    const errNoWork = reflectOnTurn({ lastAssistant: '没有未完成事项。', reason: 'error', config: DEFAULT_CONFIG })
+    assert.equal(errNoWork.unfulfilled, true, 'error 不能靠文案脱身')
+    assert.equal(errNoWork.why, 'turn-error')
+  })
+
+  test('the label is human, and the directive carries it', () => {
+    assert.equal(reflectReasonLabel('question'), '抛疑问')
+    assert.equal(reflectReasonLabel('promise'), '只给了建议/待办却没动手')
+    assert.equal(reflectReasonLabel('turn-error'), '异常结束（error）')
+    const text = reflectionDirective({ root, round: 1, maxRounds: 12, why: 'promise' })
+    assert.match(text, /只给了建议\/待办却没动手/)
+  })
+})
+
+describe('reflectionDirective (反思续推说什么)', () => {
+  test('names the round, the reason and the task, and tells it to answer itself', () => {
+    const text = reflectionDirective({ task, root, round: 2, maxRounds: 12, why: 'question' })
+    assert.match(text, /\[PowerDSH 反思续推 2\/12\]/)
+    assert.match(text, /「抛疑问」/)
+    assert.match(text, /task-007/)
+    assert.match(text, /接入支付回调/)
+    assert.match(text, new RegExp(`项目根：${root}`))
+    assert.match(text, /不要用提问换进度/)
+    assert.match(text, /ask_user_question/)
+    assert.doesNotMatch(text, /\n\s*\n\s*\n/)
+  })
+
+  test('survives no task, no reason and unknown pressure', () => {
+    const text = reflectionDirective({ root, round: 1, maxRounds: 12 })
+    assert.match(text, /没有开任务/)
+    assert.match(text, /「抛疑问」/, 'an unknown reason falls back to question')
+    assert.doesNotMatch(text, /上下文压力/)
+    const hot = reflectionDirective({ root, round: 3, maxRounds: 12, pressure: { ratio: 0.83 } })
+    assert.match(hot, /上下文压力：83%/)
   })
 })

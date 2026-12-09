@@ -373,6 +373,8 @@ window.__ModuleLoader__.load({
       'settings.compact': '上下文到 50% 强制压缩',
       'settings.compactHint': '默认开启：压力 ≥50% 时——轮次结束、以及每轮第 1 步进入模型之前——先把流水蒸馏成节点，再强制压缩上下文；压缩本身也会用一次模型调用。',
       'settings.cap': '注入上限（tokens）',
+      'settings.reflect': '反思：没办完就续推并蒸馏',
+      'settings.reflectHint': '一轮以疑问收尾或异常结束时强制续推（决策卡仍停下等你），并把这一轮蒸馏成记忆节点。',
       'settings.autoContinue': '自动续推对话',
       'settings.autoContinueHint': '干净结束的一轮之后，如果任务还没收尾，就用一条紧凑指令把 agent 唤醒继续（受轮数上限约束）。',
       'settings.maxRounds': '单任务续推上限（轮）',
@@ -410,6 +412,7 @@ window.__ModuleLoader__.load({
       'board.compactSelf': '到线压缩：自实现（平台未注册）',
       'dock.compacted': '压缩 {n}',
       'dock.pendingCompact': '到线待压（下一轮先压）',
+      'dock.notLoaded': '会话未载入',
       'dock.compactFailed': '压缩失败',
     }
     var en = {
@@ -460,6 +463,8 @@ window.__ModuleLoader__.load({
       'settings.compact': 'Force compaction at 50% context',
       'settings.compactHint': 'On by default: at ≥50% pressure — at turn end and before step 1 of a turn — the journal is distilled into nodes first, then context compaction is forced. Compaction itself costs a model call.',
       'settings.cap': 'Injection cap (tokens)',
+      'settings.reflect': 'Reflect: continue and distil an unfinished turn',
+      'settings.reflectHint': 'When a turn ends on a question or an error, keep going instead of waiting (decision cards still stop), and distil that turn into a memory node.',
       'settings.autoContinue': 'Auto-continue the conversation',
       'settings.autoContinueHint': 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
       'settings.maxRounds': 'Auto-continue rounds per task',
@@ -497,6 +502,7 @@ window.__ModuleLoader__.load({
       'board.compactSelf': 'at-line compaction: plugin backend (no platform service)',
       'dock.compacted': 'compacted {n}',
       'dock.pendingCompact': 'at the line — compacts before the next turn',
+      'dock.notLoaded': 'conversation not loaded',
       'dock.compactFailed': 'compaction failed',
     }
 
@@ -1388,6 +1394,8 @@ window.__ModuleLoader__.load({
             verdict === 'pending-at-next-turn'
               ? h('span', { style: { color: C.accent } }, '· ' + t('dock.pendingCompact'))
               : null,
+            // No live agent means no measured pressure: say so instead of drawing 0%.
+            verdict === 'unknown' ? h('span', { title: (data && data.scope && data.scope.source) || '' }, '· ' + t('dock.notLoaded')) : null,
             h('span', { style: { flex: 1 } }),
             button(t('dock.open'), function () {
               openBoard(sessionId)
@@ -1682,6 +1690,9 @@ window.__ModuleLoader__.load({
                   row(t('settings.journal'), toggle(config.journalTurns !== false, function (value) {
                     saveConfig({ journalTurns: value })
                   }), t('settings.journalHint')),
+                  row(t('settings.reflect'), toggle(config.reflectEnabled !== false, function (value) {
+                    saveConfig({ reflectEnabled: value })
+                  }), t('settings.reflectHint')),
                   row(t('settings.distill'), toggle(config.distillWithLlm === true, function (value) {
                     saveConfig({ distillWithLlm: value })
                   }), t('settings.distillHint')),

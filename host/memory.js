@@ -441,6 +441,54 @@ export async function distillJournalNow(root, task, distill) {
   }
 }
 
+/**
+ * Distil ONE turn's dialogue into nodes — what reflection uses.
+ *
+ * Deliberately not `distillJournalNow`: that one takes the whole journal, so a
+ * reflective turn every turn would re-summarise the same growing file and pile
+ * up duplicates. Here the input is just the turn that went unfinished.
+ *
+ * Fail-open two ways: if the model path throws, a single mechanical node keeps
+ * the trail (titled by the caller, so the same request overwrites itself the
+ * same day instead of accumulating).
+ */
+export async function distillTurnNow(root, task, distill, { markdown, summary = '', fallbackTitle = '' } = {}) {
+  const report = { ok: false, nodes: [], warnings: [] }
+  const text = String(markdown ?? '').trim()
+  if (!task || !text) return { ...report, reason: 'no-task-or-empty-turn' }
+  if (typeof distill === 'function') {
+    try {
+      const produced = await distill({ task, summary, journal: text })
+      if (Array.isArray(produced) && produced.length) {
+        for (const node of produced) report.nodes.push((await writeNode(root, node, task.id)).id)
+        await buildIndex(root)
+        report.commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh(${task.id}): 反思蒸馏（这一轮没办完）`)
+        report.ok = true
+        return report
+      }
+      report.reason = 'no-nodes'
+    } catch (error) {
+      report.warnings.push(`reflect distill failed: ${error?.message ?? error}`)
+    }
+  } else {
+    report.reason = 'no-distiller'
+  }
+  try {
+    const title = String(fallbackTitle || `反思：${task.goal || '未完成的指令'}`).slice(0, 40)
+    const entry = await writeNode(root, { title, summary: summary || '（这一轮没办完，结论已记下）', tags: ['反思', '未完成'], body: text }, task.id)
+    await buildIndex(root)
+    report.nodes.push(entry.id)
+    report.mechanical = true
+    report.ok = true
+    report.reason = report.reason || null
+    return report
+  } catch (error) {
+    report.warnings.push(`reflect fallback node failed: ${error?.message ?? error}`)
+    report.reason = report.reason || 'write-failed'
+    return report
+  }
+}
+
 export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true, distill } = {}) {
   const state = await loadState(root)
   const task = state.activeTask

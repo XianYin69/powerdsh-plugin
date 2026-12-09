@@ -7,9 +7,7 @@
   "dock": {
     "noProject": "No project",
     "active": "Task running",
-    "idle": "Idle",
-    "finish": "Finish task",
-    "memory": "Memory"
+    "idle": "Idle"
   },
   "board": {
     "title": "Memory board",
@@ -30,12 +28,14 @@
   "settings": {
     "title": "PowerDSH",
     "root": "Project root",
-    "rootHint": "Must be a git repository root. Authorizing writes .pdsh/ there and creates the PowerDSH branch.",
+    "rootHint": "Auto-adopted: whichever workspace you open becomes the project (.pdsh/ plus a PowerDSH branch). A directory without git gets `git init` first; drive roots, your home, temp dirs and the DSH default workspace are skipped.",
     "authorize": "Authorize project",
     "autoCommit": "Commit to PowerDSH at the end of each turn",
-    "inject": "Inject memory into the system context",
+    "inject": "Inject the memory directory into the system context",
     "cap": "Injection cap (tokens)",
     "projects": "Authorized projects",
+    "reflect": "Reflect: continue and distil an unfinished turn",
+    "reflectHint": "When a turn ends on a question or an error, keep going instead of waiting (decision cards still stop), and distil that turn into a memory node.",
     "ok": "Authorized",
     "refused": "Refused"
   }

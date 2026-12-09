@@ -200,6 +200,43 @@ describe('performCompaction (the four-event protocol)', () => {
     assert.deepEqual(session.log, [], 'nothing may be appended when we cannot cut safely')
   })
 
+  // DSH protects the first system/message: folding it makes the whole log
+  // unloadable ("compaction cannot shadow the protected system head").
+  test('never folds the protected system head, even when it sits at index 0', async () => {
+    const session = fakeSession(manyEvents())
+    const head = session.surface.nodes[0]
+    const result = await performCompaction({
+      session,
+      summarize: async () => '摘要',
+      provider: 'p',
+      model: 'm',
+      retainTail: 3,
+      minNodes: 4,
+      protectedSeqs: [head],
+    })
+    assert.equal(result.ok, true)
+    const summary = session.log[1]
+    assert.ok(!summary.data.shadowedSeqs.includes(head), 'the head is never shadowed')
+    assert.ok(summary.data.shadowedRange.start !== head)
+    assert.ok(summary.data.shadowedRange.start < summary.data.shadowedRange.end, 'the range ascends')
+  })
+
+  test('a range that would only fold the head is refused, not written', async () => {
+    const session = fakeSession(manyEvents())
+    const result = await performCompaction({
+      session,
+      summarize: async () => '摘要',
+      provider: 'p',
+      model: 'm',
+      retainTail: 3,
+      minNodes: 4,
+      protectedSeqs: session.surface.nodes.map((seq) => seq),
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'no-safe-range')
+    assert.deepEqual(session.log, [], 'nothing is appended when the head cannot be avoided')
+  })
+
   test('missing session or summariser is reported, not thrown', async () => {
     assert.equal((await performCompaction({})).reason, 'no-session')
     assert.equal((await performCompaction({ session: fakeSession([]) })).reason, 'no-summarizer')

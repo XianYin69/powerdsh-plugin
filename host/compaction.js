@@ -64,6 +64,10 @@ export function pickCompactionRange({ seqs, delta, retainTail = 24, minNodes = 1
     const limit = list.length - tail
     for (let i = Math.min(limit, list.length - 1) - 1; i >= minNodes - 1; i -= 1) {
       if (!balanced[i]) continue
+      // The surface does not necessarily ascend: the protected system head sits at
+      // index 0 with the newest seq, so a slice can start after it ends. A range
+      // like that is rejected by the loader — refuse here instead of writing it.
+      if (!(Number(list[0]) < Number(list[i]))) return null
       return { start: list[0], end: list[i], shadowedSeqs: list.slice(0, i + 1), retained: list.length - (i + 1) }
     }
   }
@@ -101,6 +105,7 @@ const newId = (prefix) =>
  * @param {object} deps
  * @param {object} deps.session   live Session (append/snapshotEvents/surface)
  * @param {(input:{provider:string,model:string,system:string,prompt:string,signal:AbortSignal}) => Promise<string>} deps.summarize
+ * @param {(input:{text:string}) => Promise<string>|string} [deps.fallback]  mechanical summary used when the model call fails
  * @param {string} deps.provider
  * @param {string} deps.model
  * @param {number} [deps.retainTail]
@@ -116,6 +121,8 @@ export async function performCompaction({
   retainTail = 24,
   minNodes = 12,
   turn = null,
+  fallback,
+  protectedSeqs = [],
   signal,
 } = {}) {
   if (!session || typeof session.append !== 'function') return { ok: false, reason: 'no-session' }
@@ -125,7 +132,13 @@ export async function performCompaction({
   // the loader's assertCompactionTurn compares the owner with the *open* turn and
   // rejects the whole session ("compaction/start does not match the open turn").
   const ownerTurn = Number.isSafeInteger(turn) ? turn : null
-  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : []
+  // DSH protects the first system/message as the *system head*: nothing may
+  // replace or shadow it, and folding it makes the log unloadable (measured:
+  // "compaction cannot shadow the protected system head"). Never offer it.
+  const protectedSet = new Set((Array.isArray(protectedSeqs) ? protectedSeqs : []).map(Number))
+  const nodes = (Array.isArray(session.surface?.nodes) ? session.surface.nodes : []).filter(
+    (seq) => !protectedSet.has(Number(seq)),
+  )
   const bySeq = new Map()
   for (const event of session.snapshotEvents(0, session.seq) ?? []) bySeq.set(Number(event.seq), event)
   const delta = new Map()
@@ -133,6 +146,7 @@ export async function performCompaction({
 
   const range = pickCompactionRange({ seqs: nodes.map(Number), delta, retainTail, minNodes })
   if (!range) return { ok: false, reason: 'no-safe-range' }
+  if (range.shadowedSeqs.some((seq) => protectedSet.has(Number(seq)))) return { ok: false, reason: 'protected-head' }
 
   const events = range.shadowedSeqs.map((seq) => bySeq.get(seq)).filter(Boolean)
   const text = rangeText(events)
@@ -142,17 +156,36 @@ export async function performCompaction({
   const startEvent = session.append('compaction/start', { compactionId, turn: ownerTurn })
   try {
     signal?.throwIfAborted?.()
-    const summary = String(
-      await summarize({
-        provider,
-        model,
-        system:
-          '你在为一段对话做压缩摘要。只保留之后还用得上的东西：目标、已经做成的结论、关键取舍与原因、还没解决的问题、必须遵守的约束。用中文，300-600 字，不要寒暄，不要复述过程。',
-        prompt: `以下是需要折叠的对话历史：\n\n${text}`,
-        signal,
-      }) ?? '',
-    ).trim()
-    if (!summary) throw new Error('summary was empty')
+    // The fold must not hinge on the model call: a summariser that stops with an
+    // error (measured: `summariser stopped: error`) would otherwise leave the
+    // window full forever. Fall back to a mechanical extract so the surface still
+    // shrinks, and say which one was used.
+    let summary = ''
+    let summaryKind = 'llm'
+    let summaryError = null
+    try {
+      summary = String(
+        (await summarize({
+          provider,
+          model,
+          system:
+            '你在为一段对话做压缩摘要。只保留之后还用得上的东西：目标、已经做成的结论、关键取舍与原因、还没解决的问题、必须遵守的约束。用中文，300-600 字，不要寒暄，不要复述过程。',
+          prompt: `以下是需要折叠的对话历史：\n\n${text}`,
+          signal,
+        })) ?? '',
+      ).trim()
+    } catch (error) {
+      summaryError = String(error?.message ?? error)
+    }
+    if (!summary) {
+      const alternative =
+        typeof fallback === 'function' ? String((await fallback({ text })) ?? '').trim() : ''
+      if (!alternative) throw new Error(summaryError ?? 'summary was empty')
+      summary = alternative
+      summaryKind = 'fallback'
+    }
+    const summaryProvider = provider || 'local'
+    const summaryModel = model || 'extractive'
 
     const shadowedTokenCount = Math.ceil(text.length / 3)
     // DSH's own backend appends the summary FIRST — while the folded span is
@@ -170,8 +203,8 @@ export async function performCompaction({
       shadowedRange: { start: range.start, end: range.end },
       shadowedSeqs: range.shadowedSeqs,
       shadowedTokenCount,
-      provider,
-      model,
+      provider: summaryProvider,
+      model: summaryModel,
     })
     const sources = [...new Set([startEvent?.seq, summaryEvent?.seq, ...range.shadowedSeqs])]
       .filter((seq) => Number.isSafeInteger(seq))
@@ -195,6 +228,8 @@ export async function performCompaction({
     return {
       ok: true,
       compactionId,
+      summaryKind,
+      summaryError,
       summarySeq: summaryEvent?.seq ?? null,
       startSeq: range.start,
       endSeq: range.end,

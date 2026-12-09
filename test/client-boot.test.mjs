@@ -216,6 +216,28 @@ describe('localization (flat dictionaries only)', () => {
   const registered = dicts[0] ?? {}
   const zh = registered.zh ?? {}
   const en = registered.en ?? {}
+  // locale/*.json 与 client.js 的内联字典是两份事实来源：改一处漏一处，只有 t() 真
+  // 用到时才炸（settings.reflect 就这么漏过一次）。这里把漂移变成红灯。
+  test('locale/*.json and the inline dictionaries agree', async () => {
+    const fs = await import('node:fs/promises')
+    const path = await import('node:path')
+    const { fileURLToPath } = await import('node:url')
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+    const flat = (obj, prefix = '') =>
+      Object.entries(obj).flatMap(([key, value]) =>
+        value && typeof value === 'object' ? flat(value, prefix + key + '.') : [[prefix + key, value]],
+      )
+    for (const locale of ['zh', 'en']) {
+      const raw = JSON.parse(await fs.readFile(path.join(root, 'locale', locale + '.json'), 'utf8'))
+      const inline = registered[locale] ?? {}
+      for (const [key, value] of Object.entries(Object.fromEntries(flat(raw)))) {
+        // meta.* 是插件清单信息，只存在于 JSON；其余键以 client.js 的内联字典为准
+        if (key.startsWith('meta.')) continue
+        assert.ok(key in inline, 'locale/' + locale + '.json 的 ' + key + ' 在内联字典里没有对应项')
+        assert.equal(inline[key], value, 'locale/' + locale + '.json 的 ' + key + ' 和内联字典不一致')
+      }
+    }
+  })
 
   test('both baseline locales are registered in one call', () => {
     assert.deepEqual(Object.keys(registered).sort(), ['en', 'zh'])

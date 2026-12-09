@@ -38,6 +38,17 @@ export const DEFAULT_CONFIG = {
   autoContinueWithoutTask: true,
   autoContinueMaxRounds: 8,
   autoContinueDelayMs: 2500,
+  // 反思：一轮结束时如果发现"没把用户的事办完"（结尾在抛疑问／这一轮异常结束），
+  // 就不许停下——强制续推，并把**这一轮**的流水当场蒸馏成记忆节点。
+  // 决策卡（ask_user_question / computer_ask）是等我拍板，不是"抛疑问"：照旧暂停，只蒸馏。
+  reflectEnabled: true,
+  reflectForceContinue: true,
+  reflectDistill: true,
+  // 反思续推的熔断：连续 N 轮之后停下并留一张决策卡，绝不静默停。
+  reflectMaxRounds: 12,
+  // 「只给了建议/待办却一件没做」也判成没办完。已经动过手的轮次里出现
+  // 「下一步」是回顾，不算承诺——判据见 detectPromise()。
+  reflectPromise: true,
   // Record each finished turn of the dialogue into the task journal: the raw
   // material distillation works from. Deleted together with the journal when
   // the task closes, so it never outlives the session that produced it.
@@ -155,6 +166,34 @@ export function sha1(text) {
 
 export function dshHome() {
   return process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')
+}
+
+/**
+ * A session's project, remembered on disk.
+ *
+ * The board asks about conversations that are not running (the dock polls every
+ * 15s), and a not-live agent has no workspace entry to read: without this file
+ * those conversations fell back to the *registry default*, so the dock showed a
+ * project the user was not in. Last resolved truth wins, and the map is capped.
+ */
+export function sessionRootsPath() {
+  return path.join(dshHome(), 'powerdsh', 'session-roots.json')
+}
+
+export async function readSessionRoots() {
+  const raw = await readJson(sessionRootsPath(), { sessions: {} })
+  const sessions = raw && typeof raw.sessions === 'object' && raw.sessions ? raw.sessions : {}
+  return sessions
+}
+
+export async function rememberSessionRoot(sessionId, root, source) {
+  if (!sessionId || !root) return undefined
+  const sessions = await readSessionRoots()
+  const next = { ...sessions, [sessionId]: { root, source: source ?? null, at: nowIso() } }
+  const keys = Object.keys(next)
+  const capped = keys.length > 200 ? Object.fromEntries(keys.slice(-200).map((key) => [key, next[key]])) : next
+  await writeJson(sessionRootsPath(), { sessions: capped })
+  return capped[sessionId]
 }
 
 export function registryPath() {

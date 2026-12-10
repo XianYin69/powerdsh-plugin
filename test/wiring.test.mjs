@@ -16,7 +16,7 @@ import { Readable } from 'node:stream'
 import { shouldAutoAuthorize, wire } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
 import { git } from '../host/core.js'
-import { journalDir } from '../host/core.js'
+import { configPath, journalDir, readContinueQueue, writeJson } from '../host/core.js'
 import { branchTip, cleanupAll, eventually, isolateHome, listFiles, makeFakeSession, makeRepo, read, revOut, tmpDir } from './helpers.mjs'
 
 after(cleanupAll)
@@ -212,14 +212,14 @@ describe('auto-adoption works without a git repo too', () => {
 })
 
 describe('wire()', () => {
-  test('registers the HTTP route, the policy sections and all nine tools', async () => {
+  test('registers the HTTP route, the policy sections and all eleven tools', async () => {
     const { recorded } = await wiredProject()
     assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
     assert.deepEqual(sections, ['powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:user-first'])
-    assert.equal(recorded.tools.length, 9)
-    for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_fanout', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note']) {
+    assert.equal(recorded.tools.length, 11)
+    for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_fanout', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
     }
     assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')
@@ -641,5 +641,35 @@ describe('反思（reflection）：一轮没办完就不许停', () => {
     assert.equal(after.forced - before.forced, 0, '没有强制续推')
     const memory = await import('../host/memory.js')
     assert.deepEqual(await memory.loadIndex(root), [], '没有蒸馏，就没有节点')
+  })
+
+  test('a red self-check turns a clean turn into "not done" and carries the failure', async () => {
+    const { root, session, recorded } = await wiredProject({ name: 'wiring-quality' })
+    // 项目自己的判据：这个脚本必红。默认 qualityCommand 是空（关），这里显式打开。
+    // 用脚本文件而不是 -e：cmd /c 会把命令里的引号再剥一层。
+    await fs.writeFile(path.join(root, 'fail.js'), "console.log('3 tests failed')\nprocess.exitCode = 1\n")
+    await writeJson(configPath(root), {
+      ...(await import('../host/core.js')).DEFAULT_CONFIG,
+      qualityCommand: 'node fail.js',
+    })
+    const readReflect = async () => {
+      const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id, root })
+      return state.status === 200 ? state.json.reflect : false
+    }
+    const before = await settle(readReflect)
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+    const after = await settle(async () => {
+      const reflect = await readReflect()
+      return reflect && reflect.checked > before.checked ? reflect : false
+    })
+    assert.equal(after.unfulfilled - before.unfulfilled, 1, '自检红了就是没办完')
+    assert.equal(after.quality.ok, false, '现场证据里能看到自检红')
+    assert.match(after.quality.tail, /3 tests failed/)
+    const queued = await settle(async () => {
+      const entry = readContinueQueue ? (await readContinueQueue())[session.id] : null
+      return entry && entry.text ? entry : false
+    })
+    assert.match(queued.text, /项目自检失败/, '续推指令带着失败尾巴')
+    assert.match(queued.text, /3 tests failed/)
   })
 })

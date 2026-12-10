@@ -15,6 +15,7 @@ import {
   loadState,
   nowIso,
   normalizeContinueMode,
+  readContinueQueue,
   readSessionPrefs,
   readSessionRoots,
   rememberSessionRoot,
@@ -22,11 +23,16 @@ import {
   revParse,
   run,
   validateProject,
+  writeContinueQueue,
   writeJson,
   writeSessionContinueMode,
   writeSessionPref,
 } from './core.js'
 import { authorizeProject, projectStatus } from './project.js'
+import { runDoctor } from './doctor.js'
+import { applyQuality, qualityDirective, runQuality } from './quality.js'
+import { readStats, recordStats, summarizeStats } from './stats.js'
+import { describePlan, runMerge } from './merge.js'
 import { compressText } from './compress.js'
 import {
   appendJournal,
@@ -55,6 +61,12 @@ import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompact
  * running the code" are different facts — today we compared a commit time with a
  * process start time by hand. This answers it from the running process instead.
  */
+// 省调用账本的上次读数：每轮结束取差值落进当天的桶，重启不清零。
+let statsSnapshot = null
+
+// 机器判据的现场证据：最近一次项目自检的结论（/state 的 reflect.quality 就是它）。
+const qualityDebug = { ranAt: '', ok: null, command: '', exitCode: null, durationMs: 0, tail: '', lastError: '' }
+
 const bootAt = Date.now()
 const bootInfo = { startedAt: new Date(bootAt).toISOString(), pid: process.pid, commit: null, branch: null, root: null, error: '' }
 let bootInfoRead = false
@@ -247,6 +259,11 @@ async function pickDefaultRoot(projects) {
 }
 
 export function createHandler(ctx, hooks) {
+  // 续推队列落盘：宿主一起就把它读回来，关页面/重启都还能接上。放在 handler 闭包里，
+  // 每次 createHandler 各读一次（测试里新建一个 handler 就等于"重启一次宿主"）。
+  let hydration = null
+  const ensureQueue = () => (hydration ??= hydrateContinueQueue())
+  void ensureQueue()
   return async (req, res) => {
     try {
       if (!(await sameOrigin(req))) return send(res, 403, { ok: false, error: 'cross-origin request refused' })
@@ -303,10 +320,25 @@ export function createHandler(ctx, hooks) {
       const pick = (key) => (key === 'root' ? rawPick('root') ?? sessionRoot : rawPick(key))
 
       switch (action) {
+        case 'doctor': {
+          // 一条命令回答"现在这版跑得对吗"：这些检查以前每次都要手敲一遍。
+          const doctorRoot = pick('root') ?? (await pickDefaultRoot(await readRegistry()))
+          if (!doctorRoot) return send(res, 200, { ok: false, reason: 'no project root could be resolved' })
+          await ensureQueue()
+          const rebuildFlag = rawPick('rebuild')
+          const report = await runDoctor(doctorRoot, {
+            boot: await readBootInfo(),
+            hydration: true,
+            rebuild: rebuildFlag === '1' || rebuildFlag === 'true',
+          })
+          return send(res, 200, { ok: true, doctor: report })
+        }
         case 'projects': {
           return send(res, 200, { ok: true, projects: await readRegistry() })
         }
         case 'state': {
+          // 第一次问状态就等落盘队列读完，免得指令还在恢复路上就报"没有待投递"。
+          await ensureQueue()
           const projects = await readRegistry()
           const explicit = rawPick('root')
           const sessionId = pick('session')
@@ -333,8 +365,33 @@ export function createHandler(ctx, hooks) {
                 : 'pending-at-next-turn'
           await refreshSessionPrefs()
           const pending = sessionId ? continueQueue.get(sessionId) : undefined
-          const fresh = pending && Date.now() - pending.at < CONTINUE_TTL_MS ? pending : undefined
-          if (pending && !fresh) continueQueue.delete(sessionId)
+          const now = Date.now()
+          const hasPending = Boolean(pending)
+          const queueMaxAgeMs = Number(status?.config?.continueQueueMaxAgeMs ?? CONTINUE_QUEUE_MAX_AGE_MS)
+          const queueVerdict = hasPending ? continueQueueVerdict(pending, now, { maxAgeMs: queueMaxAgeMs }) : 'gone'
+          let live = hasPending ? pending : undefined
+          if (queueVerdict === 'expired') {
+            dequeueContinue(sessionId)
+            live = undefined
+          } else if (queueVerdict === 'stale' && !pending.stale) {
+            // 关页面/重启期间没人投递：不静默丢，也不再让它直接冲进输入框——
+            // 转成「续推待确认」等你点头。用户关掉了确认闸门就只把投递时钟拨
+            // 回来，交给页面照原样投递。
+            const consent = status?.config?.continueConsent !== false
+            live = { ...pending, ...stampContinue(pending, now), stale: true, needConsent: consent ? true : Boolean(pending.needConsent) }
+            enqueueContinue(sessionId, live)
+          }
+          if (live && root && live.taskId && live.taskId !== '__session__') {
+            // 指令指向的任务已经收尾或换了：这条续推没有意义。
+            const active = await loadState(root).catch(() => null)
+            if (active?.activeTask?.id !== live.taskId) {
+              dequeueContinue(sessionId)
+              live = undefined
+            }
+          }
+          // fresh 说的是"这条指令还在正常投递窗口里"；接回来的陈旧指令即使刚把投递
+          // 时钟拨回来，也仍然要人点头，所以按最初那次判定算，不按拨过的算。
+          const liveFresh = Boolean(live) && queueVerdict === 'fresh'
           return send(res, 200, {
             ok: true,
             projects,
@@ -371,7 +428,8 @@ export function createHandler(ctx, hooks) {
               pending: autoTimers.size,
               rounds: sessionId ? autoRounds.get(sessionId)?.rounds ?? 0 : null,
             },
-            reflect: { ...reflectDebug },
+            reflect: { ...reflectDebug, quality: { ...qualityDebug } },
+            stats: summarizeStats(await readStats()),
             pressure: mine,
             scope: {
               root: root ?? null,
@@ -379,27 +437,29 @@ export function createHandler(ctx, hooks) {
               sessionCwd: sessionScope?.sessionCwd ?? null,
             },
             decision: sessionId ? autoDecision.get(sessionId) ?? null : null,
-            continue: fresh
+            continue: live
               ? {
-                  text: fresh.text,
-                  taskId: fresh.taskId,
-                  round: fresh.round,
-                  kind: fresh.kind ?? 'continue',
+                  text: live.text,
+                  taskId: live.taskId,
+                  round: live.round,
+                  kind: live.kind ?? 'continue',
                   // The page must not deliver this one on its own: it waits for
                   // the user to say yes (see continue.consent).
-                  needConsent: Boolean(fresh.needConsent),
-                  ageMs: Date.now() - fresh.at,
+                  needConsent: Boolean(live.needConsent),
+                  // 关页面/重启期间没人投递过：这条已经在等你点头，不是「马上投递」。
+                  stale: Boolean(live.stale),
+                  ageMs: now - Number(live.at ?? now),
                 }
               : null,
             queue: sessionId
-              ? (pending
+              ? (live
                   ? {
-                      taskId: pending.taskId,
-                      round: pending.round,
-                      kind: pending.kind ?? 'continue',
-                      needConsent: Boolean(pending.needConsent),
-                      fresh: Boolean(fresh),
-                      ageMs: Date.now() - pending.at,
+                      taskId: live.taskId,
+                      round: live.round,
+                      kind: live.kind ?? 'continue',
+                      needConsent: Boolean(live.needConsent),
+                      fresh: liveFresh,
+                      ageMs: now - Number(live.at ?? now),
                     }
                   : null)
               : undefined,
@@ -408,7 +468,7 @@ export function createHandler(ctx, hooks) {
         case 'continue.ack': {
           const sessionId = pick('session')
           if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
-          const had = continueQueue.delete(sessionId)
+          const had = dequeueContinue(sessionId)
           if (had) {
             autoDebug.fired += 1
             // The directive was delivered: the coming turn is the autonomous one.
@@ -437,7 +497,14 @@ export function createHandler(ctx, hooks) {
               '接着做上一轮未完成的事；做完了就一句话说明并停下；要拍板就用 ask_user_question。',
             ].join('\n')
             // Clicking the decision card IS the consent: no second ask.
-            continueQueue.set(sessionId, { text: directive, taskId: '__session__', round: 0, at: Date.now(), kind: 'continue', needConsent: false })
+            enqueueContinue(sessionId, {
+              text: directive,
+              taskId: '__session__',
+              round: 0,
+              ...stampContinue({}),
+              kind: 'continue',
+              needConsent: false,
+            })
             autoDebug.queued += 1
             autoDebug.lastReason = 'grant-more-session'
             return send(res, 200, { ok: true, mode, task: null, queued: true })
@@ -452,11 +519,11 @@ export function createHandler(ctx, hooks) {
                   `已用 ${pending?.rounds ?? '?'} 轮 / 上限 ${pending?.maxRounds ?? '?'}；轮次已重置。`,
                   '请接着上次停下的地方继续推进；目标达成或确实推不动时调 `pdsh_task_done` 收尾。',
                 ].join('\n')
-          continueQueue.set(sessionId, {
+          enqueueContinue(sessionId, {
             text: directive,
             taskId: task.id,
             round: 0,
-            at: Date.now(),
+            ...stampContinue({}),
             kind: mode === 'close' ? 'close' : 'continue',
             // Clicking the card IS the consent.
             needConsent: false,
@@ -491,11 +558,11 @@ export function createHandler(ctx, hooks) {
             if (!task) return send(res, 200, { ok: true, mode, queued: false })
             // Not a pause: the task takes the finish route — the same directive
             // the "finish now" card sends, delivered like any continuation.
-            continueQueue.set(sessionId, {
+            enqueueContinue(sessionId, {
               text: closeDirective({ task }),
               taskId: task.id,
               round: 0,
-              at: Date.now(),
+              ...stampContinue({}),
               kind: 'close',
               // The user already picked the finish route: no second ask.
               needConsent: false,
@@ -508,7 +575,7 @@ export function createHandler(ctx, hooks) {
           // Back to "continue": a finish directive that was never delivered must
           // not fire later, and the round budget starts over.
           const pending = continueQueue.get(sessionId)
-          if (pending?.kind === 'close') continueQueue.delete(sessionId)
+          if (pending?.kind === 'close') dequeueContinue(sessionId)
           closeAsked.delete(sessionId)
           autoRounds.delete(sessionId)
           autoDecision.delete(sessionId)
@@ -523,14 +590,15 @@ export function createHandler(ctx, hooks) {
             // "Yes": the proposal turns into an ordinary directive and the page
             // delivers it the way it always did.
             if (pending?.needConsent) {
-              pending.needConsent = false
-              continueQueue.set(sessionId, pending)
+              // 点头了：清掉确认闸门并把投递时钟拨回来（首次入队时间不动，
+              // 最大保留时长还是从它算）。
+              enqueueContinue(sessionId, { ...pending, ...stampContinue(pending), needConsent: false, stale: false })
             }
             return send(res, 200, { ok: true, decision: 'accept' })
           }
           // "No more": the proposal never happens. The task must not stall
           // either — it takes the finish route: distill the memory, close it.
-          if (pending) continueQueue.delete(sessionId)
+          if (pending) dequeueContinue(sessionId)
           clearAutoTimer(sessionId)
           autoRounds.delete(sessionId)
           autoDecision.delete(sessionId)
@@ -540,11 +608,11 @@ export function createHandler(ctx, hooks) {
           const state = root ? await loadState(root).catch(() => null) : null
           const task = state?.activeTask
           if (!task) return send(res, 200, { ok: true, decision: 'decline', queued: false })
-          continueQueue.set(sessionId, {
+          enqueueContinue(sessionId, {
             text: closeDirective({ task }),
             taskId: task.id,
             round: 0,
-            at: Date.now(),
+            ...stampContinue({}),
             kind: 'close',
             // The user already chose the finish route: deliver it right away.
             needConsent: false,
@@ -643,6 +711,16 @@ export function createHandler(ctx, hooks) {
           await hooks?.onProjectChanged?.(root)
           return send(res, 200, report)
         }
+        case 'memory.merge': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const report = await runMerge(root, {
+            apply: pick('apply') === true || pick('apply') === '1',
+            pruneDays: Number(pick('pruneDays')) || 0,
+          })
+          if (report.applied) await hooks?.onProjectChanged?.(root).catch(() => {})
+          return send(res, 200, { ok: true, ...report, summary: describePlan(report) })
+        }
         case 'task.start': {
           const root = pick('root')
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
@@ -739,7 +817,8 @@ async function sessionRoot(ctx, exec) {
 /**
  * The optional LLM distillation callback (only built when the project turned
  * `distillWithLlm` on). Provider/model come from the session's own request
- * context, so the extra call rides the route the conversation already uses.
+ * context — or from `auxProvider`/`auxModel` when the user points the plugin's
+ * own calls at a cheaper route (see auxRoute below).
  *
  * Exported so the wiring can be tested with a fake `llm` — the real one costs
  * money, and a broken callback here would silently fall back to the auto node.
@@ -749,8 +828,9 @@ export function makeDistill(ctx, exec, config) {
     const llm = ctx?.llm ?? (typeof ctx?.get === 'function' ? ctx.get('llm') : undefined)
     if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
     const context = exec?.agent?.session?.requestContext?.()
-    const provider = context?.provider
-    const model = context?.model
+    const aux = auxRoute(config)
+    const provider = aux?.provider ?? context?.provider
+    const model = aux?.model ?? context?.model
     if (!provider || !model) throw new Error('no provider/model in this session context')
     const maxNodes = Number(config?.distillMaxNodes ?? 4)
     const prompt = buildDistillPrompt({ task, summary, journal })
@@ -773,6 +853,19 @@ export function makeDistill(ctx, exec, config) {
     if (!nodes.length) throw new Error('distill reply had no usable nodes')
     return nodes
   }
+}
+
+/**
+ * 插件自己发起的那几次模型调用走哪条路由。
+ *
+ * 反思蒸馏、到线蒸馏、压缩摘要都只做抽取和摘要，和会话主体共用同一个贵模型是浪费：
+ * 用户在设置里填了 `auxProvider`/`auxModel` 就单独走这条（比如挂在 profile 上的免费
+ * 模型 hub）。两个都填了才生效；任何一个留空都按老规矩跟着会话自己的 requestContext。
+ */
+export function auxRoute(config) {
+  const provider = String(config?.auxProvider ?? '').trim()
+  const model = String(config?.auxModel ?? '').trim()
+  return provider && model ? { provider, model } : null
 }
 
 export function createTools(ctx) {
@@ -1194,6 +1287,47 @@ export function createTools(ctx) {
         return JSON.stringify({ ok: true, journal: path.relative(root, file) })
       },
     },
+    {
+      name: 'pdsh_memory_merge',
+      description: '记忆合并与遗忘：标题相同（忽略日期前缀）的节点合并成一个、保留最新正文并并进旧正文与标签；pruneDays>0 时顺带遗忘比这个天数更老的节点。默认只报告，apply=true 才真的改。用中文写。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
+          apply: { type: 'boolean', description: 'Actually merge/prune. Omit for a dry-run report (memory deletion is irreversible).' },
+          pruneDays: { type: 'number', description: 'Also forget nodes older than this many days (default 0 = never forget).' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const result = await runMerge(root, { apply: args.apply === true, pruneDays: Number(args.pruneDays) || 0 })
+        return JSON.stringify({ ok: true, ...result, summary: describePlan(result) }, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_doctor',
+      description: '体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、续推队列能否落盘往返、配置里的旧版残留键、记忆索引与节点数、.pdsh 可写。默认只报告；rebuild=true 时把漂掉的索引重建。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
+          rebuild: { type: 'boolean', description: 'Rebuild the memory index when it drifted from the markdown nodes.' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const report = await runDoctor(root, { boot: await readBootInfo(), hydration: true, rebuild: args.rebuild === true })
+        return JSON.stringify(report, null, 2)
+      },
+    },
   ]
 }
 
@@ -1422,6 +1556,76 @@ const continueQueue = new Map() // sessionId -> { text, taskId, round, at, kind 
 const closeAsked = new Map()
 
 const CONTINUE_TTL_MS = 120_000
+// 排队等页面投递的指令：TTL 内是普通指令；超过 TTL 没人投递（页面关着、宿主
+// 重启过）不再静默丢弃，而是变成「等你点头」；超过这条上限才真的丢掉。默认
+// 24 小时：隔夜回来还能接上，隔了几天就不该再把陈旧指令塞进输入框。
+const CONTINUE_QUEUE_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+/**
+ * 队列条目的时间判据（纯函数，好测）：
+ * - fresh：还在 TTL 内，页面下一次轮询就会投递；
+ * - stale：过了 TTL 还没人投递——不能静默丢，也不能直接塞进输入框，改成
+ *   「续推待确认」让你点头；
+ * - expired：超过最大保留时长，丢掉。
+ * 最大保留时长按**首次入队时间**（issuedAt）算，TTL 按最近一次投递时钟（at）算。
+ */
+export function continueQueueVerdict(entry, now = Date.now(), { ttlMs = CONTINUE_TTL_MS, maxAgeMs = CONTINUE_QUEUE_MAX_AGE_MS } = {}) {
+  if (!entry || typeof entry !== 'object') return 'gone'
+  const issuedAt = Number(entry.issuedAt ?? entry.at ?? 0)
+  if (!Number.isFinite(issuedAt) || issuedAt <= 0) return 'expired'
+  if (now - issuedAt >= maxAgeMs) return 'expired'
+  const at = Number(entry.at ?? issuedAt)
+  return now - at < ttlMs ? 'fresh' : 'stale'
+}
+
+/** 公共时间戳：首次入队时间只写一次，之后刷新投递时钟不改它。 */
+export function stampContinue(entry, now = Date.now()) {
+  return { issuedAt: Number(entry?.issuedAt ?? entry?.at ?? now), at: now }
+}
+
+function continueQueueSnapshot() {
+  return Object.fromEntries(continueQueue.entries())
+}
+
+/** 写透磁盘失败只影响「重启后还在不在」，不该把排续推这件事弄挂。 */
+function persistContinueQueue() {
+  return writeContinueQueue(continueQueueSnapshot()).catch(() => {})
+}
+
+function enqueueContinue(sessionId, entry) {
+  if (!sessionId || !entry || typeof entry !== 'object') return entry
+  continueQueue.set(sessionId, entry)
+  void persistContinueQueue()
+  return entry
+}
+
+function dequeueContinue(sessionId) {
+  const had = continueQueue.delete(sessionId)
+  if (had) void persistContinueQueue()
+  return had
+}
+
+/**
+ * 启动时把磁盘上的待投递指令捞回来。过期的直接丢，其余原样入队——是否已经陈旧
+ * 由 /state 用同一套判据另行标记（转成「待确认」）。这样重启只丢真正过时的，
+ * 不会把还在等你的续推悄悄丢掉。
+ */
+async function hydrateContinueQueue() {
+  try {
+    const saved = await readContinueQueue()
+    if (!saved || !Object.keys(saved).length) return
+    const now = Date.now()
+    for (const [sessionId, entry] of Object.entries(saved)) {
+      if (continueQueue.has(sessionId)) continue
+      if (continueQueueVerdict(entry, now) === 'expired') continue
+      continueQueue.set(sessionId, entry)
+    }
+    // 盘上可能还留着刚被判过期的几条，顺手按内存态清理一版。
+    void persistContinueQueue()
+  } catch {
+    /* fail-open：队列只是「别忘了续推」，读不出来就按空的算 */
+  }
+}
 
 function clearAutoTimer(sessionId) {
   const timer = autoTimers.get(sessionId)
@@ -1562,6 +1766,7 @@ export function reflectReasonLabel(why) {
   if (key === 'question') return '抛疑问'
   if (key === 'decision-card') return '等你拍板'
   if (key === 'promise') return '只给了建议/待办却没动手'
+  if (key === 'quality-failed') return '项目自检失败'
   if (key.startsWith('turn-')) return `异常结束（${key.slice(5)}）`
   return key || '未完成'
 }
@@ -1830,6 +2035,7 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
     // same protocol the official backend uses (start → summary replace → summary
     // event → end), and give up when no balanced cut exists.
     const context = agent?.session?.requestContext?.()
+    const aux = auxRoute(config)
     const llm = appCtx?.get?.('llm') ?? hostCtx?.get?.('llm')
     const summarize = async ({ provider, model, system, prompt, signal }) => {
       if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
@@ -1860,8 +2066,8 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
       const result = await performCompaction({
         session: agent.session,
         summarize,
-        provider: context?.provider,
-        model: context?.model,
+        provider: aux?.provider ?? context?.provider,
+        model: aux?.model ?? context?.model,
         mechanicalFirst: config?.compactMechanicalFirst !== false,
         retainTail: Number(config?.compactionRetainTail ?? 24),
         minNodes: Number(config?.compactionMinNodes ?? 12),
@@ -2074,7 +2280,7 @@ async function reflectDistill({ agent, root, config, reflect, turnMarkdown, task
   }
 }
 
-async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant } = {}) {
+async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality = null } = {}) {
   if (!sessionId) return
   const state = await loadState(root)
   const sessionScoped = !state.activeTask
@@ -2101,14 +2307,14 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
     // A continuation proposal still waiting for an answer is withdrawn: the
     // user turned continuation off.
     const waiting = continueQueue.get(sessionId)
-    if (waiting && waiting.kind !== 'close') continueQueue.delete(sessionId)
+    if (waiting && waiting.kind !== 'close') dequeueContinue(sessionId)
     const task = state.activeTask
     if (task && closeAsked.get(sessionId) !== task.id) {
-      continueQueue.set(sessionId, {
+      enqueueContinue(sessionId, {
         text: closeDirective({ task }),
         taskId: task.id,
         round: 0,
-        at: Date.now(),
+        ...stampContinue({}),
         kind: 'close',
         // The user already picked the finish route: no second ask.
         needConsent: false,
@@ -2126,12 +2332,22 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
   // for an answer must not be stacked over, and a directive that was already
   // accepted must not be overwritten.
   const onTable = continueQueue.get(sessionId)
-  if (onTable && Date.now() - onTable.at < CONTINUE_TTL_MS) {
-    autoDebug.skipped += 1
-    autoDebug.lastReason = onTable.needConsent ? 'awaiting-consent' : 'pending-delivery'
-    return
+  if (onTable) {
+    const onTableVerdict = continueQueueVerdict(onTable, Date.now(), {
+      maxAgeMs: Number(config?.continueQueueMaxAgeMs ?? CONTINUE_QUEUE_MAX_AGE_MS),
+    })
+    if (onTableVerdict === 'expired') {
+      dequeueContinue(sessionId)
+    } else if (onTable.needConsent || onTableVerdict === 'fresh') {
+      // One proposal at a time: 等点头的提案不能被叠掉，马上要投递的也不能。
+      autoDebug.skipped += 1
+      autoDebug.lastReason = onTable.needConsent ? 'awaiting-consent' : 'pending-delivery'
+      return
+    } else {
+      // 陈旧且没人要确认（用户把确认闸门关了）：让新的一轮替代它。
+      dequeueContinue(sessionId)
+    }
   }
-  if (onTable) continueQueue.delete(sessionId)
   const reason = payload?.reason?.kind
   const taskId = state.activeTask?.id ?? '__session__'
   const previous = autoRounds.get(sessionId)
@@ -2218,14 +2434,14 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
           return
         }
         const directive = decision.forced
-          ? reflectionDirective({
+          ? [reflectionDirective({ 
               task: fresh.activeTask,
               root,
               round: budget.round,
               maxRounds,
               pressure: pressureBySession.get(sessionId),
               why: reflect?.unfulfilled ? reflect.why : undefined,
-            })
+            }), qualityDirective(quality)].filter(Boolean).join('\n\n')
           : fresh.activeTask
           ? continuationDirective(fresh.activeTask, root, budget.round, maxRounds, pressureBySession.get(sessionId))
           : [
@@ -2246,7 +2462,14 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
         // to say yes. With continueConsent off the old behaviour returns — the
         // page delivers it right away.
         const needConsent = proposalConsent({ config, kind: 'continue' })
-        continueQueue.set(sessionId, { text: directive, taskId, round: budget.round, at: Date.now(), kind: 'continue', needConsent })
+        enqueueContinue(sessionId, {
+          text: directive,
+          taskId,
+          round: budget.round,
+          ...stampContinue({}),
+          kind: 'continue',
+          needConsent,
+        })
         autoDebug.queued += 1
         autoDebug.lastReason = `round-${budget.round} queued`
         lastSkipped.delete(sessionId)
@@ -2465,6 +2688,8 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     // 反思：这一轮没把用户的事办完（抛疑问 / 异常结束）时，先把事实存下来
     // （只蒸这一轮），再让续推无视 awaiting-user 与轮次闸门。决策卡仍然停下等我。
     let reflect = { unfulfilled: false, why: 'fulfilled', forceContinue: false, distill: false }
+    // 声明在 try 外面：续推那一步也要用它（是否把失败尾巴拼进指令）。
+    let quality = null
     try {
       reflect = reflectOnTurn({
         lastAssistant: recorded?.lastAssistant,
@@ -2473,6 +2698,26 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         reason: payload?.reason?.kind,
         config,
       })
+      // 机器判据压过启发式：项目自己的自检命令红了，就是"没办完"，而且必须续推。
+      // 没配 qualityCommand 就完全不走这条路（默认关）。
+      if (String(config.qualityCommand ?? '').trim()) {
+        try {
+          quality = await runQuality(root, { command: config.qualityCommand, timeoutMs: config.qualityTimeoutMs })
+          Object.assign(qualityDebug, {
+            ranAt: nowIso(),
+            ok: quality.ok,
+            command: quality.command,
+            exitCode: quality.exitCode,
+            durationMs: quality.durationMs,
+            tail: quality.tail.slice(-400),
+            lastError: '',
+          })
+          reflect = applyQuality(reflect, quality)
+        } catch (error) {
+          qualityDebug.ok = null
+          qualityDebug.lastError = String(error?.message ?? error)
+        }
+      }
       reflectDebug.checked += 1
       if (reflect.unfulfilled) {
         reflectDebug.unfulfilled += 1
@@ -2521,7 +2766,19 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         `pdsh: snapshot ${nowIso()}${state.activeTask ? ` (${state.activeTask.id})` : ''}`,
       )
     }
-    await scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant })
+    await scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality })
+    // 省调用账本：取本轮的计数器差值落进当天，供面板回答"今天省了几次模型调用"。
+    try {
+      const current = { reflect: reflectDebug, compact: compactDebug, auto: autoDebug }
+      await recordStats(current, statsSnapshot)
+      statsSnapshot = {
+        reflect: { ...reflectDebug },
+        compact: { ...compactDebug },
+        auto: { ...autoDebug },
+      }
+    } catch {
+      // 账本坏了不能拖垮一轮：省调用统计是观测，不是功能。
+    }
   } catch (error) {
     autoDebug.errors += 1
     autoDebug.lastError = String(error?.message ?? error)

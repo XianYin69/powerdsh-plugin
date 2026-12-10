@@ -396,9 +396,27 @@ window.__ModuleLoader__.load({
       'settings.compact': '上下文到 50% 强制压缩',
       'settings.compactHint': '默认开启：压力 ≥50% 时——轮次结束、以及每轮第 1 步进入模型之前——先把流水蒸馏成节点，再强制压缩上下文；压缩摘要默认由确定性规则抽出（不调模型）。',
       'settings.cap': '注入上限（tokens）',
+  'settings.auxProvider': '辅助模型 provider（留空=跟随会话）',
+  'settings.auxModel': '辅助模型 model',
+  'settings.auxHint': '插件自己发的模型调用（反思蒸馏/到线蒸馏/压缩摘要）专用路由：两个都填才生效，这样就不占用会话主体的贵模型。',
       'settings.reflect': '反思：没办完就续推并蒸馏',
       'settings.reflectHint': '一轮以疑问收尾或异常结束时强制续推（决策卡仍停下等你），并把这一轮蒸馏成记忆节点。',
+      'settings.doctor': '自检',
+      'settings.doctorRun': '跑一次',
+      'settings.doctorBusy': '体检中…',
+      'settings.doctorHint': '一条命令回答"现在这版跑得对吗"：进程提交 vs 仓库 HEAD、续推队列落盘往返、配置残留键、记忆索引与节点数、.pdsh 可写。',
+      'settings.savings': '省调用账本（最近 7 天）',
+      'settings.savingsSaved': '省下的模型调用',
+      'settings.savingsMechanical': '机械产出占比',
+      'settings.savingsDelivery': '续推投递成功率',
+      'settings.savingsNoData': '还没有数据',
+      'settings.savingsHint': '反思蒸馏/到线压缩先做确定性抽取、不调模型，省下的次数记在这里；按天累计，重启不清零。',
+      'settings.quality': '每轮自检命令',
+      'settings.qualityPlaceholder': '例如 npm test',
+      'settings.qualityHint': '每轮结束时跑这条命令：红了就是"没办完"，带着失败输出强制续推；留空 = 关（默认关）。',
       'settings.autoContinue': '自动续推对话',
+      'settings.autoContinueNoTask': '没有任务时也继续推进（"我做完了"就是关掉它）',
+      'settings.autoContinueNoTaskHint': '关掉后只有开过 pdsh_task_start 的会话才续推；在这里打开就等于撤销"我做完了"。',
       'settings.autoContinueHint': '干净结束的一轮之后，如果任务还没收尾，就用一条紧凑指令把 agent 唤醒继续（受轮数上限约束）。',
       'settings.maxRounds': '单任务续推上限（轮）',
       'settings.projects': '已授权项目',
@@ -497,9 +515,27 @@ window.__ModuleLoader__.load({
       'settings.compact': 'Force compaction at 50% context',
       'settings.compactHint': 'On by default: at ≥50% pressure — at turn end and before step 1 of a turn — the journal is distilled into nodes first, then context compaction is forced. The summary itself is extracted deterministically, with no model call.',
       'settings.cap': 'Injection cap (tokens)',
+  'settings.auxProvider': 'Aux model provider (empty = follow session)',
+  'settings.auxModel': 'Aux model',
+  'settings.auxHint': 'Route for the plugin’s own model calls (reflection distill, journal distill, compaction summary): set both, and the main conversation model is left alone.',
       'settings.reflect': 'Reflect: continue and distil an unfinished turn',
       'settings.reflectHint': 'When a turn ends on a question or an error, keep going instead of waiting (decision cards still stop), and distil that turn into a memory node.',
+      'settings.doctor': 'Self-check',
+      'settings.doctorRun': 'Run check',
+      'settings.doctorBusy': 'Checking…',
+      'settings.doctorHint': 'One command answers "is this build healthy": process commit vs repo HEAD, continue-queue round trip, leftover config keys, memory index vs nodes, .pdsh writability.',
+      'settings.savings': 'Savings ledger (last 7 days)',
+      'settings.savingsSaved': 'Model calls saved',
+      'settings.savingsMechanical': 'Mechanical share',
+      'settings.savingsDelivery': 'Directive delivery rate',
+      'settings.savingsNoData': 'no data yet',
+      'settings.savingsHint': 'Reflection distillation and at-the-line compaction extract facts deterministically first, so no model call happens; the saved calls are counted here, per day, surviving restarts.',
+      'settings.quality': 'Per-turn quality command',
+      'settings.qualityPlaceholder': 'e.g. npm test',
+      'settings.qualityHint': 'Run at every turn end: red means "not done" and forces a continuation carrying the failure output; empty = off (default off).',
       'settings.autoContinue': 'Auto-continue the conversation',
+      'settings.autoContinueNoTask': 'Keep going even with no active task ("I am done" turns this off)',
+      'settings.autoContinueNoTaskHint': 'When off, only sessions with an open pdsh_task_start continue; turn it back on here to undo "I am done".',
       'settings.autoContinueHint': 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
       'settings.maxRounds': 'Auto-continue rounds per task',
       'settings.projects': 'Authorized projects',
@@ -1826,6 +1862,12 @@ window.__ModuleLoader__.load({
           var noticeState = React.useState('')
           var notice = noticeState[0]
           var setNotice = noticeState[1]
+          var doctorState = React.useState(null)
+          var doctor = doctorState[0]
+          var setDoctor = doctorState[1]
+          var doctorBusyState = React.useState(false)
+          var doctorBusy = doctorBusyState[0]
+          var setDoctorBusy = doctorBusyState[1]
 
           var load = React.useCallback(function () {
             apiGet('state').then(setData)
@@ -1838,7 +1880,23 @@ window.__ModuleLoader__.load({
           var config = status.config || {}
           var projects = (data && data.projects) || []
           var root = status.root
+          var stats = data && data.stats
 
+          function runDoctorSelfCheck() {
+            if (!root || doctorBusy) return
+            setDoctorBusy(true)
+            apiGet('doctor', { root: root })
+              .then(function (result) {
+                setDoctorBusy(false)
+                var report = result && result.doctor
+                if (report) { setDoctor(report); setNotice('') }
+                else setNotice(t('settings.saveFailed') + ': ' + ((result && (result.reason || result.error)) || '?'))
+              })
+              .catch(function (error) {
+                setDoctorBusy(false)
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
+          }
           function saveConfig(patch) {
             if (!root) {
               setNotice(t('settings.noRoot'))
@@ -1869,6 +1927,44 @@ window.__ModuleLoader__.load({
               h('span', { style: { fontSize: 12, color: C.sub } }, root || t('settings.noProjectYet')),
               t('settings.rootHint'),
             ),
+            root
+              ? row(
+                  t('settings.doctor'),
+                  button(doctorBusy ? t('settings.doctorBusy') : t('settings.doctorRun'), runDoctorSelfCheck, { disabled: doctorBusy || !root }),
+                  t('settings.doctorHint'),
+                )
+              : null,
+            doctor
+              ? h(
+                  'div',
+                  { style: { margin: '2px 0 12px', fontSize: 11, lineHeight: 1.7 } },
+                  h('div', { style: { color: doctor.ok ? C.sub : '#c0392b' } }, doctor.summary + ' · ' + doctor.generatedAt),
+                  doctor.checks.map(function (item) {
+                    return h(
+                      'div',
+                      { key: item.id, style: { color: item.ok ? C.sub : '#c0392b' } },
+                      (item.ok ? '✓ ' : '✗ ') + item.id + ' — ' + item.detail,
+                    )
+                  }),
+                )
+              : null,
+            stats && stats.derived
+              ? h(
+                  'div',
+                  { style: { margin: '2px 0 12px', fontSize: 11, lineHeight: 1.8, color: C.sub } },
+                  h('div', { style: { fontWeight: 600, color: C.text } }, t('settings.savings')),
+                  h(
+                    'div',
+                    null,
+                    t('settings.savingsSaved') + ': ' + stats.derived.modelCallsSaved +
+                      ' · ' + t('settings.savingsMechanical') + ': ' +
+                      (stats.derived.mechanicalShare === null ? t('settings.savingsNoData') : Math.round(stats.derived.mechanicalShare * 100) + '%') +
+                      ' · ' + t('settings.savingsDelivery') + ': ' +
+                      (stats.derived.deliveryRate === null ? t('settings.savingsNoData') : Math.round(stats.derived.deliveryRate * 100) + '% (' + stats.derived.delivered + '/' + stats.derived.queued + ')'),
+                  ),
+                  h('div', null, t('settings.savingsHint')),
+                )
+              : null,
             root
               ? row(t('settings.autoAuthorize'), toggle(config.autoAuthorize !== false, function (value) {
                   saveConfig({ autoAuthorize: value })
@@ -1905,12 +2001,21 @@ window.__ModuleLoader__.load({
                   row(t('settings.reflect'), toggle(config.reflectEnabled !== false, function (value) {
                     saveConfig({ reflectEnabled: value })
                   }), t('settings.reflectHint')),
+                  row(t('settings.quality'), input(config.qualityCommand || '', function (value) {
+                    saveConfig({ qualityCommand: value })
+                  }, { width: 260, placeholder: t('settings.qualityPlaceholder') }), t('settings.qualityHint')),
                   row(t('settings.distill'), toggle(config.distillWithLlm === true, function (value) {
                     saveConfig({ distillWithLlm: value })
                   }), t('settings.distillHint')),
                   row(t('settings.compact'), toggle(Number(config.compactAtPressure) > 0, function (value) {
                     saveConfig({ compactAtPressure: value ? 0.5 : 0 })
                   }), t('settings.compactHint')),
+                  row(t('settings.autoContinue'), toggle(config.autoContinue !== false, function (value) {
+                    saveConfig({ autoContinue: value })
+                  })),
+                  row(t('settings.autoContinueNoTask'), toggle(config.autoContinueWithoutTask !== false, function (value) {
+                    saveConfig({ autoContinueWithoutTask: value })
+                  }), t('settings.autoContinueNoTaskHint')),
                   row(
                     t('settings.cap'),
                     input(String(config.injectTokenCap || 2400), function (value) {
@@ -1918,6 +2023,12 @@ window.__ModuleLoader__.load({
                       if (Number.isFinite(parsed) && parsed >= 200) saveConfig({ injectTokenCap: parsed })
                     }, { width: 100 }),
                   ),
+                  row(t('settings.auxProvider'), input(String(config.auxProvider || ''), function (value) {
+                    saveConfig({ auxProvider: String(value || '').trim() })
+                  }, { width: 160 })),
+                  row(t('settings.auxModel'), input(String(config.auxModel || ''), function (value) {
+                    saveConfig({ auxModel: String(value || '').trim() })
+                  }, { width: 160 }), t('settings.auxHint')),
                 )
               : null,
             notice ? h('div', { style: { fontSize: 12, color: C.sub, marginTop: 10 } }, notice) : null,

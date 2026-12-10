@@ -1,0 +1,168 @@
+/**
+ * 体检（doctor）：一条命令回答"现在这版跑得对吗"。
+ *
+ * 为什么要它：判断"重启有没有生效 / 队列还在不在 / 配置有没有残留"以前全靠手敲
+ * （boot.commit 对 HEAD、读 continue-queue.json、数配置键），每次都要重新想一遍。
+ * 这里把那些检查固定下来，每项独立——某一项炸了不能让整体体检变成新的谜题。
+ */
+import fs from 'node:fs/promises'
+import path from 'node:path'
+
+import {
+  DEFAULT_CONFIG,
+  MEMORY_BRANCH,
+  continueQueuePath,
+  dshHome,
+  loadConfig,
+  nodesDir,
+  pdshDir,
+  readContinueQueue,
+  run,
+  writeContinueQueue,
+} from './core.js'
+import { buildIndex, loadIndex } from './memory.js'
+
+/** One check: never throws — a broken probe becomes ok:false with the reason. */
+async function check(id, title, fn) {
+  try {
+    const result = await fn()
+    return { id, title, ok: result?.ok !== false, detail: String(result?.detail ?? '') }
+  } catch (error) {
+    return { id, title, ok: false, detail: String(error?.message ?? error) }
+  }
+}
+
+/**
+ * Run every probe against one project root.
+ *
+ * @param {string} root project root (the repo PowerDSH took over)
+ * @param {{ boot?: object|null, hydration?: boolean, rebuild?: boolean }} options
+ *   boot: the running process's boot info, so "重启生效了吗" can be answered
+ *   hydration: whether the persisted continue queue has been read back
+ *   rebuild: repair the memory index when it drifts (default: report only)
+ */
+export async function runDoctor(root, { boot = null, hydration = false, rebuild = false } = {}) {
+  const checks = []
+
+  checks.push(
+    await check('boot', '运行时版本', async () => ({
+      ok: Boolean(boot?.commit) || Boolean(boot?.error === ''),
+      detail: boot
+        ? `${boot.version ? `v${boot.version} · ` : ''}commit ${boot.commit ?? '?'} · branch ${boot.branch ?? '?'} · pid ${boot.pid ?? '?'} · 起于 ${boot.startedAt ?? '?'}`
+        : '拿不到 boot 信息（进程外调用？）',
+    })),
+  )
+
+  checks.push(
+    await check('head-match', '跑的是不是最新代码', async () => {
+      const repo = boot?.root
+      if (!repo) return { ok: false, detail: 'boot.root 缺失，无法对比仓库 HEAD' }
+      const head = await run('git', ['-C', repo, 'rev-parse', '--short', 'HEAD'])
+      const headSha = head.ok ? head.stdout.trim() : ''
+      if (!headSha) return { ok: false, detail: `读不到 ${repo} 的 HEAD：${head.stderr?.trim() || '未知错误'}` }
+      const same = Boolean(boot?.commit) && headSha === boot.commit
+      return {
+        ok: same,
+        detail: same
+          ? `进程 ${boot.commit} = 仓库 HEAD ${headSha}（host/ 改动已生效）`
+          : `进程跑的是 ${boot?.commit ?? '?'}，仓库 HEAD 是 ${headSha} —— host/ 改动要重启 DSH 才生效`,
+      }
+    }),
+  )
+
+  checks.push(
+    await check('project', '项目与记忆分支', async () => {
+      const branch = await run('git', ['-C', root, 'rev-parse', '--verify', '--quiet', `refs/heads/${MEMORY_BRANCH}`])
+      const hasPdsh = await fs.stat(pdshDir(root)).then(() => true, () => false)
+      return {
+        ok: hasPdsh && branch.ok,
+        detail: `${hasPdsh ? '已授权（.pdsh/ 在）' : '未授权：没有 .pdsh/ 目录'} · ${branch.ok ? `${MEMORY_BRANCH} 分支在` : `缺少 ${MEMORY_BRANCH} 分支`}`,
+      }
+    }),
+  )
+
+  checks.push(
+    await check('config', '配置里的残留键', async () => {
+      const saved = await loadConfig(root)
+      // createdAt/updatedAt 是脚手架与开关写入的元数据，不算"旧版残留"。
+      const known = new Set([...Object.keys(DEFAULT_CONFIG), 'createdAt', 'updatedAt'])
+      const unknown = Object.keys(saved).filter((key) => !known.has(key))
+      const aux = {
+        provider: String(saved.auxProvider ?? ''),
+        model: String(saved.auxModel ?? ''),
+      }
+      const half = Boolean(aux.provider) !== Boolean(aux.model)
+      return {
+        ok: unknown.length === 0 && !half,
+        detail:
+          (unknown.length ? `配置里有 DEFAULT_CONFIG 不认的键：${unknown.join(', ')}（多半是旧版残留，可删）` : `配置键全部认识（${Object.keys(saved).length} 条）`) +
+          (half ? ` · auxProvider/auxModel 只填了一半，等于没填` : ` · 辅助模型路由：${aux.provider && aux.model ? `${aux.provider}/${aux.model}` : '留空（跟随会话）'}`),
+      }
+    }),
+  )
+
+  checks.push(
+    await check('queue', '续推队列落盘', async () => {
+      const before = await readContinueQueue()
+      const entries = Object.entries(before)
+      const bad = entries.filter(([, entry]) => !entry || typeof entry !== 'object' || typeof entry.text !== 'string' || !Number.isFinite(Number(entry.at)))
+      await writeContinueQueue(before) // 同一份内容再写一次：证明这条路径能往返，不丢条目
+      const after = await readContinueQueue()
+      const roundTrip = Object.keys(after).length === entries.length
+      return {
+        ok: bad.length === 0 && roundTrip,
+        detail: `${entries.length} 条待投递指令 · 路径 ${continueQueuePath()} · 往返写回${roundTrip ? '一致' : '丢条目！'}` + (bad.length ? ` · ${bad.length} 条形状不对` : ''),
+      }
+    }),
+  )
+
+  checks.push(
+    await check('memory', '记忆索引与节点数', async () => {
+      const files = await fs.readdir(nodesDir(root)).catch(() => [])
+      const nodes = files.filter((name) => name.endsWith('.md') && !name.startsWith('.'))
+      // loadIndex() 返回数组；老版本返回 { nodes }。两种都认。
+      const countOf = (value) => (Array.isArray(value) ? value.length : Array.isArray(value?.nodes) ? value.nodes.length : 0)
+      const entries = countOf(await loadIndex(root))
+      if (nodes.length === 0) return { ok: true, detail: '还没有记忆节点' }
+      if (entries === nodes.length) return { ok: true, detail: `${nodes.length} 个节点，索引一致` }
+      if (!rebuild) {
+        return { ok: false, detail: `${nodes.length} 个节点但索引里 ${entries} 条（索引漂了；action=doctor&rebuild=1 可重建）` }
+      }
+      await buildIndex(root, { force: true })
+      const now = countOf(await loadIndex(root))
+      return { ok: now === nodes.length, detail: `已重建索引：${nodes.length} 个节点 → 索引 ${now} 条` }
+    }),
+  )
+
+  checks.push(
+    await check('writable', '.pdsh 可写', async () => {
+      const target = path.join(root, '.pdsh', `.doctor-${process.pid}.tmp`)
+      await fs.writeFile(target, 'probe')
+      await fs.unlink(target)
+      return { ok: true, detail: '写入并删除探针文件成功' }
+    }),
+  )
+
+  checks.push(
+    await check('hydration', '续推队列是否已读回', async () => ({
+      ok: true,
+      detail: hydration ? '本次进程已把盘上的队列读回来' : '尚未读回（第一次问 /state 或 doctor 时会读）',
+    })),
+  )
+
+  checks.push(
+    await check('home', 'DSH_HOME 与队列位置', async () => ({
+      ok: true,
+      detail: `${dshHome()} · 队列 ${continueQueuePath()}`,
+    })),
+  )
+
+  const failed = checks.filter((item) => !item.ok)
+  return {
+    ok: failed.length === 0,
+    root,
+    generatedAt: new Date().toISOString(),
+    checks,
+    summary: failed.length === 0 ? `${checks.length} 项全过` : `${failed.length}/${checks.length} 项要处理：${failed.map((item) => item.title).join('、')}`,
+  }
+}

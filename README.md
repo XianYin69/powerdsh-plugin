@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 9 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（14 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 11 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（20 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -46,6 +46,8 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_fanout {goal, slices[]}` | 拆片：给出每片可直接粘贴的提示词 |
 | `pdsh_fetch {url, save?}` / `pdsh_download {url, filename?}` | 用本机网络抓网页/接口取正文；下载到 `.pdsh/downloads/`（50MB 上限）。文件名里的 `..`、绝对路径和盘符会被剥掉，结果**锁在各自的基目录里**（`fetch` 存 `.pdsh/pages/`，下载存 `.pdsh/downloads/`），不会落到仓库根或覆盖源码 |
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
+| `pdsh_memory_merge {root?, apply?, pruneDays?}` | 记忆合并与遗忘：标题相同（忽略日期前缀）的节点合并成一个（保留最新正文，旧的正文/标签/摘要并进来）；`pruneDays` 顺带遗忘更老的节点。默认只报告，`apply=true` 才真的改 |
+| `pdsh_doctor {root?, rebuild?}` | 体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、续推队列落盘往返、配置残留键、记忆索引与节点数、`.pdsh` 可写；`rebuild=true` 时把漂掉的索引重建 |
 
 ### 回答可视化（`pdsh` 代码块 → 卡片）
 
@@ -107,6 +109,7 @@ note: 重启后复查
 | `autoContinue` | `true` | 自动续推：任务未收尾时，干净结束一轮后排一条续推指令；页面**只在输入框为空且空闲**时投递 |
 | `autoContinueMaxRounds` | `8` | 自动续推轮次上限 |
 | `autoContinueWithoutTask` | `true` | 没开任务时也续推（`pdsh_project action=pause` 就是关它） |
+| `continueQueueMaxAgeMs` | `86400000` | 排队等页面投递的续推指令最长留多久（毫秒）。超过 TTL（2 分钟）没人投递的指令不再静默丢弃，而是转成「续推待确认」等你点头；再超过这条上限才真的丢掉。队列落盘在 `<DSH_HOME>/powerdsh/continue-queue.json`，关页面、重启宿主都能接上 |
 | `reflectEnabled` | `true` | **反思**：一轮结束时判定这一轮是不是"没把用户的事办完"（结尾抛疑问 / 这一轮异常结束） |
 | `reflectForceContinue` | `true` | 判定没办完就**无视"等你回答"与轮次闸门**强制续推；决策卡（`ask_user_question`）除外 |
 | `reflectDistill` | `true` | 判定没办完就把**这一轮**的流水蒸馏成记忆节点。默认先从这一轮里**机械抽取**行动事实（文件/命令/错误/结论），捞够就**不调模型**；只有捞不出事实的轮次才调一次模型摘要（模型不可用时回落成一条机械节点） |
@@ -114,11 +117,14 @@ note: 重启后复查
 | `distillMinFacts` | `2` | 机械抽取至少要捞出几条**行动事实**（文件/命令/错误/结论各算一条）才够格替代模型调用；少于这个数就升级到模型摘要 |
 | `reflectMaxRounds` | `12` | 反思续推的熔断：**只数「事没办完」的连续链条**。连续 N 轮没办完就停下留决策卡（不静默停）；**事办完的那一轮（`completed`）打破链条，熔断重新从 0 起**——一个已完成的会话不会把 12 轮烧完 |
 | `reflectPromise` | `true` | 「只给了建议/待办却一件没做」也算没办完（已经动过手的轮次里出现「下一步」是回顾，不算） |
+| `qualityCommand` | `（空）` | 每轮结束时跑项目自己的**自检命令**（例如 `npm test`）：红了就是「没办完」，带着失败输出的尾巴强制续推；绿了不拦。默认空 = 关（启发式判据照旧，但机器判据更可信） |
+| `qualityTimeoutMs` | `300000` | 自检命令的超时（毫秒）；超时按失败处理 |
 | `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
 | `journalTurns` | `true` | 每轮结束把对话正文追加到任务流水（关掉就只留 `pdsh_journal_note` 的手写记录） |
 | `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
 | `distillWithLlm` | `false` | `pdsh_task_done` 没给节点时，用 `ctx.llm` 读流水自动蒸馏（**一次任务一次模型调用**，默认关） |
 | `distillMaxNodes` | `4` | 自动蒸馏的节点数上限 |
+| `auxProvider` / `auxModel` | `（空）` / `（空）` | 插件**自己发起**的模型调用（反思蒸馏 / 到线蒸馏 / 压缩摘要）单独走哪条路由：两个都填（例如免费模型 hub）就不占用会话主体的贵模型；留空跟着当前会话。只填一个不算，退回会话路由 |
 | `compactAtPressure` | `0.5` | 上下文压力 ≥ 这个值就在轮次结束/轮次开始时尝试压缩（`0` 关掉）。宿主有 `ctx.compaction` 就用它；没有则由插件自己压（`selfCompaction`，见下） |
 | `compactDistill` | `true` | 到线时是否先蒸馏（**不受 `distillWithLlm` 限制**：到线就是为了先保住事实）。默认机械抽取、不花模型调用；连这步都不要才关掉 |
 | `selfCompaction` | `true` | 宿主没有 `ctx.compaction` 时**由 PowerDSH 自己折叠会话**（协议与官方后端一致）；关掉就只蒸馏不压缩 |
@@ -126,6 +132,7 @@ note: 重启后复查
 | `compactMechanicalFirst` | `true` | 到线压缩用**确定性摘要**（从被折叠的历史里机械抽出用户诉求/文件/命令/错误/结论，再带区间首尾原文），**不调模型**；关掉才用模型摘要（模型失败时仍回落同一份机械摘要） |
 | `fetchMaxChars` / `downloadMaxBytes` | 6000 / 50MB | 抓取与下载上限 |
 
+- **省调用账本**：`/pdsh/api?action=state` 的 `stats` 段给"最近 7 天省下的模型调用、机械产出占比、续推投递成功率"。计数器是进程内只涨的，插件在每轮结束时取**差值**累加到 `<DSH_HOME>/powerdsh/stats.json` 当天的桶（只留 60 天），所以重启不清零；设置页顶部直接显示这三个数。没数据时比率是 `null` 而不是假的 0%。
 - **跑的是哪版**：`/pdsh/api?action=state` 返回 `boot: { startedAt, pid, commit, branch, root }`——`host/` 不热重载，这一项直接回答「现在的进程是不是我刚改的那版」，不用再去比进程启动时间和提交时间。
 
 ## 自测
@@ -153,7 +160,7 @@ index.js           主机入口（全部逻辑在 host/）
 host/core.js       项目定位、git plumbing、注册表、配置/状态、工具函数
 host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目状态
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
-host/surface.js    HTTP 路由（/pdsh/api）+ 9 个工具 + 系统提示词 + Cordis 接线
+host/surface.js    HTTP 路由（/pdsh/api）+ 11 个工具 + 系统提示词 + Cordis 接线
 client.js          看板 tab、输入框开关、状态条、设置页、工具卡片
 test/              node:test 自测（helpers + core/project/memory/task-flow/surface
                    + continue/journal-turn/wiring/client-boot）
@@ -171,7 +178,7 @@ docs/DETAIL.md     功能说明与设计取舍
 - 只接受**仓库根**作为项目（子目录会明确拒绝，`not-repo-root`）。
 - 两个任务分支改同一处代码时合并会 `conflict: true` 并**保留原分支不动**，需要人工处理。
 - 索引是派生物，可随时从 markdown 重建；节点 id = 日期 + 标题 slug，同一天同标题会覆盖。
-- 自动续推仍需要**页面开着**：宿主无法往活会话追加消息（`cannot append outside a SessionStore`），指令由页面经 composer 同一条路提交。投递有守卫——输入框有草稿、有附件、或正在提交（`phase !== 'plain'`）时一律等待，绝不覆盖你正在打的字；队列 2 分钟过期。
+- 自动续推仍需要**页面开着**：宿主无法往活会话追加消息（`cannot append outside a SessionStore`），指令由页面经 composer 同一条路提交。投递有守卫——输入框有草稿、有附件、或正在提交（`phase !== 'plain'`）时一律等待，绝不覆盖你正在打的字。队列**落盘**（`<DSH_HOME>/powerdsh/continue-queue.json`）：2 分钟没人投递的指令不再静默丢，而是转成「续推待确认」（`continue.stale`）等你点头，关页面、重启宿主后照样带回来；只有指令指向的任务已收尾、或超过 `continueQueueMaxAgeMs`（默认 24 小时）才真的丢掉。
 - **事办完就不续推（普通 + 反思两条线都认）**：干净收尾（`completed`）且助手明确声明「无待办 / 无未完成 / 任务已完成 / 已交付」时，`continueDecision` 直接 `no-work` 不排——普通自动续推和反思强制都不再为「无未完成事项」空转。异常（`error`）收尾不能靠文案脱身，仍判没办完。
 - **反思：没办完就不许停**（`reflectEnabled`，默认开）。一轮结束后先自问一句「我是不是没把用户的事办完」，两个信号算没办完：结尾在抛疑问（句末问号、「要不要 / 需不需要」开头、短句里的「A 还是 B」），或这一轮异常结束（error / 超步数；**你自己按的取消不算**）。这时做两件事：① 把**这一轮**的流水当场蒸馏成记忆节点（`reflectDistill`，只蒸这一轮，不重蒸整份流水）；② 续推**无视**「等你回答」和轮次闸门继续推进，指令会让它先把那个疑问自己回答掉（查资料 / 读代码 / 跑命令），而不是把问题再抛回来。熔断是 `reflectMaxRounds`（默认 12），到线留一张决策卡，不静默停。
 - **决策卡仍然是真的暂停**：`ask_user_question` / `computer_ask` 是「必须你拍板」，不是「它在犯犹豫」——这种轮次照旧停下等你（dock 显示「等你回答」），任务保持打开、轮次保留，只做蒸馏。所以：**要我拍板就弹卡，不拍板就别问**。
@@ -181,10 +188,10 @@ docs/DETAIL.md     功能说明与设计取舍
 - **上下文到 50% 先存事实再压缩**：`pressure.ratio ≥ compactAtPressure`（默认 0.5）时，插件先把这一轮的流水蒸馏成记忆节点并提交，再调用 `ctx.compaction.compactNow()` 强制压缩；压缩后如果压力只降了不到 2 个点，下一轮不会重复压（避免为一点波动连续烧模型调用）。两步都 fail-open，压缩失败不影响这一轮结束。
 - **自己当压缩后端**：宿主没装 compaction 实现时，PowerDSH 按平台协议自己折叠会话——`compaction/start` → 一条带 `compact-checkpoint` source、`surfaceOp: replace` 的摘要消息 → `compaction/summary` → `compaction/end`。安全规则：**只在工具调用/结果配平为 0 的切点动手**（否则会把工具调用和结果拆开，冷恢复直接崩）、保留尾部、任何失败只追加 `compaction/end{error}` 并放弃。区间选择是纯函数 `pickCompactionRange()`，12 例单测覆盖平衡切点、尾保留、最小规模与失败路径。
 - **发起对话前也会查**：除了轮末，`agent/pre-step` 在**每轮第 1 步进入模型之前**再查一次窗口——所以“上一轮攒满、这一轮开新对话”时是**先压缩再对话**，模型看到的就是压缩后的历史。中间步骤（step>1）不压，避免在自己正踩的那一步下面改写历史。
-- **"我做完了"有正式出口**：`pdsh_project {action:'pause'}` 停掉会话级续推（任务级不受影响），`action:'resume'` 恢复。没有这条出口时，agent 只能靠耗尽 8 轮预算才会停——那是拿轮次当停表。
+- **"我做完了"有正式出口**：`pdsh_project {action:'pause'}` 停掉会话级续推（任务级不受影响），`action:'resume'` 恢复——也可以直接在设置面板用「自动续推对话 / 没有任务时也继续推进」两个开关切，不用记工具名。没有这条出口时，agent 只能靠耗尽 8 轮预算才会停——那是拿轮次当停表。
 - **插话不消耗轮次、也不取消续推**：只有「指令驱动」的轮次才算一轮预算；你自己打字插一句，预算会被清零（人在掌舵时"是不是在空转"这个判据不成立），续推继续。
 - **轮次用完不静默停**：到 `autoContinueMaxRounds`（默认 8）时 dock 会弹一张决策卡——「续推轮次用完（8/8）：继续推进还是现在收尾？」。点「继续推进」= 轮次重置并立刻排一条授权指令；点「现在收尾」= 排一条收尾指令让 agent 蒸馏并关任务。两个按钮都走同一条页面投递路径。
-- **每次续推都等你点头（`continueConsent`，默认开）**：自动续推排出来的指令不再直接投递，而是先在 composer 左侧弹一枚「是否续推？」按钮（「继续推进」/「不续推」）。点「继续推进」= 清掉 `needConsent`，指令照原路投递；点「不续推」= 撤掉这次续推，并给活动任务排一条收尾指令（蒸馏记忆、关闭任务），不让它悬着。同一时刻只摆一张提案、2 分钟过期，`/pdsh/api?action=state` 的 `continue.needConsent` 就是按钮的显示条件；关掉 `continueConsent` 退回旧行为（排出来就投递）。`continue.mode` 还能把某个会话钉在「只收尾、不再续推」上（`close`），再切回 `continue` 会撤掉没投递的收尾指令。
+- **每次续推都等你点头（`continueConsent`，默认开）**：自动续推排出来的指令不再直接投递，而是先在 composer 左侧弹一枚「是否续推？」按钮（「继续推进」/「不续推」）。点「继续推进」= 清掉 `needConsent`，指令照原路投递；点「不续推」= 撤掉这次续推，并给活动任务排一条收尾指令（蒸馏记忆、关闭任务），不让它悬着。同一时刻只摆一张提案；超过 2 分钟还没人投递的提案不再被丢掉，而是转成「续推待确认」（见 `continueQueueMaxAgeMs`：队列落盘，关页面/重启宿主都能接上，默认最多留 24 小时），`/pdsh/api?action=state` 的 `continue.needConsent` 就是按钮的显示条件、`continue.stale` 标出这条是接回来的；关掉 `continueConsent` 退回旧行为（排出来就投递）。`continue.mode` 还能把某个会话钉在「只收尾、不再续推」上（`close`），再切回 `continue` 会撤掉没投递的收尾指令。
 - `client.js` 改动后要刷新页面才轮到新客户端；`host/` 改动不会热重载，必须重启 DSH。
 - 任务分支残留在盘上（冲突后人工处理过、或任务没收尾就退出）时，下次同名任务会**接管**该分支，返回里带 `reusedBranch`；worktree 目录被删掉时收尾会报 `worktree commit failed`，不再当成「没有改动」。
 - **强制压缩需要宿主提供 `ctx.compaction`**。DSH 把它做成可替换槽位（抽象包 `@deepseek-ai/dsh-compaction` + 官方实现 `@deepseek-ai/dsh-compaction-basic`，随 `dsh-base` 发运）。本机 profile 原本把 compaction 组 `isolate: {compaction: true}` 且把行指向已禁用的 `dsh-super-code/compaction`，导致服务既不存在也不可见；修法是把那行改回 `@deepseek-ai/dsh-compaction-basic` 并去掉 isolate，重启后 `/state` 的 `compact.serviceSeen` 会变成 `yes`。服务缺失时插件只做"到线蒸馏"，不会报错。

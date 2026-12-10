@@ -10,9 +10,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
-import { createHandler, createTools, makeDistill, resolveInProject, safeRelativePath, wire } from '../host/surface.js'
+import { auxRoute, createHandler, createTools, makeDistill, resolveInProject, safeRelativePath, wire } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
-import { MEMORY_BRANCH } from '../host/core.js'
+import { MEMORY_BRANCH, readContinueQueue, writeContinueQueue } from '../host/core.js'
 import { cleanupAll, isolateHome, makeRepo, readJsonFile } from './helpers.mjs'
 
 let home
@@ -26,7 +26,7 @@ before(async () => {
 after(cleanupAll)
 
 /** Call one action the way the GUI does. */
-async function call(action, { method = 'GET', body, headers = {}, session, query = {} } = {}) {
+async function call(action, { method = 'GET', body, headers = {}, session, query = {}, handler: custom } = {}) {
   const qs = new URLSearchParams({ action, ...query })
   if (session) qs.set('session', session)
   const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
@@ -43,7 +43,7 @@ async function call(action, { method = 'GET', body, headers = {}, session, query
       captured.text = text ?? ''
     },
   }
-  await handler(req, res)
+  await (custom ?? handler)(req, res)
   captured.json = captured.text ? JSON.parse(captured.text) : undefined
   return captured
 }
@@ -476,6 +476,33 @@ describe('LLM distillation wiring (fake llm, no money spent)', () => {
     const empty = { llm: { stream: streamOf({ type: 'finish', reason: { kind: 'stop' } }) } }
     await assert.rejects(() => makeDistill(empty, exec, {})({ task: { id: 't' } }), /no usable nodes/)
   })
+
+  test('auxProvider/auxModel send the plugin\'s own calls down a separate route', async () => {
+    let seen
+    const spy = async function* (request) {
+      seen = request
+      yield { type: 'text-delta', text: '[{"title":"甲","summary":"乙"}]' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+    const nodes = await makeDistill({ llm: { stream: spy } }, exec, { auxProvider: 'free-hub', auxModel: 'small' })({ task: { id: 't' } })
+    assert.equal(nodes.length, 1)
+    assert.equal(seen.provider, 'free-hub')
+    assert.equal(seen.model, 'small')
+    // 只填一个不算：不能半截生效，那样会拿会话的 provider 配别人的 model
+    const again = await makeDistill({ llm: { stream: spy } }, exec, { auxProvider: 'free-hub' })({ task: { id: 't' } })
+    assert.equal(again.length, 1)
+    assert.equal(seen.provider, 'deepseek')
+    assert.equal(seen.model, 'v4')
+  })
+
+  test('auxRoute only fires when both halves are filled', () => {
+    assert.deepEqual(auxRoute({ auxProvider: 'p', auxModel: 'm' }), { provider: 'p', model: 'm' })
+    assert.deepEqual(auxRoute({ auxProvider: ' p ', auxModel: ' m ' }), { provider: 'p', model: 'm' })
+    assert.equal(auxRoute({ auxProvider: 'p', auxModel: '  ' }), null)
+    assert.equal(auxRoute({ auxModel: 'm' }), null)
+    assert.equal(auxRoute({}), null)
+    assert.equal(auxRoute(undefined), null)
+  })
 })
 // The board used to name the registry default while the write path resolved the
 // session's workspace: two different answers for "which project is this?".
@@ -742,6 +769,51 @@ describe('state follows the session workspace, not the registry default', () => 
     assert.equal(written.injectTokenCap, 1234, 'the write lands in the session project')
     const untouched = await readJsonFile(path.join(other.root, '.pdsh', 'config.json'))
     assert.notEqual(untouched.injectTokenCap, 1234, 'the registry default is untouched')
+  })
+})
+
+describe('continue queue survives a restart (关页面 / 重启宿主接回)', () => {
+  test('a stale directive for the live task comes back as 续推待确认, never silently delivered', async () => {
+    const { root } = await makeRepo({ name: 'resume-queue' })
+    await authorizeProject(root)
+    const started = await call('task.start', { method: 'POST', body: { root, goal: '关页面也要接上', worktree: false } })
+    assert.equal(started.status, 200)
+    const session = 'ses-resume-' + Date.now()
+    const old = Date.now() - 3 * 60 * 1000 // 页面关了 3 分钟：早过了 2 分钟的投递窗口
+    await writeContinueQueue({
+      [session]: {
+        text: '[PowerDSH 自动续推 1/8] 接着做',
+        taskId: started.json.task.id,
+        round: 1,
+        kind: 'continue',
+        needConsent: false,
+        at: old,
+        issuedAt: old,
+      },
+    })
+    // 重启：内存态全空，只有盘上那一条。新建 handler 就等于新起一个宿主。
+    const state = await call('state', { session, query: { root }, handler: createHandler(ctx, {}) })
+    assert.equal(state.status, 200)
+    assert.ok(state.json.continue, '重启后指令必须还在，不能关页面就丢')
+    assert.equal(state.json.continue.text, '[PowerDSH 自动续推 1/8] 接着做')
+    assert.equal(state.json.continue.needConsent, true, '陈旧指令不能偷偷投递，要人点头')
+    assert.equal(state.json.continue.stale, true, '要标出这是接回来的')
+    assert.equal(state.json.queue.fresh, false)
+    const onDisk = await readContinueQueue()
+    assert.equal(onDisk[session].issuedAt, old, '刷新的是 at，最大保留期仍按 issuedAt 算')
+    assert.ok(onDisk[session].at > old, '接回来的一刻就写回盘上，下次重启还认得出')
+  })
+
+  test('a directive whose task is gone is dropped, not delivered', async () => {
+    const { root } = await makeRepo({ name: 'resume-gone' })
+    await authorizeProject(root)
+    const session = 'ses-gone-' + Date.now()
+    const now = Date.now()
+    await writeContinueQueue({
+      [session]: { text: '[PowerDSH 自动续推 2/8] 幽灵任务', taskId: 'task-999', round: 2, kind: 'continue', at: now, issuedAt: now },
+    })
+    const state = await call('state', { session, query: { root }, handler: createHandler(ctx, {}) })
+    assert.equal(state.json.continue, null, '任务已经没了，指令不能对着空气投递')
   })
 })
 

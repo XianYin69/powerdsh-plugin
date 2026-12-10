@@ -4,12 +4,13 @@
  * The live path (a `session/event` → timer → queue) stays impure; everything
  * that decides *whether* and *what* is a pure function, tested here.
  */
-import { after, describe, test } from 'node:test'
+import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
   continueBudget,
   continueDecision,
+  continueQueueVerdict,
   continuationDirective,
   detectPromise,
   detectQuestion,
@@ -18,9 +19,10 @@ import {
   reflectOnTurn,
   reflectReasonLabel,
 } from '../host/surface.js'
-import { DEFAULT_CONFIG } from '../host/core.js'
-import { cleanupAll } from './helpers.mjs'
+import { DEFAULT_CONFIG, continueQueuePath, readContinueQueue, writeContinueQueue } from '../host/core.js'
+import { cleanupAll, isolateHome } from './helpers.mjs'
 
+before(isolateHome)
 after(cleanupAll)
 
 const task = { id: 'task-007', goal: '接入支付回调', branch: 'PowerDSH-task-007' }
@@ -383,3 +385,70 @@ describe('reflectionDirective (反思续推说什么)', () => {
     assert.match(hot, /上下文压力：83%/)
   })
 })
+
+describe('continueQueueVerdict (关页面/重启之后还算不算数)', () => {
+  const entry = (over) => ({ text: '继续', taskId: 'task-007', round: 1, at: 1000, issuedAt: 1000, kind: 'continue', ...over })
+
+  test('fresh inside the TTL, stale past it', () => {
+    assert.equal(continueQueueVerdict(entry(), 1000 + 60_000), 'fresh')
+    assert.equal(continueQueueVerdict(entry(), 1000 + 120_000), 'stale')
+    assert.equal(continueQueueVerdict(entry(), 1000 + 3_600_000), 'stale')
+  })
+
+  test('max age counts from the first queueing, not from the last nudge', () => {
+    // 陈旧条目在 /state 里会被刷新 at（投递时钟），首次入队时间不动：不能因为
+    // 这根时钟被拨过就一直留着它。
+    const refreshed = entry({ at: 9_999_999, issuedAt: 1000 })
+    assert.equal(continueQueueVerdict(refreshed, 9_999_999 + 60_000), 'fresh')
+    assert.equal(continueQueueVerdict(refreshed, 1000 + 24 * 60 * 60 * 1000), 'expired')
+  })
+
+  test('falls back to at when issuedAt is missing (the in-memory shape)', () => {
+    const legacy = { text: '继续', at: 5000 }
+    assert.equal(continueQueueVerdict(legacy, 5100), 'fresh')
+    assert.equal(continueQueueVerdict(legacy, 5000 + 24 * 60 * 60 * 1000), 'expired')
+  })
+
+  test('garbage is gone or expired, never fresh', () => {
+    assert.equal(continueQueueVerdict(null), 'gone')
+    assert.equal(continueQueueVerdict({}), 'expired')
+    assert.equal(continueQueueVerdict({ at: 'nope' }), 'expired')
+  })
+})
+
+describe('continue queue on disk (关页面/重启不丢)', () => {
+  test('readContinueQueue returns what writeContinueQueue wrote', async () => {
+    const written = await writeContinueQueue({
+      s1: { text: '接着做', taskId: 'task-007', round: 2, at: 111, issuedAt: 111, kind: 'continue', needConsent: true },
+    })
+    assert.equal(written.s1.needConsent, true)
+    const back = await readContinueQueue()
+    assert.equal(back.s1.text, '接着做')
+    assert.equal(back.s1.taskId, 'task-007')
+    assert.equal(back.s1.needConsent, true)
+  })
+
+  test('caps the file at the newest 200 sessions', async () => {
+    const many = {}
+    for (let i = 0; i < 205; i += 1) many[`cap-${i}`] = { text: `t${i}`, taskId: '__session__', at: i, issuedAt: i }
+    const capped = await writeContinueQueue(many)
+    assert.equal(Object.keys(capped).length, 200)
+    assert.equal(capped['cap-4'], undefined)
+    assert.ok(capped['cap-204'])
+    assert.equal(Object.keys(await readContinueQueue()).length, 200)
+  })
+
+  test('writes <DSH_HOME>/powerdsh/continue-queue.json', async () => {
+    await writeContinueQueue({ s9: { text: 'x', at: 1, issuedAt: 1 } })
+    assert.match(continueQueuePath(), /continue-queue\.json$/)
+    const fs = await import('node:fs/promises')
+    assert.ok(await fs.stat(continueQueuePath()))
+  })
+
+  test('a missing file is an empty queue, not a crash', async () => {
+    const fs = await import('node:fs/promises')
+    await fs.rm(continueQueuePath(), { force: true })
+    assert.deepEqual(await readContinueQueue(), {})
+  })
+})
+

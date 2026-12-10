@@ -92,7 +92,7 @@ check(
   'README 工具表 = 实际注册的工具',
   `README ${documentedTools.length} / 注册 ${registered.length}`,
 )
-check(registered.length === 9, '工具数量为 9', String(registered.length))
+check(registered.length === 11, '工具数量为 11', String(registered.length))
 
 const handlerSource = surface.createHandler({}, {}).toString()
 const actions = [...handlerSource.matchAll(/case '([a-z.]+)':/g)].map((match) => match[1])
@@ -107,6 +107,8 @@ check(benchScript, 'scripts/bench.mjs 存在')
 check(/npm run bench/.test(README), 'README 提到 npm run bench')
 
 const normalize = (raw) => {
+  // 「（空）」是空字符串默认值的写法：config.save 认字符串，配置表也要能写出来。
+  if (raw === '（空）') return ''
   if (raw === 'true') return true
   if (raw === 'false') return false
   if (/^\d+MB$/i.test(raw)) return parseInt(raw, 10) * 1024 * 1024

@@ -44,6 +44,9 @@ export const DEFAULT_CONFIG = {
   // 续推先问用户：自动续推排出来的指令先在队列里等用户点头（needConsent），
   // 用户同意才投递。关掉就退回旧行为——排出来就照原路投递，不等确认。
   continueConsent: true,
+  // 排队等页面投递的续推指令最长留多久（毫秒）。超过 TTL（2 分钟）没人投递的
+  // 指令不再静默丢弃，而是转成「续推待确认」；超过这条上限才真的丢掉。
+  continueQueueMaxAgeMs: 24 * 60 * 60 * 1000,
   // 反思：一轮结束时如果发现"没把用户的事办完"（结尾在抛疑问／这一轮异常结束），
   // 就不许停下——强制续推，并把**这一轮**的流水当场蒸馏成记忆节点。
   // 决策卡（ask_user_question / computer_ask）是等我拍板，不是"抛疑问"：照旧暂停，只蒸馏。
@@ -60,6 +63,10 @@ export const DEFAULT_CONFIG = {
   // 「只给了建议/待办却一件没做」也判成没办完。已经动过手的轮次里出现
   // 「下一步」是回顾，不算承诺——判据见 detectPromise()。
   reflectPromise: true,
+  // 机器判据：每轮结束跑项目自己的自检命令（例如 npm test）。红了就是"没办完"，
+  // 带着失败尾巴强制续推；绿了不拦。默认空 = 关（不做任何自检）。
+  qualityCommand: '',
+  qualityTimeoutMs: 300000,
   // Record each finished turn of the dialogue into the task journal: the raw
   // material distillation works from. Deleted together with the journal when
   // the task closes, so it never outlives the session that produced it.
@@ -71,6 +78,12 @@ export const DEFAULT_CONFIG = {
   // off unless the user turns it on.
   distillWithLlm: false,
   distillMaxNodes: 4,
+  // 插件自己发起的那几次模型调用（反思蒸馏 / 到线蒸馏 / 压缩摘要）单独走哪条路由。
+  // 它们只做抽取和摘要，跟会话主体共用同一个贵模型是浪费：填了 provider + model
+  // 就走这条（例如挂在 profile 上的免费模型 hub），留空保持旧行为——跟着当前会话
+  // 自己的 requestContext。两个都填才生效。
+  auxProvider: '',
+  auxModel: '',
   // 上下文压力到这条线就强制压缩（0 或 1 表示关掉）；压缩前先蒸馏流水，免得知
   // 识随被折叠的历史一起消失。0.5 = 一半窗口。
   compactAtPressure: 0.5,
@@ -209,6 +222,32 @@ export async function rememberSessionRoot(sessionId, root, source) {
   const capped = keys.length > 200 ? Object.fromEntries(keys.slice(-200).map((key) => [key, next[key]])) : next
   await writeJson(sessionRootsPath(), { sessions: capped })
   return capped[sessionId]
+}
+
+/**
+ * Undelivered continuation directives, remembered on disk.
+ *
+ * The queue lives in memory so an open page can pick a directive up, but it used
+ * to die with the process: closing the page past the TTL dropped it, and a host
+ * restart lost every one. Same shape as session-roots.json — a capped map keyed
+ * by session id.
+ */
+export function continueQueuePath() {
+  return path.join(dshHome(), 'powerdsh', 'continue-queue.json')
+}
+
+export async function readContinueQueue() {
+  const raw = await readJson(continueQueuePath(), { sessions: {} })
+  return raw && typeof raw.sessions === 'object' && raw.sessions ? raw.sessions : {}
+}
+
+/** Newest 200 win: an undelivered directive is only useful for a while anyway. */
+export async function writeContinueQueue(sessions) {
+  const entries = Object.entries(sessions ?? {}).filter(([id, entry]) => Boolean(id) && entry && typeof entry === 'object')
+  const capped = entries.length > 200 ? entries.slice(-200) : entries
+  const next = Object.fromEntries(capped)
+  await writeJson(continueQueuePath(), { sessions: next })
+  return next
 }
 
 export function registryPath() {

@@ -6,7 +6,7 @@
 import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { eventDelta, performCompaction, pickCompactionRange, rangeText } from '../host/compaction.js'
+import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange, rangeText } from '../host/compaction.js'
 import { cleanupAll } from './helpers.mjs'
 
 after(cleanupAll)
@@ -241,6 +241,62 @@ describe('performCompaction (the four-event protocol)', () => {
     assert.equal((await performCompaction({})).reason, 'no-session')
     assert.equal((await performCompaction({ session: fakeSession([]) })).reason, 'no-summarizer')
   })
+
+  test('mechanicalFirst folds with the deterministic extract and calls no model', async () => {
+    const session = fakeSession(manyEvents())
+    let calls = 0
+    const result = await performCompaction({
+      session,
+      summarize: async () => {
+        calls += 1
+        return '模型摘要'
+      },
+      fallback: ({ text }) => mechanicalCompactionSummary(text),
+      mechanicalFirst: true,
+      provider: 'deepseek',
+      model: 'v4',
+      retainTail: 3,
+      minNodes: 4,
+      turn: 1,
+    })
+    assert.equal(result.ok, true)
+    assert.equal(calls, 0, 'the fold must not spend a model call')
+    assert.equal(result.summaryKind, 'mechanical')
+    const summary = session.log[1]
+    assert.match(summary.data.summary[0].text, /机械摘要/)
+    assert.equal(summary.data.provider, 'local', 'provenance must not claim the session route')
+    assert.equal(summary.data.model, 'extractive')
+  })
+
+  test('a mechanical fold needs only the extract, never a summariser', async () => {
+    const session = fakeSession(manyEvents())
+    const ok = await performCompaction({
+      session,
+      fallback: ({ text }) => mechanicalCompactionSummary(text),
+      mechanicalFirst: true,
+      retainTail: 3,
+      minNodes: 4,
+    })
+    assert.equal(ok.ok, true)
+    // 机械摘要也缺时仍然明确报 no-summarizer，而不是静默不压
+    const bare = await performCompaction({ session: fakeSession(manyEvents()), mechanicalFirst: true, retainTail: 3, minNodes: 4 })
+    assert.equal(bare.reason, 'no-summarizer')
+  })
+
+  test('an empty mechanical extract fails loudly instead of writing an empty checkpoint', async () => {
+    const session = fakeSession(manyEvents())
+    const result = await performCompaction({
+      session,
+      fallback: () => '',
+      mechanicalFirst: true,
+      retainTail: 3,
+      minNodes: 4,
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'failed')
+    assert.deepEqual(session.log.map((entry) => entry.type), ['compaction/start', 'compaction/end'])
+    assert.match(session.log[1].data.error, /mechanical summary was empty/)
+  })
   test('outside a turn the log records turn: null, so the session stays loadable', async () => {
     const session = fakeSession(manyEvents())
     const result = await performCompaction({
@@ -257,5 +313,52 @@ describe('performCompaction (the four-event protocol)', () => {
     // the open turn), which is exactly how a real session was lost.
     assert.equal(session.log[0].data.turn, null)
     assert.equal(session.log[3].data.turn, null)
+  })
+})
+
+describe('mechanicalCompactionSummary (deterministic, no model)', () => {
+  // 命令只在围栏块 / `$ ` 行里认，所以 fixture 里要真给一个围栏块
+  const range = [
+    '用户：把登录接口的失败路径补上测试。顺便看下超时。',
+    '助手：改了 test/login.test.mjs，然后：',
+    '```',
+    '$ npm test',
+    '```',
+    '报错 TypeError: x is not a function。',
+    '用户：决定先修超时，改用 AbortController。',
+  ].join('\n')
+
+  test('extracts the user asks and the action facts', () => {
+    const summary = mechanicalCompactionSummary(range)
+    assert.match(summary, /机械摘要/)
+    assert.match(summary, /## 用户提过/)
+    assert.match(summary, /把登录接口的失败路径补上测试。/)
+    assert.match(summary, /文件 test\/login\.test\.mjs/)
+    assert.match(summary, /命令 npm test/)
+    assert.match(summary, /错误 .*TypeError/)
+    assert.match(summary, /结论 .*改用 AbortController/)
+  })
+
+  test('keeps both ends of a long range', () => {
+    const long = ['用户：开头那句', ...Array.from({ length: 200 }, (_, i) => `助手：中段 ${i} ${'x'.repeat(80)}`), '用户：结尾那句'].join('\n')
+    const summary = mechanicalCompactionSummary(long, { maxChars: 4000 })
+    assert.match(summary, /## 区间开头（原文）/)
+    assert.match(summary, /## 区间结尾（原文）/)
+    assert.match(summary, /开头那句/)
+    assert.match(summary, /结尾那句/)
+  })
+
+  test('caps the result with the facts first', () => {
+    const long = ['用户：开头那句', ...Array.from({ length: 200 }, (_, i) => `助手：中段 ${i} ${'x'.repeat(80)}`), '用户：结尾那句'].join('\n')
+    const summary = mechanicalCompactionSummary(long, { maxChars: 500 })
+    assert.ok(summary.length <= 520, `capped, got ${summary.length}`)
+    const asked = summary.indexOf('## 用户提过')
+    const tail = summary.indexOf('## 区间结尾（原文）')
+    assert.ok(asked >= 0 && tail > asked, 'the facts and asks survive the cut first')
+  })
+
+  test('empty input returns empty, so the caller can treat it as a failure', () => {
+    assert.equal(mechanicalCompactionSummary(''), '')
+    assert.equal(mechanicalCompactionSummary(null), '')
   })
 })

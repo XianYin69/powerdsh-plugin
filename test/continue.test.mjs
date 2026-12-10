@@ -13,6 +13,7 @@ import {
   continuationDirective,
   detectPromise,
   detectQuestion,
+  proposalConsent,
   reflectionDirective,
   reflectOnTurn,
   reflectReasonLabel,
@@ -157,6 +158,26 @@ describe('continueDecision: pausing for the human', () => {
     const decision = continueDecision({ activeTask: task, config: DEFAULT_CONFIG, reason: 'completed', rounds: 4, askedUser: false })
     assert.equal(decision.queue, true)
     assert.equal(decision.why, 'round-5', 'rounds counts what is already burned')
+  })
+})
+
+describe('proposalConsent (every auto-continue waits for the user)', () => {
+  test('on by default, and the finish route never asks again', () => {
+    assert.equal(proposalConsent({ config: DEFAULT_CONFIG }), true)
+    assert.equal(proposalConsent({ config: DEFAULT_CONFIG, kind: 'continue' }), true)
+    // The user already picked the finish route by declining / turning it off.
+    assert.equal(proposalConsent({ config: DEFAULT_CONFIG, kind: 'close' }), false)
+  })
+
+  test('the per-project switch restores the old fire-and-forget behaviour', () => {
+    const config = { ...DEFAULT_CONFIG, continueConsent: false }
+    assert.equal(proposalConsent({ config }), false)
+    // ...and an explicit true still asks
+    assert.equal(proposalConsent({ config: { ...config, continueConsent: true } }), true)
+  })
+
+  test('the default config asks: the button is the opt-out, not the opt-in', () => {
+    assert.equal(DEFAULT_CONFIG.continueConsent, true)
   })
 })
 

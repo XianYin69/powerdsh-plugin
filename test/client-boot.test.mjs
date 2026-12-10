@@ -131,10 +131,11 @@ describe('client module boot', () => {
     assert.deepEqual(key(byName('sidebar.right.pane.tab')[0]), 'powerdsh')
     assert.deepEqual(key(byName('sidebar.right.pane.tab.title')[0]), 'powerdsh')
 
-    const toggle = byName('conversation.input.left')
-    assert.equal(toggle.length, 1)
-    assert.equal(key(toggle[0]), 'powerdsh-toggle')
-    assert.equal(toggle[0].order, 20)
+    // Two entries live in the left slot: the on/off toggle, and the
+    // "是否续推？" consent button (registered but silent until a proposal waits).
+    const left = byName('conversation.input.left')
+    assert.deepEqual(left.map(key).sort(), ['powerdsh-continue-mode', 'powerdsh-toggle'])
+    assert.deepEqual(left.map((entry) => entry.order).sort(), [20, 21])
 
     const dock = byName('conversation.composer.dock')
     assert.deepEqual(dock.map(key).sort(), ['powerdsh-continue', 'powerdsh-status'])
@@ -299,6 +300,37 @@ describe('localization (flat dictionaries only)', () => {
       assert.match(zh[key], /\{\w+\}/, `zh["${key}"] needs a {placeholder}`)
       assert.match(en[key], /\{\w+\}/, `en["${key}"] needs a {placeholder}`)
     }
+  })
+})
+
+describe('pdshInjectView (the dock must show what compression saved)', () => {
+  const { sandbox } = boot()
+  const view = sandbox.pdshInjectView
+
+  test('is exported at module scope for exactly this test', () => {
+    assert.equal(typeof view, 'function')
+  })
+
+  test('nothing measured yet -> nothing drawn', () => {
+    assert.equal(view(null), null)
+    assert.equal(view({ compress: { savedChars: 0, ratio: 1 }, sections: [], drift: null }), null)
+  })
+
+  test('reports saved chars, percent, section tokens and drift', () => {
+    const out = view({
+      compress: { inputChars: 1526, outputChars: 1291, savedChars: 235, ratio: 0.846 },
+      sections: [{ tokens: 107 }, { tokens: 234 }, { tokens: 824 }],
+      drift: true,
+    })
+    assert.equal(out.saved, 235)
+    assert.equal(out.percent, 15)
+    assert.equal(out.tokens, 1165)
+    assert.equal(out.drift, true)
+  })
+
+  test('a stable prefix is reported as false, not as missing', () => {
+    assert.equal(view({ compress: { savedChars: 5, ratio: 0.9 }, sections: [], drift: false }).drift, false)
+    assert.equal(view({ compress: { savedChars: 0, ratio: 1 }, sections: [] }), null, 'no saving and no drift -> nothing to draw')
   })
 })
 

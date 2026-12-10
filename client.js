@@ -264,6 +264,23 @@ function pdshContinueLabel(state) {
 }
 
 /**
+ * Dock-facing summary of /state.inject: what the deterministic pass saved and
+ * whether the cached prefix drifted. Exported at module scope for the test.
+ */
+function pdshInjectView(inject) {
+  if (!inject || typeof inject !== 'object') return null
+  var compress = inject.compress || {}
+  var saved = Number(compress.savedChars) || 0
+  var ratio = typeof compress.ratio === 'number' ? compress.ratio : 1
+  var sections = Array.isArray(inject.sections) ? inject.sections : []
+  var tokens = 0
+  for (var i = 0; i < sections.length; i += 1) tokens += Number(sections[i] && sections[i].tokens) || 0
+  var drift = inject.drift === true ? true : inject.drift === false ? false : null
+  if (!saved && drift === null) return null
+  return { saved: saved, percent: saved ? Math.max(0, Math.round((1 - ratio) * 100)) : 0, tokens: tokens, drift: drift }
+}
+
+/**
  * "Your answer, visualized": a `pdsh` fenced block in a reply becomes a card.
  *
  * The Chat flow wraps every fence in the `conversation.chat.markdown.fence` hoc
@@ -330,6 +347,12 @@ window.__ModuleLoader__.load({
       'toggle.on': 'PowerDSH 已开',
       'toggle.off': 'PowerDSH 已关',
       'toggle.hint': '开关本项目记忆的检索注入与每轮快照',
+      'continue.ask': '是否续推？',
+      'continue.accept': '继续推进',
+      'continue.decline': '不续推',
+      'continue.pending': '续推待确认',
+      'continue.hint': '这一轮续推等你点头：「继续推进」接着跑，「不续推」撤掉这次续推并让任务走结束路线（蒸馏记忆并关闭任务）',
+      'continue.failed': '提交续推决定失败',
       'board.title': '记忆看板',
       'board.search': '检索记忆…',
       'board.empty': '还没有记忆节点。跑完一个任务后会自动生成。',
@@ -371,7 +394,7 @@ window.__ModuleLoader__.load({
       'settings.distill': '收尾时用模型蒸馏记忆（花钱）',
       'settings.distillHint': '默认关闭：只有收尾时没给节点才触发，每次任务多一次模型调用；失败会回落到一条自动节点，不影响收尾。',
       'settings.compact': '上下文到 50% 强制压缩',
-      'settings.compactHint': '默认开启：压力 ≥50% 时——轮次结束、以及每轮第 1 步进入模型之前——先把流水蒸馏成节点，再强制压缩上下文；压缩本身也会用一次模型调用。',
+      'settings.compactHint': '默认开启：压力 ≥50% 时——轮次结束、以及每轮第 1 步进入模型之前——先把流水蒸馏成节点，再强制压缩上下文；压缩摘要默认由确定性规则抽出（不调模型）。',
       'settings.cap': '注入上限（tokens）',
       'settings.reflect': '反思：没办完就续推并蒸馏',
       'settings.reflectHint': '一轮以疑问收尾或异常结束时强制续推（决策卡仍停下等你），并把这一轮蒸馏成记忆节点。',
@@ -414,12 +437,23 @@ window.__ModuleLoader__.load({
       'dock.pendingCompact': '到线待压（下一轮先压）',
       'dock.notLoaded': '会话未载入',
       'dock.compactFailed': '压缩失败',
+      'dock.injectSaved': '省了 {n} 字（{p}%）',
+      'dock.injectDrift': '前缀漂移',
+      'dock.injectStable': '前缀稳定',
+      'dock.injectDriftTitle': '记忆段字节与上一轮不同：上游缓存会从这里断开',
+      'dock.injectStableTitle': '记忆段与上一轮逐字节相同：稳定前缀能命中缓存',
     }
     var en = {
       'tab.title': 'PowerDSH memory',
       'toggle.on': 'PowerDSH on',
       'toggle.off': 'PowerDSH off',
       'toggle.hint': 'Toggle memory retrieval and turn snapshots for this project',
+      'continue.ask': 'Continue?',
+      'continue.accept': 'Continue',
+      'continue.decline': 'No continue',
+      'continue.pending': 'continuation awaiting consent',
+      'continue.hint': 'This continuation waits for you: "Continue" runs it, "No continue" drops it and sends the task down the finish path (distil memory and close the task)',
+      'continue.failed': 'Could not submit the continuation decision',
       'board.title': 'Memory board',
       'board.search': 'Search memory…',
       'board.empty': 'No memory nodes yet. They appear after a task finishes.',
@@ -461,7 +495,7 @@ window.__ModuleLoader__.load({
       'settings.distill': 'Distill memory with the model (costs money)',
       'settings.distillHint': 'Off by default: runs only when a closing task brings no nodes, and costs one extra model call per task. A failure falls back to one automatic node and never blocks closing.',
       'settings.compact': 'Force compaction at 50% context',
-      'settings.compactHint': 'On by default: at ≥50% pressure — at turn end and before step 1 of a turn — the journal is distilled into nodes first, then context compaction is forced. Compaction itself costs a model call.',
+      'settings.compactHint': 'On by default: at ≥50% pressure — at turn end and before step 1 of a turn — the journal is distilled into nodes first, then context compaction is forced. The summary itself is extracted deterministically, with no model call.',
       'settings.cap': 'Injection cap (tokens)',
       'settings.reflect': 'Reflect: continue and distil an unfinished turn',
       'settings.reflectHint': 'When a turn ends on a question or an error, keep going instead of waiting (decision cards still stop), and distil that turn into a memory node.',
@@ -504,6 +538,11 @@ window.__ModuleLoader__.load({
       'dock.pendingCompact': 'at the line — compacts before the next turn',
       'dock.notLoaded': 'conversation not loaded',
       'dock.compactFailed': 'compaction failed',
+      'dock.injectSaved': 'saved {n} chars ({p}%)',
+      'dock.injectDrift': 'prefix drifted',
+      'dock.injectStable': 'prefix stable',
+      'dock.injectDriftTitle': 'the memory section differs from the last assembly: the provider cache breaks here',
+      'dock.injectStableTitle': 'the memory section is byte-identical to the last assembly, so the stable prefix can hit the cache',
     }
 
     /**
@@ -556,6 +595,28 @@ window.__ModuleLoader__.load({
       if (!p) return '—'
       var parts = String(p).split(/[\\/]+/).filter(Boolean)
       return parts.length ? parts[parts.length - 1] : p
+    }
+
+    // Shared "the continuation state moved" signal. The consent prompt and
+    // the delivery runner live in this same module: once the user has
+    // answered, the runner looks again at once instead of waiting a tick.
+    var continueWatchers = []
+    function notifyContinueChanged() {
+      var list = continueWatchers.slice()
+      for (var i = 0; i < list.length; i += 1) {
+        try {
+          list[i]()
+        } catch (error) {
+          /* one broken watcher must not silence the others */
+        }
+      }
+    }
+    function watchContinueChanged(fn) {
+      continueWatchers.push(fn)
+      return function () {
+        var index = continueWatchers.indexOf(fn)
+        if (index >= 0) continueWatchers.splice(index, 1)
+      }
     }
 
     // --------------------------------------------------------------- elements
@@ -830,6 +891,122 @@ window.__ModuleLoader__.load({
             },
             h(BoardIcon, { size: 14 }),
             on ? t('toggle.on') : t('toggle.off'),
+          )
+        }
+
+        // ------------------------------------------------- continuation consent
+        // 「是否续推？」：每一轮续推都要用户点头。没有待确认时这个组件什么都不
+        // 渲染（不占输入框的地方）；用户点完立刻通知投递器，不用等下一轮轮询。
+        function ContinueIcon(props) {
+          var size = props && props.size ? props.size : 14
+          return h(
+            'svg',
+            {
+              viewBox: '0 0 24 24',
+              width: size,
+              height: size,
+              'aria-hidden': true,
+              fill: 'none',
+              stroke: 'currentColor',
+              'stroke-width': 1.7,
+              'stroke-linecap': 'round',
+              style: { display: 'block', flex: 'none' },
+            },
+            h('path', { d: 'M20 12a8 8 0 1 1-2.34-5.66' }),
+            h('path', { d: 'M20 4v4h-4' }),
+          )
+        }
+
+        function ContinueConsentButton(props) {
+          var sessionId = props && props.sessionId
+          var dataState = React.useState(null)
+          var data = dataState[0]
+          var setData = dataState[1]
+          var rootState = React.useState(null)
+          var root = rootState[0]
+          var setRoot = rootState[1]
+          var busyState = React.useState(false)
+          var busy = busyState[0]
+          var setBusy = busyState[1]
+          var errorState = React.useState('')
+          var error = errorState[0]
+          var setError = errorState[1]
+
+          var load = React.useCallback(
+            function () {
+              if (!sessionId) return
+              apiGet('state', { session: sessionId })
+                .then(function (payload) {
+                  if (!payload) return
+                  setData(payload)
+                  // 「不续推」要靠 root 找到活动任务，宿主才会排收尾指令。
+                  setRoot((payload.status && payload.status.root) || (payload.scope && payload.scope.root) || null)
+                })
+                .catch(function () {})
+            },
+            [sessionId],
+          )
+          React.useEffect(function () {
+            load()
+            // 轮询只是兜底：用户点完会走共享通知，立刻刷新。
+            var timer = setInterval(load, 2000)
+            return function () {
+              clearInterval(timer)
+            }
+          }, [load])
+
+          function decide(decision) {
+            if (!sessionId || busy) return
+            setBusy(true)
+            setError('')
+            var body = { session: sessionId, decision: decision }
+            // 「不续推」时宿主要靠 root 找活动任务来排收尾指令；拿不到也照样发。
+            if (root) body.root = root
+            apiPost('continue.consent', body)
+              .then(function (payload) {
+                if (payload && payload.ok === false) {
+                  setError(String(payload.error || payload.reason || t('continue.failed')))
+                  return
+                }
+                // 宿主已记录这次决定：刷新状态，并叫醒投递器。
+                notifyContinueChanged()
+                load()
+              })
+              .catch(function (err) {
+                setError(String((err && err.message) || t('continue.failed')))
+              })
+              .then(function () {
+                setBusy(false)
+              })
+          }
+
+          var pending = data && data.continue ? data.continue : null
+          var needConsent = Boolean(pending && pending.needConsent === true)
+          // 没待确认就彻底不占地方。
+          if (!needConsent) return null
+          return h(
+            'div',
+            {
+              'aria-label': t('continue.pending'),
+              title: t('continue.pending') + ' · ' + t('continue.hint'),
+              style: {
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                height: 26,
+                fontSize: 12,
+                color: C.sub,
+              },
+            },
+            h(ContinueIcon, { size: 14 }),
+            h('span', { style: { color: C.text, whiteSpace: 'nowrap' } }, t('continue.ask')),
+            button(t('continue.accept'), function () {
+              decide('accept')
+            }, { primary: true, disabled: busy }),
+            button(t('continue.decline'), function () {
+              decide('decline')
+            }, { disabled: busy }),
+            error ? h('span', { style: { color: '#c0392b', fontSize: 11, whiteSpace: 'nowrap' } }, error) : null,
           )
         }
 
@@ -1351,6 +1528,7 @@ window.__ModuleLoader__.load({
           var git = status.git || {}
           var dirty = (git.dirty || []).length
           var pressure = data && data.pressure
+          var injectView = pdshInjectView(data && data.inject)
           var cont = pdshContinueState({ auto: data && data.auto, continue: data && data.continue, activeTask: active })
           var labelSpec = pdshContinueLabel(cont)
           var contLabel = t(labelSpec.key, labelSpec.params)
@@ -1388,6 +1566,24 @@ window.__ModuleLoader__.load({
               : null,
             lastCompacted && lastCompacted.ok === false
               ? h('span', { title: String(lastCompacted.error || lastCompacted.reason || '') }, '· ' + t('dock.compactFailed'))
+              : null,
+            // 注入压缩与前缀缓存：省了多少、前缀漂没漂，就地看，不靠猜。
+            injectView && injectView.saved
+              ? h(
+                  'span',
+                  { title: (data.inject.compress.inputChars + ' → ' + data.inject.compress.outputChars) + ' chars · ' + injectView.tokens + ' tokens' },
+                  '· ' + t('dock.injectSaved', { n: injectView.saved, p: injectView.percent }),
+                )
+              : null,
+            injectView && injectView.drift !== null
+              ? h(
+                  'span',
+                  {
+                    title: t(injectView.drift ? 'dock.injectDriftTitle' : 'dock.injectStableTitle'),
+                    style: injectView.drift ? { color: '#d68910' } : null,
+                  },
+                  '· ' + t(injectView.drift ? 'dock.injectDrift' : 'dock.injectStable'),
+                )
               : null,
             // Compaction is not a background timer: it runs at a turn boundary. Say
             // so instead of leaving a full window looking ignored.
@@ -1551,11 +1747,20 @@ window.__ModuleLoader__.load({
             if (!sessionId) return undefined
             var disposed = false
             var inflight = false
+            var again = false
             function release() {
               inflight = false
+              if (again) {
+                again = false
+                setTimeout(check, 0)
+              }
             }
-            var timer = setInterval(function () {
-              if (disposed || inflight) return
+            function check() {
+              if (disposed) return
+              if (inflight) {
+                again = true
+                return
+              }
               if (busyRef.current) return // user is editing: wait, do not steal the draft
               inflight = true
               apiGet('state', { session: sessionId })
@@ -1563,6 +1768,8 @@ window.__ModuleLoader__.load({
                   if (disposed) return release()
                   var next = payload && payload.continue
                   if (!next || !next.text) return release()
+                  // 用户拍板优先：这轮续推在等确认时，一个字都不能写进输入框。
+                  if (next.needConsent === true) return release()
                   if (busyRef.current) return release() // typed while the fetch was in flight
                   var canDraft = actions && typeof actions.setDraft === 'function'
                   var canSubmit = actions && typeof actions.submit === 'function'
@@ -1597,10 +1804,15 @@ window.__ModuleLoader__.load({
                   }, 150)
                 })
                 .catch(release)
-            }, 3000)
+            }
+            var timer = setInterval(check, 3000)
+            // 同意框和投递器在同一个模块里：用户答完立刻再查一次，不用等 3 秒。
+            var unwatch = watchContinueChanged(check)
+            check()
             return function () {
               disposed = true
               clearInterval(timer)
+              unwatch()
             }
           }, [sessionId, actions])
           return null
@@ -1768,6 +1980,13 @@ window.__ModuleLoader__.load({
           return ctx.slots.register(
             { name: 'conversation.input.left', id: 'powerdsh-toggle', order: 20, locale: NS },
             ToggleButton,
+          )
+        })
+
+        ctx.slots.inject('conversation.input.left', function () {
+          return ctx.slots.register(
+            { name: 'conversation.input.left', id: 'powerdsh-continue-mode', order: 21, locale: NS },
+            ContinueConsentButton,
           )
         })
 

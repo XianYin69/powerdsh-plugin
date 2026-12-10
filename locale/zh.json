@@ -7,7 +7,12 @@
   "dock": {
     "noProject": "未绑定项目",
     "active": "任务进行中",
-    "idle": "空闲"
+    "idle": "空闲",
+    "injectSaved": "省了 {n} 字（{p}%）",
+    "injectDrift": "前缀漂移",
+    "injectStable": "前缀稳定",
+    "injectDriftTitle": "记忆段字节与上一轮不同：上游缓存会从这里断开",
+    "injectStableTitle": "记忆段与上一轮逐字节相同：稳定前缀能命中缓存"
   },
   "board": {
     "title": "记忆看板",
@@ -38,5 +43,13 @@
     "reflectHint": "一轮以疑问收尾或异常结束时强制续推（决策卡仍停下等你），并把这一轮蒸馏成记忆节点。",
     "ok": "已授权",
     "refused": "被拒绝"
+  },
+  "continue": {
+    "ask": "是否续推？",
+    "accept": "继续推进",
+    "decline": "不续推",
+    "pending": "续推待确认",
+    "hint": "这一轮续推等你点头：「继续推进」接着跑，「不续推」撤掉这次续推并让任务走结束路线（蒸馏记忆并关闭任务）",
+    "failed": "提交续推决定失败"
   }
 }

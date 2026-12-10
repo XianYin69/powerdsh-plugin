@@ -8,7 +8,7 @@ import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { shouldCompact } from '../host/surface.js'
-import { appendJournal, distillJournalNow, loadIndex } from '../host/memory.js'
+import { appendJournal, distillJournalNow, distillTurnNow, loadIndex } from '../host/memory.js'
 import { journalDir, MEMORY_BRANCH } from '../host/core.js'
 import { authorizeProject } from '../host/project.js'
 import { branchTip, cleanupAll, isolateHome, listFiles, makeRepo, read } from './helpers.mjs'
@@ -96,4 +96,101 @@ describe('distillJournalNow (save the facts before the history is folded)', () =
     assert.match(report.warnings.join('\n'), /mid-task distill failed: model unavailable/)
     assert.deepEqual(await loadIndex(root), [])
   })
+
+  test('mechanicalFirst distils the journal without a model call', async () => {
+    const { root } = await makeRepo({ name: 'compact-mechanical' })
+    await authorizeProject(root)
+    await appendJournal(root, 'task-001', [
+      '### 第 1 轮 · 2026-12-07T00:00:00.000Z · completed',
+      '',
+      '**用户**：',
+      '',
+      '把登录接口的失败路径补上测试',
+      '',
+      '**助手**：',
+      '',
+      '改了 test/login.test.mjs',
+      '',
+      '报错 TypeError: x is not a function。',
+      '',
+    ].join('\n'))
+    let calls = 0
+    const report = await distillJournalNow(root, { id: 'task-001', goal: '验收' }, async () => {
+      calls += 1
+      return [{ title: '模型节点', summary: 'x', tags: ['压缩'] }]
+    }, { mechanicalFirst: true })
+    assert.equal(report.ok, true)
+    assert.equal(calls, 0, 'the journal carried facts, so no model call')
+    assert.equal(report.mechanical, true)
+    assert.equal(report.nodes.length, 1)
+    const index = await loadIndex(root)
+    assert.match(index[0].title, /中途蒸馏：第 1 轮/)
+    assert.deepEqual(index[0].tags, ['中途蒸馏'])
+  })
+
+  test('mechanicalFirst still upgrades to the model when the journal has no facts', async () => {
+    const root = await withJournal('compact-prose')
+    let calls = 0
+    const report = await distillJournalNow(root, { id: 'task-001' }, async () => {
+      calls += 1
+      return [{ title: '模型节点', summary: 'x', tags: ['压缩'] }]
+    }, { mechanicalFirst: true })
+    assert.equal(report.ok, true)
+    assert.equal(calls, 1, 'prose-only journal goes to the model')
+    assert.equal(report.mechanical, undefined)
+    assert.equal(report.nodes.length, 1)
+  })
 })
+describe('distillTurnNow (机械优先：有事实就不调模型)', () => {
+  const rich = [
+    '### 第 2 轮 · 2026-12-10T20:00:00.000Z · completed',
+    '',
+    '**用户**：',
+    '',
+    '把 A1 落地',
+    '',
+    '**助手**：',
+    '',
+    '改了 host/memory.js，跑 npm test，结论：没问题。',
+    '',
+    '工具：edit_file, bash',
+  ].join('\n')
+
+  test('一轮里捞够行动事实就写节点，模型函数一次都不调', async () => {
+    const { root } = await makeRepo({ name: 'turn-mechanical' })
+    await authorizeProject(root)
+    let calls = 0
+    const report = await distillTurnNow(
+      root,
+      { id: 'task-001', goal: '落地 A1' },
+      async () => { calls += 1; return [{ title: '来自模型', summary: '不该被调用' }] },
+      { markdown: rich, mechanicalFirst: true, mechanicalMinFacts: 2, fallbackTitle: '反思：落地 A1' },
+    )
+    assert.equal(calls, 0, 'the model must not be called')
+    assert.equal(report.ok, true)
+    assert.equal(report.mechanical, true)
+    assert.equal(report.mechanicalSkippedModel, true)
+    assert.equal(report.nodes.length, 1)
+    const index = await loadIndex(root)
+    assert.equal(index.length, 1)
+    assert.equal(index[0].title, '反思：落地 A1')
+  })
+
+  test('捞不出事实的轮次仍然升级到模型', async () => {
+    const { root } = await makeRepo({ name: 'turn-thin' })
+    await authorizeProject(root)
+    let calls = 0
+    const markdown = ['### 第 1 轮 · X · question', '', '**用户**：', '', '这个方案行不行？', '', '**助手**：', '', '要不要我接着做？'].join('\n')
+    const report = await distillTurnNow(
+      root,
+      { id: 'task-001', goal: '聊方案' },
+      async () => { calls += 1; return [{ title: '模型节点', summary: '模型摘要' }] },
+      { markdown, mechanicalFirst: true, mechanicalMinFacts: 2 },
+    )
+    assert.equal(calls, 1)
+    assert.equal(report.ok, true)
+    assert.equal(report.mechanical, undefined)
+    assert.equal(report.nodes.length, 1)
+  })
+})
+

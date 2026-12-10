@@ -100,6 +100,7 @@ note: 重启后复查
 |---|---|---|
 | `injectEnabled` | `true` | 把记忆目录注入系统上下文 |
 | `injectTokenCap` | `2400` | 注入预算（低于 200 会被忽略） |
+| `injectCompact` | `true` | 注入段极致压缩：目录只留 id + 标题 + 截断摘要，前言压成两行；细节仍可 `pdsh_memory_search` 检索 |
 | `injectInSubagents` | `false` | 子智能体也注入（默认不，省 token） |
 | `autoCommit` | `true` | 每轮结束快照到 `PowerDSH` |
 | `orchestrate` | `true` | 注入编排规则 |
@@ -108,7 +109,9 @@ note: 重启后复查
 | `autoContinueWithoutTask` | `true` | 没开任务时也续推（`pdsh_project action=pause` 就是关它） |
 | `reflectEnabled` | `true` | **反思**：一轮结束时判定这一轮是不是"没把用户的事办完"（结尾抛疑问 / 这一轮异常结束） |
 | `reflectForceContinue` | `true` | 判定没办完就**无视"等你回答"与轮次闸门**强制续推；决策卡（`ask_user_question`）除外 |
-| `reflectDistill` | `true` | 判定没办完就把**这一轮**的流水蒸馏成记忆节点（一次模型调用；模型不可用时回落成一条机械节点） |
+| `reflectDistill` | `true` | 判定没办完就把**这一轮**的流水蒸馏成记忆节点。默认先从这一轮里**机械抽取**行动事实（文件/命令/错误/结论），捞够就**不调模型**；只有捞不出事实的轮次才调一次模型摘要（模型不可用时回落成一条机械节点） |
+| `distillMechanicalFirst` | `true` | 蒸馏先做**确定性结构化抽取**（改了哪些文件、跑了哪些命令、踩了什么错、定下什么结论，正则就捞得出来）：**反思蒸馏**（每轮）与**到线蒸馏**（整份流水）都是捞够 `distillMinFacts` 条就不再调模型；关掉就退回模型摘要 |
+| `distillMinFacts` | `2` | 机械抽取至少要捞出几条**行动事实**（文件/命令/错误/结论各算一条）才够格替代模型调用；少于这个数就升级到模型摘要 |
 | `reflectMaxRounds` | `12` | 反思续推的熔断：**只数「事没办完」的连续链条**。连续 N 轮没办完就停下留决策卡（不静默停）；**事办完的那一轮（`completed`）打破链条，熔断重新从 0 起**——一个已完成的会话不会把 12 轮烧完 |
 | `reflectPromise` | `true` | 「只给了建议/待办却一件没做」也算没办完（已经动过手的轮次里出现「下一步」是回顾，不算） |
 | `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
@@ -117,9 +120,10 @@ note: 重启后复查
 | `distillWithLlm` | `false` | `pdsh_task_done` 没给节点时，用 `ctx.llm` 读流水自动蒸馏（**一次任务一次模型调用**，默认关） |
 | `distillMaxNodes` | `4` | 自动蒸馏的节点数上限 |
 | `compactAtPressure` | `0.5` | 上下文压力 ≥ 这个值就在轮次结束/轮次开始时尝试压缩（`0` 关掉）。宿主有 `ctx.compaction` 就用它；没有则由插件自己压（`selfCompaction`，见下） |
-| `compactDistill` | `true` | 到线时是否先蒸馏（**不受 `distillWithLlm` 限制**：到线就是为了先保住事实；不想多花那次调用才关掉） |
+| `compactDistill` | `true` | 到线时是否先蒸馏（**不受 `distillWithLlm` 限制**：到线就是为了先保住事实）。默认机械抽取、不花模型调用；连这步都不要才关掉 |
 | `selfCompaction` | `true` | 宿主没有 `ctx.compaction` 时**由 PowerDSH 自己折叠会话**（协议与官方后端一致）；关掉就只蒸馏不压缩 |
 | `compactionRetainTail` / `compactionMinNodes` | `24` / `12` | 保留尾部多少个事件、至少折叠多少个才值得一次模型调用 |
+| `compactMechanicalFirst` | `true` | 到线压缩用**确定性摘要**（从被折叠的历史里机械抽出用户诉求/文件/命令/错误/结论，再带区间首尾原文），**不调模型**；关掉才用模型摘要（模型失败时仍回落同一份机械摘要） |
 | `fetchMaxChars` / `downloadMaxBytes` | 6000 / 50MB | 抓取与下载上限 |
 
 - **跑的是哪版**：`/pdsh/api?action=state` 返回 `boot: { startedAt, pid, commit, branch, root }`——`host/` 不热重载，这一项直接回答「现在的进程是不是我刚改的那版」，不用再去比进程启动时间和提交时间。
@@ -180,6 +184,7 @@ docs/DETAIL.md     功能说明与设计取舍
 - **"我做完了"有正式出口**：`pdsh_project {action:'pause'}` 停掉会话级续推（任务级不受影响），`action:'resume'` 恢复。没有这条出口时，agent 只能靠耗尽 8 轮预算才会停——那是拿轮次当停表。
 - **插话不消耗轮次、也不取消续推**：只有「指令驱动」的轮次才算一轮预算；你自己打字插一句，预算会被清零（人在掌舵时"是不是在空转"这个判据不成立），续推继续。
 - **轮次用完不静默停**：到 `autoContinueMaxRounds`（默认 8）时 dock 会弹一张决策卡——「续推轮次用完（8/8）：继续推进还是现在收尾？」。点「继续推进」= 轮次重置并立刻排一条授权指令；点「现在收尾」= 排一条收尾指令让 agent 蒸馏并关任务。两个按钮都走同一条页面投递路径。
+- **每次续推都等你点头（`continueConsent`，默认开）**：自动续推排出来的指令不再直接投递，而是先在 composer 左侧弹一枚「是否续推？」按钮（「继续推进」/「不续推」）。点「继续推进」= 清掉 `needConsent`，指令照原路投递；点「不续推」= 撤掉这次续推，并给活动任务排一条收尾指令（蒸馏记忆、关闭任务），不让它悬着。同一时刻只摆一张提案、2 分钟过期，`/pdsh/api?action=state` 的 `continue.needConsent` 就是按钮的显示条件；关掉 `continueConsent` 退回旧行为（排出来就投递）。`continue.mode` 还能把某个会话钉在「只收尾、不再续推」上（`close`），再切回 `continue` 会撤掉没投递的收尾指令。
 - `client.js` 改动后要刷新页面才轮到新客户端；`host/` 改动不会热重载，必须重启 DSH。
 - 任务分支残留在盘上（冲突后人工处理过、或任务没收尾就退出）时，下次同名任务会**接管**该分支，返回里带 `reusedBranch`；worktree 目录被删掉时收尾会报 `worktree commit failed`，不再当成「没有改动」。
 - **强制压缩需要宿主提供 `ctx.compaction`**。DSH 把它做成可替换槽位（抽象包 `@deepseek-ai/dsh-compaction` + 官方实现 `@deepseek-ai/dsh-compaction-basic`，随 `dsh-base` 发运）。本机 profile 原本把 compaction 组 `isolate: {compaction: true}` 且把行指向已禁用的 `dsh-super-code/compaction`，导致服务既不存在也不可见；修法是把那行改回 `@deepseek-ai/dsh-compaction-basic` 并去掉 isolate，重启后 `/state` 的 `compact.serviceSeen` 会变成 `yes`。服务缺失时插件只做"到线蒸馏"，不会报错。

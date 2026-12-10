@@ -18,6 +18,9 @@ export const DEFAULT_CONFIG = {
   enabled: true,
   injectEnabled: true,
   injectTokenCap: 2400,
+  // 注入极致压缩：目录只留 id + 标题 + 截断摘要，前言压成两行。
+  // 细节仍可检索（pdsh_memory_search / pdsh_memory_get），所以这是结构压缩不是丢信息。
+  injectCompact: true,
   autoCommit: true,
   journalKeepDays: 0, // 0 = delete the journal as soon as it is distilled
   // A subagent already carries a narrow slice prompt; paying for the project
@@ -38,12 +41,20 @@ export const DEFAULT_CONFIG = {
   autoContinueWithoutTask: true,
   autoContinueMaxRounds: 8,
   autoContinueDelayMs: 2500,
+  // 续推先问用户：自动续推排出来的指令先在队列里等用户点头（needConsent），
+  // 用户同意才投递。关掉就退回旧行为——排出来就照原路投递，不等确认。
+  continueConsent: true,
   // 反思：一轮结束时如果发现"没把用户的事办完"（结尾在抛疑问／这一轮异常结束），
   // 就不许停下——强制续推，并把**这一轮**的流水当场蒸馏成记忆节点。
   // 决策卡（ask_user_question / computer_ask）是等我拍板，不是"抛疑问"：照旧暂停，只蒸馏。
   reflectEnabled: true,
   reflectForceContinue: true,
   reflectDistill: true,
+  // 反射蒸馏默认先走机械抽取：这一轮改了哪些文件、跑了什么命令、踩了什么错、
+  // 定下什么结论，正则就能捞出来。捞够 distillMinFacts 条行动事实就不再调模型，
+  // 只有纯讨论、纯提问的轮次才升级到模型摘要。关掉就退回「每轮都调一次模型」。
+  distillMechanicalFirst: true,
+  distillMinFacts: 2,
   // 反思续推的熔断：连续 N 轮之后停下并留一张决策卡，绝不静默停。
   reflectMaxRounds: 12,
   // 「只给了建议/待办却一件没做」也判成没办完。已经动过手的轮次里出现
@@ -68,6 +79,10 @@ export const DEFAULT_CONFIG = {
   // 宿主没有 compaction 实现时，由 PowerDSH 自己折叠会话（协议与官方后端一致）。
   // 只在能算出平衡切点时动手，失败一律追加 compaction/end{error} 并放弃。
   selfCompaction: true,
+  // 到线压缩默认走确定性摘要：折叠发生在压力到线时，摘要只是续命用，事实已经
+  // 先蒸馏进记忆节点了，不值得再花一次模型调用。关掉才回到模型摘要（模型失败
+  // 时仍回落同一份机械摘要）。
+  compactMechanicalFirst: true,
   compactionRetainTail: 24,
   compactionMinNodes: 12,
   // Inject the "user-first, think, verify, search" working policy into every
@@ -210,13 +225,49 @@ export async function readSessionPrefs() {
   return data?.sessions && typeof data.sessions === 'object' ? data.sessions : {}
 }
 
-export async function writeSessionPref(sessionId, enabled) {
+/**
+ * Merge one field into a session entry.
+ *
+ * The entry carries more than one switch (PowerDSH on/off, and how the session
+ * may continue), so rewriting the whole entry would silently reset whatever
+ * the caller did not mention — turning the continuation switch off must not
+ * turn PowerDSH back on for that session.
+ */
+async function updateSessionPref(sessionId, mutate) {
   const sessions = await readSessionPrefs()
   if (!sessionId) return sessions
-  sessions[sessionId] = { enabled: Boolean(enabled), updatedAt: nowIso() }
+  const prev = sessions[sessionId]
+  const base = prev && typeof prev === 'object' && !Array.isArray(prev) ? prev : {}
+  sessions[sessionId] = { ...base, ...(mutate(base) ?? {}), updatedAt: nowIso() }
   const entries = Object.entries(sessions).slice(-500)
   await writeJson(sessionsPath(), { sessions: Object.fromEntries(entries) })
   return sessions
+}
+
+export async function writeSessionPref(sessionId, enabled) {
+  return updateSessionPref(sessionId, () => ({ enabled: Boolean(enabled) }))
+}
+
+/** The two ways a session may continue: another round, or the finish route. */
+export const CONTINUE_MODES = Object.freeze(['continue', 'close'])
+
+/** Anything that is not an explicit "close" means "continue". */
+export function normalizeContinueMode(mode) {
+  return String(mode ?? '').trim() === 'close' ? 'close' : 'continue'
+}
+
+/**
+ * Remember how this session wants to continue.
+ *
+ * It lives in the same session entry as the on/off switch: one file per
+ * session, and no second migration whenever a new switch shows up.
+ */
+export async function writeSessionContinueMode(sessionId, mode) {
+  const next = normalizeContinueMode(mode)
+  return updateSessionPref(sessionId, (base) => ({
+    enabled: base.enabled !== false,
+    continueMode: next,
+  }))
 }
 
 export const pdshDir = (root) => path.join(root, PDSH_DIR)

@@ -7,7 +7,12 @@
   "dock": {
     "noProject": "No project",
     "active": "Task running",
-    "idle": "Idle"
+    "idle": "Idle",
+    "injectSaved": "saved {n} chars ({p}%)",
+    "injectDrift": "prefix drifted",
+    "injectStable": "prefix stable",
+    "injectDriftTitle": "the memory section differs from the last assembly: the provider cache breaks here",
+    "injectStableTitle": "the memory section is byte-identical to the last assembly, so the stable prefix can hit the cache"
   },
   "board": {
     "title": "Memory board",
@@ -38,5 +43,13 @@
     "reflectHint": "When a turn ends on a question or an error, keep going instead of waiting (decision cards still stop), and distil that turn into a memory node.",
     "ok": "Authorized",
     "refused": "Refused"
+  },
+  "continue": {
+    "ask": "Continue?",
+    "accept": "Continue",
+    "decline": "No continue",
+    "pending": "continuation awaiting consent",
+    "hint": "This continuation waits for you: \"Continue\" runs it, \"No continue\" drops it and sends the task down the finish path (distil memory and close the task)",
+    "failed": "Could not submit the continuation decision"
   }
 }

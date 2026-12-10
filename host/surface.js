@@ -14,6 +14,7 @@ import {
   loadConfig,
   loadState,
   nowIso,
+  normalizeContinueMode,
   readSessionPrefs,
   readSessionRoots,
   rememberSessionRoot,
@@ -22,9 +23,11 @@ import {
   run,
   validateProject,
   writeJson,
+  writeSessionContinueMode,
   writeSessionPref,
 } from './core.js'
 import { authorizeProject, projectStatus } from './project.js'
+import { compressText } from './compress.js'
 import {
   appendJournal,
   buildIndex,
@@ -43,7 +46,7 @@ import {
 } from './memory.js'
 import { readRegistry } from './core.js'
 import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
-import { eventDelta, performCompaction, pickCompactionRange } from './compaction.js'
+import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange } from './compaction.js'
 
 /**
  * Which build is actually running.
@@ -162,17 +165,30 @@ const ORCHESTRATION_POLICY = [
  */
 const sessionActive = new Map()
 
+/**
+ * How this session may continue: 'continue' (another round) or 'close' (the
+ * user turned continuation off, so the open task has to take the finish route
+ * instead of being pushed into another round).
+ */
+const sessionContinueMode = new Map()
+
 async function refreshSessionPrefs() {
   try {
     const prefs = await readSessionPrefs()
     sessionActive.clear()
-    for (const [id, value] of Object.entries(prefs)) sessionActive.set(id, value?.enabled !== false)
+    sessionContinueMode.clear()
+    for (const [id, value] of Object.entries(prefs)) {
+      sessionActive.set(id, value?.enabled !== false)
+      sessionContinueMode.set(id, normalizeContinueMode(value?.continueMode))
+    }
   } catch {
     /* keep whatever we had */
   }
 }
 
 const isSessionActive = (sessionId) => (sessionId ? sessionActive.get(sessionId) !== false : true)
+const continueModeOf = (sessionId) => (sessionId ? sessionContinueMode.get(sessionId) ?? 'continue' : 'continue')
+const isCloseMode = (sessionId) => continueModeOf(sessionId) === 'close'
 
 // --------------------------------------------------------------- HTTP routes
 
@@ -323,7 +339,9 @@ export function createHandler(ctx, hooks) {
             ok: true,
             projects,
             status,
-            session: sessionId ? { id: sessionId, enabled: isSessionActive(sessionId) } : null,
+            session: sessionId
+              ? { id: sessionId, enabled: isSessionActive(sessionId), continueMode: continueModeOf(sessionId) }
+              : null,
             boot: await readBootInfo(),
             inject: { ...injectDebug, cacheKeys: [...memoryCache.keys()] },
             journal: { ...journalDebug },
@@ -361,8 +379,30 @@ export function createHandler(ctx, hooks) {
               sessionCwd: sessionScope?.sessionCwd ?? null,
             },
             decision: sessionId ? autoDecision.get(sessionId) ?? null : null,
-            continue: fresh ? { text: fresh.text, taskId: fresh.taskId, round: fresh.round, ageMs: Date.now() - fresh.at } : null,
-            queue: sessionId ? (pending ? { taskId: pending.taskId, round: pending.round, fresh: Boolean(fresh), ageMs: Date.now() - pending.at } : null) : undefined,
+            continue: fresh
+              ? {
+                  text: fresh.text,
+                  taskId: fresh.taskId,
+                  round: fresh.round,
+                  kind: fresh.kind ?? 'continue',
+                  // The page must not deliver this one on its own: it waits for
+                  // the user to say yes (see continue.consent).
+                  needConsent: Boolean(fresh.needConsent),
+                  ageMs: Date.now() - fresh.at,
+                }
+              : null,
+            queue: sessionId
+              ? (pending
+                  ? {
+                      taskId: pending.taskId,
+                      round: pending.round,
+                      kind: pending.kind ?? 'continue',
+                      needConsent: Boolean(pending.needConsent),
+                      fresh: Boolean(fresh),
+                      ageMs: Date.now() - pending.at,
+                    }
+                  : null)
+              : undefined,
           })
         }
         case 'continue.ack': {
@@ -396,7 +436,8 @@ export function createHandler(ctx, hooks) {
               `项目根：${root}`,
               '接着做上一轮未完成的事；做完了就一句话说明并停下；要拍板就用 ask_user_question。',
             ].join('\n')
-            continueQueue.set(sessionId, { text: directive, taskId: '__session__', round: 0, at: Date.now() })
+            // Clicking the decision card IS the consent: no second ask.
+            continueQueue.set(sessionId, { text: directive, taskId: '__session__', round: 0, at: Date.now(), kind: 'continue', needConsent: false })
             autoDebug.queued += 1
             autoDebug.lastReason = 'grant-more-session'
             return send(res, 200, { ok: true, mode, task: null, queued: true })
@@ -404,21 +445,114 @@ export function createHandler(ctx, hooks) {
           if (!task) return send(res, 409, { ok: false, reason: 'no active task' })
           const directive =
             mode === 'close'
-              ? [
-                  `[PowerDSH 收尾请求] 用户已确认任务 ${task.id} 可以收尾。`,
-                  `目标：${task.goal || '（未填写）'}`,
-                  '请立刻调用 `pdsh_task_done`：给出 summary 与 1-4 条中文记忆节点（标题/摘要/标签/正文），不要再继续扩展工作。',
-                ].join('\n')
+              ? closeDirective({ task })
               : [
                   `[PowerDSH 续推授权] 用户同意任务 ${task.id} 再跑一轮（此前因轮次上限暂停）。`,
                   `目标：${task.goal || '（未填写）'}`,
                   `已用 ${pending?.rounds ?? '?'} 轮 / 上限 ${pending?.maxRounds ?? '?'}；轮次已重置。`,
                   '请接着上次停下的地方继续推进；目标达成或确实推不动时调 `pdsh_task_done` 收尾。',
                 ].join('\n')
-          continueQueue.set(sessionId, { text: directive, taskId: task.id, round: 0, at: Date.now() })
+          continueQueue.set(sessionId, {
+            text: directive,
+            taskId: task.id,
+            round: 0,
+            at: Date.now(),
+            kind: mode === 'close' ? 'close' : 'continue',
+            // Clicking the card IS the consent.
+            needConsent: false,
+          })
+          // One finish request per task: the turn it triggers ends with the task
+          // still open, and asking again would loop.
+          if (mode === 'close') closeAsked.set(sessionId, task.id)
           autoDebug.queued += 1
           autoDebug.lastReason = mode === 'close' ? 'grant-close' : 'grant-more'
           return send(res, 200, { ok: true, mode, task: task.id, queued: true })
+        }
+        case 'continue.mode': {
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          const mode = normalizeContinueMode(pick('mode'))
+          await writeSessionContinueMode(sessionId, mode)
+          await refreshSessionPrefs()
+          if (mode === 'close') {
+            // Turning continuation off has to take effect now: a timer already
+            // armed for the next round would fire and push the task past the
+            // decision the user just made.
+            clearAutoTimer(sessionId)
+            autoRounds.delete(sessionId)
+            autonomousPending.delete(sessionId)
+            autoDecision.delete(sessionId)
+            lastForced.delete(sessionId)
+            lastSkipped.delete(sessionId)
+            closeAsked.delete(sessionId)
+            const root = pick('root')
+            const state = root ? await loadState(root).catch(() => null) : null
+            const task = state?.activeTask
+            if (!task) return send(res, 200, { ok: true, mode, queued: false })
+            // Not a pause: the task takes the finish route — the same directive
+            // the "finish now" card sends, delivered like any continuation.
+            continueQueue.set(sessionId, {
+              text: closeDirective({ task }),
+              taskId: task.id,
+              round: 0,
+              at: Date.now(),
+              kind: 'close',
+              // The user already picked the finish route: no second ask.
+              needConsent: false,
+            })
+            closeAsked.set(sessionId, task.id)
+            autoDebug.queued += 1
+            autoDebug.lastReason = 'session-close queued'
+            return send(res, 200, { ok: true, mode, queued: true, task: task.id })
+          }
+          // Back to "continue": a finish directive that was never delivered must
+          // not fire later, and the round budget starts over.
+          const pending = continueQueue.get(sessionId)
+          if (pending?.kind === 'close') continueQueue.delete(sessionId)
+          closeAsked.delete(sessionId)
+          autoRounds.delete(sessionId)
+          autoDecision.delete(sessionId)
+          return send(res, 200, { ok: true, mode, queued: false })
+        }
+        case 'continue.consent': {
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          const decision = pick('decision') === 'decline' ? 'decline' : 'accept'
+          const pending = continueQueue.get(sessionId)
+          if (decision === 'accept') {
+            // "Yes": the proposal turns into an ordinary directive and the page
+            // delivers it the way it always did.
+            if (pending?.needConsent) {
+              pending.needConsent = false
+              continueQueue.set(sessionId, pending)
+            }
+            return send(res, 200, { ok: true, decision: 'accept' })
+          }
+          // "No more": the proposal never happens. The task must not stall
+          // either — it takes the finish route: distill the memory, close it.
+          if (pending) continueQueue.delete(sessionId)
+          clearAutoTimer(sessionId)
+          autoRounds.delete(sessionId)
+          autoDecision.delete(sessionId)
+          lastForced.delete(sessionId)
+          lastSkipped.delete(sessionId)
+          const root = pick('root')
+          const state = root ? await loadState(root).catch(() => null) : null
+          const task = state?.activeTask
+          if (!task) return send(res, 200, { ok: true, decision: 'decline', queued: false })
+          continueQueue.set(sessionId, {
+            text: closeDirective({ task }),
+            taskId: task.id,
+            round: 0,
+            at: Date.now(),
+            kind: 'close',
+            // The user already chose the finish route: deliver it right away.
+            needConsent: false,
+          })
+          closeAsked.set(sessionId, task.id)
+          autoDebug.queued += 1
+          autoDebug.lastReason = 'consent-decline queued'
+          return send(res, 200, { ok: true, decision: 'decline', queued: true, task: task.id })
         }
         case 'session.toggle': {
           const sessionId = pick('session')
@@ -1076,7 +1210,13 @@ async function refreshMemory(root) {
       memoryCache.set(keyOf(root), '')
       return
     }
-    memoryCache.set(keyOf(root), await injectText(root, Number(config.injectTokenCap ?? 2400)))
+    const cap = Number(config.injectTokenCap ?? 2400)
+    const raw = await injectText(root, cap, { compact: config.injectCompact !== false })
+    // 确定性收尾压缩：幂等 + 同输入同输出，所以同一批节点不会让注入前缀漂移。
+    const { text, stats } = compressText(raw)
+    memoryCache.set(keyOf(root), text)
+    injectDebug.compress = stats
+    injectDebug.sections = sectionBudget(text)
   } catch {
     memoryCache.set(keyOf(root), '')
   }
@@ -1172,7 +1312,28 @@ const keyOf = (p) => {
 }
 
 /** Injection observability, surfaced through /pdsh/api?action=state. */
-const injectDebug = { calls: 0, hits: 0, misses: 0, lastRoot: null, lastBytes: 0, lastSession: null }
+/** 记忆段排在静态段之后：它是唯一会变的注入，变它不该连带废掉静态前缀的缓存。 */
+const MEMORY_SECTION_ORDER = 250
+const injectPrefix = new Map() // root -> 上一轮注入的记忆段字节，用来判断前缀有没有漂
+const injectDebug = {
+  calls: 0,
+  hits: 0,
+  misses: 0,
+  lastRoot: null,
+  lastBytes: 0,
+  lastSession: null,
+  // 确定性压缩与注入预算：/state 直接可读，让「省了多少、前缀漂没漂」可量化。
+  compress: { inputChars: 0, outputChars: 0, savedChars: 0, ratio: 1 },
+  sections: [], // [{name, order, chars, tokens}] 本次装配的注入预算
+  drift: null, // true = 记忆段字节与上一轮不同，上游缓存会从这里断开
+}
+
+const sectionTokens = (text) => (text ? estimateTokens(text) : 0)
+const sectionBudget = (memoryText) => [
+  { name: 'powerdsh:user-first', order: 10, chars: UNIVERSAL_PROMPT.length, tokens: sectionTokens(UNIVERSAL_PROMPT) },
+  { name: 'powerdsh:orchestration', order: 200, chars: ORCHESTRATION_POLICY.length, tokens: sectionTokens(ORCHESTRATION_POLICY) },
+  { name: 'powerdsh:memory', order: MEMORY_SECTION_ORDER, chars: memoryText.length, tokens: sectionTokens(memoryText) },
+]
 
 /**
  * Auto-continue bookkeeping. A task that is still open when a clean turn ends
@@ -1205,6 +1366,7 @@ const reflectDebug = {
   forced: 0, // 真的无视闸门排了续推的次数
   deferred: 0, // 决策卡：停下来等人，只蒸馏
   distilled: 0, // 写进索引的节点数
+  mechanical: 0, // 其中由机械抽取产出、省下模型调用的次数
   skipped: 0,
   errors: 0,
   lastReason: '',
@@ -1225,6 +1387,7 @@ const compactDebug = {
   preTurn: 0, // 其中过了"step===1"闸门的次数
   preTurnCompacted: 0, // 轮前真的压了几次
   distilled: 0,
+  mechanical: 0, // 其中摘要由确定性抽取产出、没花模型调用的次数
   skipped: 0,
   errors: 0,
   lastReason: '', // 最近一次"没压"的原因：below-line / no-root / no-pressure / disabled …
@@ -1247,7 +1410,17 @@ const autoDecision = new Map() // sessionId -> { kind, taskId, rounds, maxRounds
 /** Sessions whose NEXT turn is continuation-driven (set when the page acks a directive). */
 const autonomousPending = new Set()
 
-const continueQueue = new Map() // sessionId -> { text, taskId, round, at }
+const continueQueue = new Map() // sessionId -> { text, taskId, round, at, kind }
+
+/**
+ * Sessions whose task we already asked to close (sessionId -> taskId).
+ *
+ * The finish directive is delivered like any continuation, and the turn it
+ * triggers ends with that task still open — without this marker the turn-end
+ * hook would ask the very same task to close again, forever.
+ */
+const closeAsked = new Map()
+
 const CONTINUE_TTL_MS = 120_000
 
 function clearAutoTimer(sessionId) {
@@ -1300,6 +1473,20 @@ export function continuationDirective(task, root, rounds, maxRounds, pressure) {
     pressure && pressure.ratio > 0.8 ? '注意：上下文已超 80%，优先收尾或委派，不要再读大文件。' : '',
   ]
   return lines.filter(Boolean).join('\n')
+}
+
+/**
+ * The directive that ends a task instead of continuing it.
+ *
+ * Shared by the "finish now" decision card and the per-session switch, so both
+ * routes ask for the same thing in the same words.
+ */
+export function closeDirective({ task } = {}) {
+  return [
+    `[PowerDSH 收尾请求] 用户已确认任务 ${task?.id ?? ''} 可以收尾。`,
+    `目标：${task?.goal || '（未填写）'}`,
+    '请立刻调用 `pdsh_task_done`：给出 summary 与 1-4 条中文记忆节点（标题/摘要/标签/正文），不要再继续扩展工作。',
+  ].join('\n')
 }
 
 /**
@@ -1501,7 +1688,12 @@ export function continueBudget({ previous, taskId, wasAutonomous, maxRounds } = 
  *
  * @returns `{queue: false, why}` for any refusal, `{queue: true, rounds, maxRounds, why}` when a directive should be queued.
  */
-export function continueDecision({ activeTask, config, reason, rounds, askedUser, reflect, lastAssistant } = {}) {
+export function continueDecision({ activeTask, config, reason, rounds, askedUser, reflect, lastAssistant, continueMode } = {}) {
+  // The session's continuation switch is off: the open task must take the
+  // finish route (distill + pdsh_task_done), not wait for a round that will
+  // never come. This outranks reflection — a forced continuation would push
+  // the task past the decision the user just made.
+  if (continueMode === 'close') return { queue: false, why: 'session-close' }
   if (config?.autoContinue === false) return { queue: false, why: 'disabled' }
   // 事办完、没有可做的活：普通自动续推也不许再排——否则「无待办事项，结束」
   // 之后还会 1/8 → 2/8 → 3/8 空转。反思路径的 no-work 在 reflectOnTurn 里已经
@@ -1530,6 +1722,18 @@ export function continueDecision({ activeTask, config, reason, rounds, askedUser
 }
 
 /**
+ * Does this queued directive need the user's nod before it is delivered?
+ *
+ * A continuation the plugin produced on its own waits in the queue until the
+ * user says yes (continueConsent). A finish directive never waits: the user
+ * already picked that route when they turned continuation off or declined.
+ */
+export function proposalConsent({ config, kind = 'continue' } = {}) {
+  if (kind === 'close') return false
+  return config?.continueConsent !== false
+}
+
+/**
  * Force compaction (and distil first) once pressure crosses the line.
  *
  * Order matters: the journal is raw material compaction is about to bury, so the
@@ -1543,12 +1747,23 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
   const report = { ratio: pressure?.ratio ?? null, distilled: null, compaction: null, warnings: [] }
 
   // At the line the distillation is not optional: compaction is about to bury the
-  // journal, and "先存事实再压缩" is the whole point. `compactDistill: false`
-  // is the escape hatch for anyone who does not want that extra model call.
+  // journal, and "先存事实再压缩" is the whole point. `compactDistill: false` is
+  // the escape hatch for anyone who wants neither path at all.
   if (task && config?.compactDistill !== false) {
     try {
-      const distilled = await distillJournalNow(root, task, makeDistill(hostCtx ?? {}, { agent }, config))
-      report.distilled = { ok: distilled.ok, nodes: distilled.nodes.length, reason: distilled.reason ?? null }
+      // 默认先机械抽取（distillMechanicalFirst）：流水里写着事实，捞得出来就不调
+      // 模型；整份流水都捞不出事实的纯讨论才升级到模型摘要。
+      const distilled = await distillJournalNow(root, task, makeDistill(hostCtx ?? {}, { agent }, config), {
+        mechanicalFirst: config?.distillMechanicalFirst !== false,
+        mechanicalMinFacts: Number(config?.distillMinFacts ?? 2),
+        maxNodes: Number(config?.distillMaxNodes ?? 4),
+      })
+      report.distilled = {
+        ok: distilled.ok,
+        nodes: distilled.nodes.length,
+        mechanical: distilled.mechanical === true,
+        reason: distilled.reason ?? null,
+      }
       compactDebug.distilled += distilled.nodes.length
       if (distilled.warnings?.length) report.warnings.push(...distilled.warnings)
     } catch (error) {
@@ -1637,14 +1852,17 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
       }
       return text
     }
+    // 到线压缩默认不调模型：用确定性摘要折叠（事实抽取 + 区间首尾原文）。
+    // 关掉 compactMechanicalFirst 才回到模型摘要；模型失败时仍回落同一份摘要。
     const mechanical = ({ text }) =>
-      `（模型摘要不可用的机械摘录：以下是被折叠历史的开头部分）\n\n${String(text ?? '').slice(0, 1800)}`
+      mechanicalCompactionSummary(text, { maxChars: Number(config?.summaryMaxTokens ?? 2000) })
     try {
       const result = await performCompaction({
         session: agent.session,
         summarize,
         provider: context?.provider,
         model: context?.model,
+        mechanicalFirst: config?.compactMechanicalFirst !== false,
         retainTail: Number(config?.compactionRetainTail ?? 24),
         minNodes: Number(config?.compactionMinNodes ?? 12),
         turn,
@@ -1658,7 +1876,13 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
       report.compaction = result
       if (result.ok) {
         compactDebug.runs += 1
-        compactDebug.lastReason = result.summaryKind === 'fallback' ? 'self-compacted (mechanical summary)' : 'self-compacted'
+        if (result.summaryKind === 'mechanical') compactDebug.mechanical += 1
+        compactDebug.lastReason =
+          result.summaryKind === 'mechanical'
+            ? 'self-compacted (mechanical summary, no model call)'
+            : result.summaryKind === 'fallback'
+              ? 'self-compacted (mechanical summary after a failed model call)'
+              : 'self-compacted'
         if (result.summaryError) compactDebug.lastError = `summariser: ${result.summaryError}`
       } else {
         compactDebug.skipped += 1
@@ -1833,8 +2057,11 @@ async function reflectDistill({ agent, root, config, reflect, turnMarkdown, task
       markdown: text,
       summary: `本轮以「${reflect?.why ?? '未完成'}」收尾，已蒸馏`,
       fallbackTitle: `反思：${asked || target.goal || '未完成的指令'}`,
+      mechanicalFirst: config?.distillMechanicalFirst !== false,
+      mechanicalMinFacts: Number(config?.distillMinFacts ?? 2),
     })
     reflectDebug.distilled += report?.nodes?.length ?? 0
+    if (report?.mechanicalSkippedModel) reflectDebug.mechanical += 1
     if (!report?.ok) {
       reflectDebug.skipped += 1
       reflectDebug.lastReason = report?.reason ?? 'distill-failed'
@@ -1863,6 +2090,48 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
     autoDebug.lastReason = 'disabled'
     return
   }
+  // Continuation is off for this session: no further round is queued, and the
+  // open task is asked to finish instead — once per task, because the turn the
+  // directive triggers ends with that task still open.
+  if (isCloseMode(sessionId)) {
+    clearAutoTimer(sessionId)
+    autoRounds.delete(sessionId)
+    autonomousPending.delete(sessionId)
+    autoDecision.delete(sessionId)
+    // A continuation proposal still waiting for an answer is withdrawn: the
+    // user turned continuation off.
+    const waiting = continueQueue.get(sessionId)
+    if (waiting && waiting.kind !== 'close') continueQueue.delete(sessionId)
+    const task = state.activeTask
+    if (task && closeAsked.get(sessionId) !== task.id) {
+      continueQueue.set(sessionId, {
+        text: closeDirective({ task }),
+        taskId: task.id,
+        round: 0,
+        at: Date.now(),
+        kind: 'close',
+        // The user already picked the finish route: no second ask.
+        needConsent: false,
+      })
+      closeAsked.set(sessionId, task.id)
+      autoDebug.queued += 1
+      autoDebug.lastReason = 'session-close queued'
+    } else {
+      autoDebug.skipped += 1
+      autoDebug.lastReason = 'session-close'
+    }
+    return
+  }
+  // One proposal at a time: the user decides first. A proposal still waiting
+  // for an answer must not be stacked over, and a directive that was already
+  // accepted must not be overwritten.
+  const onTable = continueQueue.get(sessionId)
+  if (onTable && Date.now() - onTable.at < CONTINUE_TTL_MS) {
+    autoDebug.skipped += 1
+    autoDebug.lastReason = onTable.needConsent ? 'awaiting-consent' : 'pending-delivery'
+    return
+  }
+  if (onTable) continueQueue.delete(sessionId)
   const reason = payload?.reason?.kind
   const taskId = state.activeTask?.id ?? '__session__'
   const previous = autoRounds.get(sessionId)
@@ -1874,7 +2143,16 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
     maxRounds: Number(config?.autoContinueMaxRounds ?? 8),
   })
   const rounds = budget.used
-  const decision = continueDecision({ activeTask: state.activeTask, config, reason, rounds, askedUser, reflect, lastAssistant })
+  const decision = continueDecision({
+    activeTask: state.activeTask,
+    config,
+    reason,
+    rounds,
+    askedUser,
+    reflect,
+    lastAssistant,
+    continueMode: continueModeOf(sessionId),
+  })
   const forcedKey = `${taskId}:${reflect?.why ?? 'question'}`
   if (decision.queue && decision.forced && lastForced.get(sessionId) !== forcedKey) {
     reflectDebug.forced += 1
@@ -1918,6 +2196,20 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
           autoDebug.lastReason = 'session-off'
           return
         }
+        // The user may have turned continuation off while this timer waited.
+        if (isCloseMode(sessionId)) {
+          autoDebug.skipped += 1
+          autoDebug.lastReason = 'session-close'
+          return
+        }
+        // A proposal may have been answered while this timer waited: that
+        // answer wins, do not overwrite it with a second proposal.
+        const onTable = continueQueue.get(sessionId)
+        if (onTable && Date.now() - onTable.at < CONTINUE_TTL_MS) {
+          autoDebug.skipped += 1
+          autoDebug.lastReason = onTable.needConsent ? 'awaiting-consent' : 'pending-delivery'
+          return
+        }
         const fresh = await loadState(root)
         const freshId = fresh.activeTask?.id ?? '__session__'
         if (freshId !== taskId) {
@@ -1950,7 +2242,11 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
             ]
               .filter(Boolean)
               .join('\n')
-        continueQueue.set(sessionId, { text: directive, taskId, round: budget.round, at: Date.now() })
+        // Consent by default: the directive waits in the queue for the user
+        // to say yes. With continueConsent off the old behaviour returns — the
+        // page delivers it right away.
+        const needConsent = proposalConsent({ config, kind: 'continue' })
+        continueQueue.set(sessionId, { text: directive, taskId, round: budget.round, at: Date.now(), kind: 'continue', needConsent })
         autoDebug.queued += 1
         autoDebug.lastReason = `round-${budget.round} queued`
         lastSkipped.delete(sessionId)
@@ -2407,7 +2703,7 @@ export function wire(ctx, config = {}) {
     child.effect(() =>
       child.systemPrompt.section({
         name: 'powerdsh:memory',
-        order: 190,
+        order: MEMORY_SECTION_ORDER,
         // Evaluated at every assembly, so a refreshed directory shows up on the
         // next request without re-registering anything.
         text: (context) => {
@@ -2440,6 +2736,10 @@ export function wire(ctx, config = {}) {
             injectDebug.lastRoot = root
             injectDebug.lastBytes = cached.length
             injectDebug.lastSession = session?.id ?? null
+            // 前缀漂移只在记忆段真的变了时报 true；这是缓存能否命中的唯一自证。
+            const previous = injectPrefix.get(keyOf(root))
+            injectDebug.drift = previous === undefined ? null : previous !== cached
+            injectPrefix.set(keyOf(root), cached)
             return cached
           } catch {
             injectDebug.misses += 1

@@ -256,7 +256,7 @@ describe('wire()', () => {
 
     const section = recorded.sections.find((entry) => entry.name === 'powerdsh:memory')
     assert.ok(section, 'the memory section is registered')
-    assert.equal(section.order, 190)
+    assert.equal(section.order, 250)
 
     // the provider is asked at every assembly; the first ask warms the cache
     let text = section.text({ agent: { session } })
@@ -350,10 +350,50 @@ describe('wire()', () => {
     assert.equal(end.data.error, undefined)
   })
 
-  test('a broken summariser degrades to a mechanical summary instead of leaving the window full', async () => {
+  test('at the line the fold writes the mechanical summary and never calls the model', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-self-mechanical' })
+    await authorizeProject(root)
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      ...Array.from({ length: 14 }, (_, index) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: `第 ${index} 句` }] } })),
+      { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '好' }] } } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const session = selfCompactionSession(events)
+    let summariserCalls = 0
+    const countingLlm = {
+      stream: async function* () {
+        summariserCalls += 1
+        yield { type: 'text-delta', text: '模型摘要' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    const { ctx, recorded } = fakeHost({ root, session, pressure: { tokens: 70000, window: 100000 }, platformCompaction: false, llm: countingLlm })
+    wire(ctx, {})
+
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+    const done = await eventually(async () => session.appended.some((entry) => entry.type === 'compaction/end'))
+    assert.ok(done, 'the compaction ran')
+    const end = session.appended.find((entry) => entry.type === 'compaction/end')
+    assert.equal(end.data.error, undefined)
+    const summary = session.appended.find((entry) => entry.type === 'compaction/summary')
+    assert.match(summary.data.summary[0].text, /机械摘要/, 'the fold carries its own deterministic extract')
+    assert.equal(summary.data.provider, 'local', 'a mechanical summary must not claim the session provider')
+    assert.equal(summary.data.model, 'extractive')
+    assert.equal(summariserCalls, 0, 'the default fold costs no model call')
+  })
+
+  test('with the mechanical default off, a broken summariser falls back to the mechanical extract', async () => {
     await isolateHome()
     const { root } = await makeRepo({ name: 'wiring-self-retry' })
     await authorizeProject(root)
+    // 关掉确定性摘要 = 回到模型摘要；模型坏掉时仍要用机械摘要把窗口腾出来
+    await fs.writeFile(
+      path.join(root, '.pdsh', 'config.json'),
+      JSON.stringify({ compactMechanicalFirst: false }),
+      'utf8',
+    )
     const events = [
       { type: 'turn/start', data: { turn: 1 } },
       ...Array.from({ length: 14 }, (_, index) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: `第 ${index} 句` }] } })),
@@ -375,8 +415,8 @@ describe('wire()', () => {
     const end = session.appended.find((entry) => entry.type === 'compaction/end')
     assert.equal(end.data.error, undefined, 'a broken summariser must not leave the window full')
     const summary = session.appended.find((entry) => entry.type === 'compaction/summary')
-    assert.match(summary.data.summary[0].text, /机械摘录/, 'it degrades to a mechanical summary')
-    assert.equal(summary.data.provider, 'fake', 'the real provider is kept when known')
+    assert.match(summary.data.summary[0].text, /机械摘要/, 'it degrades to the mechanical extract')
+    assert.equal(summary.data.provider, 'local', 'the fallback is ours, not the model route')
   })
   test('self-compaction at turn end records turn: null, so the log stays loadable', async () => {
     await isolateHome()

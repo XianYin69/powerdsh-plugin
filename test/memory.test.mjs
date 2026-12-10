@@ -183,6 +183,13 @@ describe('retrieval', () => {
 
     // a budget too small for even the header yields nothing (never a half line)
     assert.equal(await injectText(root, 1), '')
+
+    // compact form: same directory, tags dropped, summary truncated
+    const compact = await injectText(root, 2400, { compact: true })
+    assert.ok(compact.length < text.length, 'compact shrinks the block')
+    assert.ok(!compact.includes('(a)'), 'compact drops tags')
+    assert.match(compact, /目录（近期在前）/)
+    assert.ok(compact.includes(`[${first.id}]`), 'id survives compaction')
   })
 
   test('injectText caps the directory and says how many were hidden', async () => {

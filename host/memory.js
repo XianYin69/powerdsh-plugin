@@ -24,6 +24,8 @@ import {
   writeJson,
   writeText,
 } from './core.js'
+import { formatDirectoryEntry } from './compress.js'
+import { mechanicalJournalNodes, mechanicalTurnNode } from './distill.js'
 
 const oneLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim()
 
@@ -245,21 +247,33 @@ export async function search(root, query, limit = 10) {
  * plus the instruction to call pdsh_memory_search / pdsh_memory_get, so recall
  * is model-driven instead of a blind top-k dump.
  */
-export async function injectText(root, capTokens) {
+export async function injectText(root, capTokens, options = {}) {
   const entries = await loadIndex(root)
   if (!entries.length) return ''
-  const lines = [
-    '## PowerDSH 项目记忆',
-    `本仓库已蒸馏 ${entries.length} 条历史任务记忆。不要凭印象回答历史问题——需要时先检索：`,
-    '- `pdsh_memory_search {query}` → 返回命中的 id + 摘要（标题/摘要/标签 BM25）',
-    '- `pdsh_memory_get {id}` → 取回该节点全文',
-    '',
-    '目录（近期在前，id · 标题 · 摘要）：',
-  ]
+  // 极致压缩（surface 按 config.injectCompact 传进来，默认开）：前言压成两行、
+  // 目录只留 id + 标题 + 截断摘要，tags 与完整摘要交给 pdsh_memory_search 检索。
+  // 结构上省，而不是词法上省——散文没有可去重的东西，实测规则只能省 0 字节。
+  const compact = options.compact === true
+  const entryOptions = compact ? { compact: true, summaryChars: options.summaryChars } : {}
+  const lines = compact
+    ? [
+        '## PowerDSH 项目记忆',
+        `本仓库已蒸馏 ${entries.length} 条历史任务记忆；不要凭印象回答历史问题，需要时先检索（「pdsh_memory_search」看摘要 → 「pdsh_memory_get {id}」取全文）。`,
+        '',
+        '目录（近期在前）：',
+      ]
+    : [
+        '## PowerDSH 项目记忆',
+        `本仓库已蒸馏 ${entries.length} 条历史任务记忆。不要凭印象回答历史问题——需要时先检索：`,
+        '- `pdsh_memory_search {query}` → 返回命中的 id + 摘要（标题/摘要/标签 BM25）',
+        '- `pdsh_memory_get {id}` → 取回该节点全文',
+        '',
+        '目录（近期在前，id · 标题 · 摘要）：',
+      ]
   let used = estimateTokens(lines.join('\n'))
   let shown = 0
   for (const entry of entries) {
-    const line = `- [${entry.id}] ${entry.title} — ${entry.summary}${entry.tags?.length ? ` (${entry.tags.join(', ')})` : ''}`
+    const line = formatDirectoryEntry(entry, entryOptions)
     const cost = estimateTokens(line) + 1
     if (used + cost > capTokens) break
     lines.push(line)
@@ -416,14 +430,35 @@ async function commitWorktreeCode(worktreePath, message) {
  * Used before context compaction: the journal is raw material that compaction is
  * about to bury, so the facts are pulled out and committed first. Fail-open —
  * the caller keeps going either way.
+ *
+ * `mechanicalFirst` pulls the facts out of the journal without a model call
+ * (mechanicalJournalNodes in distill.js) and only falls back to `distill` when
+ * the whole journal has nothing extractable — the same deal as the turn-scoped
+ * path below.
  */
-export async function distillJournalNow(root, task, distill) {
+export async function distillJournalNow(
+  root,
+  task,
+  distill,
+  { mechanicalFirst = false, mechanicalMinFacts = 2, maxNodes = 4, summary = '' } = {},
+) {
   const report = { ok: false, nodes: [], warnings: [] }
-  if (!task || typeof distill !== 'function') return { ...report, reason: 'no-task-or-distiller' }
+  if (!task) return { ...report, reason: 'no-task-or-distiller' }
   try {
     const journal = await readJournalText(root, task.id)
     if (!journal.trim()) return { ...report, reason: 'empty-journal' }
-    const produced = await distill({ task, summary: '（任务中途蒸馏：上下文即将压缩）', journal })
+    const line = summary || '（任务中途蒸馏：上下文即将压缩）'
+    // 到线蒸馏同样先机械抽取：流水里本来就写着改了哪些文件、跑了什么命令、踩了
+    // 什么错、定下什么结论。整份流水都捞不出事实（纯讨论）才升级到模型。
+    let produced = null
+    if (mechanicalFirst) {
+      produced = mechanicalJournalNodes(journal, { max: maxNodes, minFacts: mechanicalMinFacts, summary: line })
+      if (produced.length) report.mechanical = true
+    }
+    if (!produced?.length) {
+      if (typeof distill !== 'function') return { ...report, reason: 'no-task-or-distiller' }
+      produced = await distill({ task, summary: line, journal })
+    }
     if (!Array.isArray(produced) || !produced.length) return { ...report, reason: 'no-nodes' }
     for (const node of produced) report.nodes.push((await writeNode(root, node, task.id)).id)
     await buildIndex(root)
@@ -431,7 +466,9 @@ export async function distillJournalNow(root, task, distill) {
       root,
       MEMORY_BRANCH,
       ['.pdsh'],
-      `pdsh(${task.id}): distill journal before compaction`,
+      report.mechanical
+        ? `pdsh(${task.id}): distill journal before compaction（机械优先，未调模型）`
+        : `pdsh(${task.id}): distill journal before compaction`,
     )
     report.ok = true
     return report
@@ -451,11 +488,36 @@ export async function distillJournalNow(root, task, distill) {
  * Fail-open two ways: if the model path throws, a single mechanical node keeps
  * the trail (titled by the caller, so the same request overwrites itself the
  * same day instead of accumulating).
+ *
+ * `mechanicalFirst` skips the model entirely when the turn carries enough
+ * extractable action facts (files / commands / errors / conclusions) — see
+ * mechanicalTurnNode() in distill.js. Prose-only turns still go to the model.
  */
-export async function distillTurnNow(root, task, distill, { markdown, summary = '', fallbackTitle = '' } = {}) {
+export async function distillTurnNow(root, task, distill, { markdown, summary = '', fallbackTitle = '', mechanicalFirst = false, mechanicalMinFacts = 2 } = {}) {
   const report = { ok: false, nodes: [], warnings: [] }
   const text = String(markdown ?? '').trim()
   if (!task || !text) return { ...report, reason: 'no-task-or-empty-turn' }
+  const minFacts = Number(mechanicalMinFacts) > 0 ? Number(mechanicalMinFacts) : 2
+  if (mechanicalFirst) {
+    const node = mechanicalTurnNode({ markdown: text, summary, fallbackTitle })
+    if (node.facts.length >= minFacts) {
+      try {
+        const entry = await writeNode(root, node, task.id)
+        await buildIndex(root)
+        report.nodes.push(entry.id)
+        report.mechanical = true
+        report.mechanicalSkippedModel = true
+        report.commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh(${task.id}): 反思蒸馏（机械优先，未调模型）`)
+        report.ok = true
+        report.reason = null
+        return report
+      } catch (error) {
+        report.warnings.push(`mechanical distill failed: ${error?.message ?? error}`)
+      }
+    } else {
+      report.reason = 'mechanical-thin'
+    }
+  }
   if (typeof distill === 'function') {
     try {
       const produced = await distill({ task, summary, journal: text })

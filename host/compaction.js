@@ -19,6 +19,9 @@
  *   - any failure appends `compaction/end { error }` and returns null
  */
 
+import { compressText } from './compress.js'
+import { mechanicalFacts } from './distill.js'
+
 /** Tool-pair balance contribution of one surface event. */
 export function eventDelta(event) {
   const type = event?.type
@@ -92,8 +95,63 @@ export function rangeText(events, maxChars = 24000) {
       parts.push(`工具调用：${event?.data?.name ?? '?'}`)
     }
   }
-  const joined = parts.join('\n\n')
-  return joined.length > maxChars ? `${joined.slice(0, maxChars)}\n…（已截断）` : joined
+  // 送给压缩模型的文本同样先做确定性折叠：日志型区间重复很多，且这一步不花钱。
+  const { text } = compressText(parts.join('\n\n'))
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n…（已截断）` : text
+}
+
+/** 压成一行并截断：摘要里的摘录不能带出换行，省 token 也更整齐。 */
+function oneLine(value, cap = 200) {
+  const line = String(value ?? '').replace(/\s+/g, ' ').trim()
+  return line.length > cap ? `${line.slice(0, cap)}…` : line
+}
+
+/** 第一句（到句末标点为止）：把一条用户诉求压短成能进摘要的一句。 */
+function firstSentence(value, cap = 120) {
+  const line = String(value ?? '').replace(/\s+/g, ' ').trim()
+  const stop = line.search(/[。！？!?]/)
+  return oneLine(stop >= 0 ? line.slice(0, stop + 1) : line, cap)
+}
+
+/**
+ * 到线压缩的确定性摘要：不调模型。
+ *
+ * 折叠区间里的「用户提过什么 / 改了哪些文件 / 跑了什么命令 / 踩了什么错 / 定下
+ * 什么结论」都能用正则捞出来，不值得为它花一次模型调用。为了不丢最新的东西，
+ * 头部和尾部各带一段原文——头部多半是背景，尾部才是刚定下的结论；截断从尾部
+ * 砍起，因为最值钱的事实排在最前面。
+ *
+ * @param {string} text 被折叠区间的正文（rangeText 已经压过一遍）
+ * @param {{maxChars?: number, userLimit?: number, headChars?: number, tailChars?: number}} [options]
+ * @returns {string} 摘要正文；text 为空时返回空串（调用方按失败处理）
+ */
+export function mechanicalCompactionSummary(
+  text,
+  { maxChars = 2000, userLimit = 8, headChars = 400, tailChars = 600 } = {},
+) {
+  const source = String(text ?? '').trim()
+  if (!source) return ''
+  const cap = Number(maxChars) > 0 ? Number(maxChars) : 2000
+  const asks = []
+  for (const match of source.matchAll(/^用户[：:]\s*(.+)$/gm)) {
+    const ask = firstSentence(match[1])
+    if (ask && !asks.includes(ask)) asks.push(ask)
+    if (asks.length >= userLimit) break
+  }
+  const facts = mechanicalFacts(source)
+  const factLines = [
+    ...facts.files.map((file) => `文件 ${file}`),
+    ...facts.commands.map((command) => `命令 ${command}`),
+    ...facts.errors.map((error) => `错误 ${error}`),
+    ...facts.decisions.map((decision) => `结论 ${decision}`),
+  ]
+  const sections = ['（机械摘要：折叠这一步没有调用模型，以下是确定性规则从被折叠的历史里抽出的事实）']
+  if (asks.length) sections.push(`## 用户提过\n\n${asks.map((ask) => `- ${ask}`).join('\n')}`)
+  if (factLines.length) sections.push(`## 抽到的事实\n\n${factLines.map((line) => `- ${line}`).join('\n')}`)
+  sections.push(`## 区间结尾（原文）\n\n${oneLine(source.slice(-tailChars), tailChars)}`)
+  sections.push(`## 区间开头（原文）\n\n${oneLine(source.slice(0, headChars), headChars)}`)
+  const out = sections.join('\n\n').trim()
+  return out.length > cap ? `${out.slice(0, cap).trimEnd()}…（机械摘要已截断）` : out
 }
 
 const newId = (prefix) =>
@@ -105,7 +163,8 @@ const newId = (prefix) =>
  * @param {object} deps
  * @param {object} deps.session   live Session (append/snapshotEvents/surface)
  * @param {(input:{provider:string,model:string,system:string,prompt:string,signal:AbortSignal}) => Promise<string>} deps.summarize
- * @param {(input:{text:string}) => Promise<string>|string} [deps.fallback]  mechanical summary used when the model call fails
+ * @param {(input:{text:string}) => Promise<string>|string} [deps.fallback]  mechanical summary: the whole fold when `mechanicalFirst`, otherwise the fallback for a failed model call
+ * @param {boolean} [deps.mechanicalFirst]  fold with the mechanical summary and never call the model
  * @param {string} deps.provider
  * @param {string} deps.model
  * @param {number} [deps.retainTail]
@@ -122,11 +181,16 @@ export async function performCompaction({
   minNodes = 12,
   turn = null,
   fallback,
+  mechanicalFirst = false,
   protectedSeqs = [],
   signal,
 } = {}) {
   if (!session || typeof session.append !== 'function') return { ok: false, reason: 'no-session' }
-  if (typeof summarize !== 'function') return { ok: false, reason: 'no-summarizer' }
+  // A mechanical fold needs no summariser — the deterministic `fallback` IS the
+  // summary, so a profile with no llm service can still fold its surface.
+  if (typeof summarize !== 'function' && !(mechanicalFirst && typeof fallback === 'function')) {
+    return { ok: false, reason: 'no-summarizer' }
+  }
   // A compaction that runs between turns (the turn/end hook) has no open turn to
   // name. Recording the finished turn number makes the durable log unloadable:
   // the loader's assertCompactionTurn compares the owner with the *open* turn and
@@ -156,36 +220,48 @@ export async function performCompaction({
   const startEvent = session.append('compaction/start', { compactionId, turn: ownerTurn })
   try {
     signal?.throwIfAborted?.()
-    // The fold must not hinge on the model call: a summariser that stops with an
-    // error (measured: `summariser stopped: error`) would otherwise leave the
-    // window full forever. Fall back to a mechanical extract so the surface still
-    // shrinks, and say which one was used.
+    // Which summary lands, in order of preference:
+    //   · `mechanicalFirst` (the host default): never spend a model call on the
+    //     fold — the deterministic extract carries the facts, and the facts were
+    //     already distilled into memory nodes just before this ran;
+    //   · the model, when the project turned the mechanical default off;
+    //   · the mechanical extract again when that model call fails (measured:
+    //     `summariser stopped: error` used to leave the window full forever).
     let summary = ''
     let summaryKind = 'llm'
     let summaryError = null
-    try {
-      summary = String(
-        (await summarize({
-          provider,
-          model,
-          system:
-            '你在为一段对话做压缩摘要。只保留之后还用得上的东西：目标、已经做成的结论、关键取舍与原因、还没解决的问题、必须遵守的约束。用中文，300-600 字，不要寒暄，不要复述过程。',
-          prompt: `以下是需要折叠的对话历史：\n\n${text}`,
-          signal,
-        })) ?? '',
-      ).trim()
-    } catch (error) {
-      summaryError = String(error?.message ?? error)
+    if (mechanicalFirst && typeof fallback === 'function') {
+      summary = String((await fallback({ text })) ?? '').trim()
+      summaryKind = 'mechanical'
+      if (!summary) throw new Error('mechanical summary was empty')
+    } else {
+      try {
+        summary = String(
+          (await summarize({
+            provider,
+            model,
+            system:
+              '你在为一段对话做压缩摘要。只保留之后还用得上的东西：目标、已经做成的结论、关键取舍与原因、还没解决的问题、必须遵守的约束。用中文，300-600 字，不要寒暄，不要复述过程。',
+            prompt: `以下是需要折叠的对话历史：\n\n${text}`,
+            signal,
+          })) ?? '',
+        ).trim()
+      } catch (error) {
+        summaryError = String(error?.message ?? error)
+      }
+      if (!summary) {
+        const alternative =
+          typeof fallback === 'function' ? String((await fallback({ text })) ?? '').trim() : ''
+        if (!alternative) throw new Error(summaryError ?? 'summary was empty')
+        summary = alternative
+        summaryKind = 'fallback'
+      }
     }
-    if (!summary) {
-      const alternative =
-        typeof fallback === 'function' ? String((await fallback({ text })) ?? '').trim() : ''
-      if (!alternative) throw new Error(summaryError ?? 'summary was empty')
-      summary = alternative
-      summaryKind = 'fallback'
-    }
-    const summaryProvider = provider || 'local'
-    const summaryModel = model || 'extractive'
+    // Honest provenance: a mechanical extract did not come from the session’s
+    // route, so it must not be labelled with its provider/model.
+    const mechanicalSummary = summaryKind !== 'llm'
+    const summaryProvider = mechanicalSummary ? 'local' : provider || 'local'
+    const summaryModel = mechanicalSummary ? 'extractive' : model || 'extractive'
 
     const shadowedTokenCount = Math.ceil(text.length / 3)
     // DSH's own backend appends the summary FIRST — while the folded span is

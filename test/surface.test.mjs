@@ -83,8 +83,12 @@ describe('state', () => {
     assert.equal(res.json.status.ok, false)
     assert.deepEqual(res.json.status.issues, ['no-project-root'])
     assert.equal(res.json.continue, null)
-    assert.deepEqual(res.json.session, { id: 's-empty', enabled: true })
+    assert.deepEqual(res.json.session, { id: 's-empty', enabled: true, continueMode: 'continue' })
     assert.ok(res.json.inject && Array.isArray(res.json.inject.cacheKeys))
+    // 压缩与缓存前缀记账：/state 直接可读，省了多少、前缀有没有漂，不靠猜。
+    assert.ok(res.json.inject.compress && typeof res.json.inject.compress.ratio === 'number')
+    assert.ok(Array.isArray(res.json.inject.sections))
+    assert.ok('drift' in res.json.inject)
     assert.equal(typeof res.json.auto.fired, 'number')
   })
 })
@@ -321,6 +325,43 @@ describe('continue.grant (the decision card at the round budget)', () => {
     const noTask = await call('continue.grant', { method: 'POST', body: { session: 's', root, mode: 'close' } })
     assert.equal(noTask.status, 409)
     assert.match(noTask.json.reason, /no active task/)
+  })
+})
+
+describe('continue.mode / continue.consent (the "是否续推？" button)', () => {
+  test('turning continuation off queues the finish route once, and back on withdraws it', async () => {
+    const { root } = await makeRepo({ name: 'consent' })
+    await authorizeProject(root)
+    const started = await call('task.start', { method: 'POST', body: { root, goal: '等用户点头', worktree: false } })
+    assert.equal(started.status, 200)
+
+    const off = await call('continue.mode', { method: 'POST', body: { session: 'ses-consent', root, mode: 'close' } })
+    assert.equal(off.status, 200)
+    assert.equal(off.json.queued, true)
+    const closed = await call('state', { session: 'ses-consent', query: { root } })
+    assert.equal(closed.json.session.continueMode, 'close')
+    assert.equal(closed.json.continue.kind, 'close')
+    assert.equal(closed.json.continue.needConsent, false)
+    assert.match(closed.json.continue.text, /\[PowerDSH 收尾请求\]/)
+
+    // Back on: the finish directive that was never delivered must not fire later.
+    const on = await call('continue.mode', { method: 'POST', body: { session: 'ses-consent', root, mode: 'continue' } })
+    assert.equal(on.status, 200)
+    assert.equal(on.json.queued, false)
+    const back = await call('state', { session: 'ses-consent', query: { root } })
+    assert.equal(back.json.session.continueMode, 'continue')
+    assert.equal(back.json.continue, null)
+  })
+
+  test('continue.consent needs a session and stays harmless on an empty queue', async () => {
+    assert.equal((await call('continue.consent', { method: 'POST', body: { decision: 'accept' } })).status, 400)
+    const accept = await call('continue.consent', { method: 'POST', body: { session: 'ses-consent-empty', decision: 'accept' } })
+    assert.equal(accept.status, 200)
+    assert.equal(accept.json.decision, 'accept')
+    const decline = await call('continue.consent', { method: 'POST', body: { session: 'ses-consent-empty', decision: 'decline' } })
+    assert.equal(decline.status, 200)
+    assert.equal(decline.json.decision, 'decline')
+    assert.equal(decline.json.queued, false)
   })
 })
 

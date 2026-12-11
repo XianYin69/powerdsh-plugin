@@ -30,9 +30,21 @@ import {
 } from './core.js'
 import { authorizeProject, projectStatus } from './project.js'
 import { runDoctor } from './doctor.js'
-import { applyQuality, qualityDirective, runQuality } from './quality.js'
+import { applyQuality, qualityDirective, runQuality, shouldRunQuality } from './quality.js'
 import { readStats, recordStats, summarizeStats } from './stats.js'
 import { describePlan, runMerge } from './merge.js'
+import { buildCodeMap, loadCodeMap, saveCodeMap, sliceFile } from './codemap.js'
+import {
+  estimateSaving,
+  leanPromptSection,
+  peakPromptSection,
+  peakState,
+  readCostLedger,
+  recordCost,
+  searchFrugalSection,
+  summarizeCost,
+  writeCostLedger,
+} from './cost.js'
 import { compressText } from './compress.js'
 import {
   appendJournal,
@@ -65,7 +77,10 @@ import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompact
 let statsSnapshot = null
 
 // 机器判据的现场证据：最近一次项目自检的结论（/state 的 reflect.quality 就是它）。
-const qualityDebug = { ranAt: '', ok: null, command: '', exitCode: null, durationMs: 0, tail: '', lastError: '' }
+const qualityDebug = { ranAt: '', ok: null, command: '', exitCode: null, durationMs: 0, tail: '', lastError: '', skipped: 0 }
+
+// 峰谷省流：最近一轮的档位与本地算账（不联网、不调模型）。
+const costDebug = { peak: false, label: '', multiplier: 1, lastSavedTokens: 0, lastSavedYuan: 0, recorded: 0, errors: 0, codeSavedTokens: 0 }
 
 const bootAt = Date.now()
 const bootInfo = { startedAt: new Date(bootAt).toISOString(), pid: process.pid, commit: null, branch: null, root: null, error: '' }
@@ -170,6 +185,33 @@ const ORCHESTRATION_POLICY = [
   '- 写入类产物一律用中文：`pdsh_task_done` 的节点（标题/摘要/正文/标签）与 `pdsh_journal_note` 的流水都写中文，跟随用户语言；记忆是给人看的，不要写成英文。',
   '- 需要用户拍板时用 `ask_user_question`（带选项的卡片），不要用纯文字提问；宿主会把「提问」当作暂停而不是收尾——纯文字提问会让续推暂停等你回答，答完那轮结束才接上。',
 ].join('\n')
+
+/**
+ * 编程省 token：把「先定位、再切片、最小改动」写成硬规则。
+ * 背景：编程场景最贵的错误是整文件读进来——除了新建文件与真正的大文件，
+ * 绝大多数改动只需要一个符号的位置和几行上下文。
+ */
+const CODING_POLICY = [
+  '## 编程省 token（默认开）',
+  '- 改代码前先 `pdsh_code_map`（默认 delta：只列上次以来变化的文件）或 grep 定位，不要先整文件读。',
+  '- 看具体实现用 `pdsh_code_slice {file, symbol}`（返回该符号 + 文件符号表 + 总行数）；只在新建文件或确实要通读大文件时才整读。',
+  '- 改动只写最小 patch：不重写整个文件，不复制大段未改内容回上下文。',
+  '- 运行命令与测试只看失败摘要：命令后面接 2>&1 | tail -30，别把整份日志灌进来。',
+  '- 同一个文件同一处不要重复读；文件没变就复用已有信息（`pdsh_code_map` 会把未变文件标成 unchanged）。',
+  '- 改完只报：改了哪些文件、为什么、验证命令与结果；不要复述 diff 全文。',
+].join('\n')
+
+async function recordCodeSaving(tokens) {
+  const saved = Math.max(0, Math.round(Number(tokens) || 0))
+  if (!saved) return
+  costDebug.codeSavedTokens += saved
+  try {
+    const ledger = recordCost(await readCostLedger(), { peak: null, codeSavedTokens: saved })
+    await writeCostLedger(ledger)
+  } catch {
+    // 账本写不进去不影响代码动作本身。
+  }
+}
 
 /**
  * Per-session switch, mirrored in memory because the system-prompt callback is
@@ -429,6 +471,7 @@ export function createHandler(ctx, hooks) {
               rounds: sessionId ? autoRounds.get(sessionId)?.rounds ?? 0 : null,
             },
             reflect: { ...reflectDebug, quality: { ...qualityDebug } },
+            cost: { ...summarizeCost(await readCostLedger(), Date.now(), { weekendValley: (status?.config?.peakWeekendValley ?? true) !== false }), debug: { ...costDebug } },
             stats: summarizeStats(await readStats()),
             pressure: mine,
             scope: {
@@ -1186,11 +1229,24 @@ export function createTools(ctx) {
       output,
       execute: async (args, exec) => {
         const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
-        const response = await fetchWithLimit(args.url, exec?.signal)
-        const raw = await response.text()
         const config = root ? await loadConfig(root) : {}
         const cap = Number(args.maxChars ?? config.fetchMaxChars ?? 6000)
-        const text = /<\s*(html|body|div|p)\b/i.test(raw.slice(0, 500)) ? htmlToText(raw) : raw
+        const key = String(args.url)
+        const cached = fetchCache.get(key)
+        const fresh = cached && Date.now() - cached.at < FETCH_CACHE_MS ? cached : null
+        let status = fresh ? fresh.status : 0
+        let finalUrl = fresh ? fresh.url : key
+        let contentType = fresh ? fresh.contentType : ''
+        let text = fresh ? fresh.text : ''
+        if (!fresh) {
+          const response = await fetchWithLimit(args.url, exec?.signal)
+          const raw = await response.text()
+          status = response.status
+          finalUrl = response.url ?? key
+          contentType = response.headers.get('content-type') ?? ''
+          text = /<\s*(html|body|div|p)\b/i.test(raw.slice(0, 500)) ? htmlToText(raw) : raw
+          fetchCache.set(key, { at: Date.now(), status, url: finalUrl, contentType, text })
+        }
         const body = text.length > cap ? `${text.slice(0, cap)}\n… (截断，共 ${text.length} 字符)` : text
         let saved
         if (args.save && root) {
@@ -1200,18 +1256,114 @@ export function createTools(ctx) {
             .slice(0, 80)
           const file = resolveInProject(root, `${slug}.md`, '.pdsh/pages')
           await fs.mkdir(path.dirname(file), { recursive: true })
-          await fs.writeFile(file, `# ${args.url}\n\n抓取时间：${nowIso()}\n状态：${response.status}\n\n${text}\n`, 'utf8')
+          await fs.writeFile(file, `# ${args.url}\n\n抓取时间：${nowIso()}\n状态：${status}\n\n${text}\n`, 'utf8')
           saved = path.relative(root, file)
         }
         return JSON.stringify(
           {
-            ok: response.ok,
-            status: response.status,
-            url: response.url ?? args.url,
-            contentType: response.headers.get('content-type') ?? '',
+            ok: status >= 200 && status < 400,
+            status,
+            url: finalUrl,
+            contentType,
             chars: text.length,
             saved,
+            cached: Boolean(fresh),
             text: body,
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
+      name: 'pdsh_code_map',
+      description:
+        '仓库地图（离线，不调模型）：一次拿到路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件。想定位「改哪里」时先用它，别整文件读。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root: { type: 'string' },
+          delta: { type: 'boolean', description: '只列上次以来有变化的文件（默认 true）。' },
+          maxChars: { type: 'number', description: '返回上限，默认取配置 codeMapMaxChars（6000）。' },
+          maxFiles: { type: 'number', description: '扫描文件数上限（默认 400）。' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const config = await loadConfig(root)
+        const previous = args.delta === false ? null : await loadCodeMap(root)
+        const maxChars = Number(args.maxChars ?? config.codeMapMaxChars ?? 6000)
+        const result = await buildCodeMap(root, { maxChars, maxFiles: Number(args.maxFiles) || 400, previous })
+        try {
+          await saveCodeMap(root, result.map)
+        } catch {
+          // 快照只是省盘读的加速器，写失败不影响本次结果。
+        }
+        return JSON.stringify(
+          {
+            ok: true,
+            files: result.files,
+            changedCount: result.changed.length,
+            changed: result.changed.slice(0, 40),
+            unchanged: result.unchanged,
+            truncated: result.truncated,
+            note: previous ? 'delta 模式：changed 是上次以来变过的文件，其余按 unchanged 复用' : '全量模式（第一次建图）',
+            map: result.text,
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
+      name: 'pdsh_code_slice',
+      description:
+        '按符号名或行区间读一小段（离线，不调模型）：返回该段 + 文件顶层符号表 + 总行数；比整文件读省 token，并按反事实计量省下多少。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          file: { type: 'string', description: '项目内相对路径（正斜杠）。' },
+          symbol: { type: 'string', description: '顶层符号名（函数/类/接口/常量）；优先于起止行。' },
+          start: { type: 'number', description: '起始行（1 起）。' },
+          end: { type: 'number', description: '结束行（含）。' },
+          maxChars: { type: 'number', description: '返回上限，默认取配置 codeSliceMaxChars（4000）。' },
+          root: { type: 'string' },
+        },
+        required: ['file'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const config = await loadConfig(root)
+        const result = await sliceFile(root, args.file, {
+          symbol: args.symbol,
+          start: args.start,
+          end: args.end,
+          maxChars: Number(args.maxChars ?? config.codeSliceMaxChars ?? 4000),
+        })
+        if (!result.ok) {
+          return JSON.stringify({ ok: false, reason: result.reason, outline: (result.symbols || []).map((s) => s.line + ' ' + s.kind + ' ' + s.name) }, null, 2)
+        }
+        void recordCodeSaving(result.savedTokens)
+        return JSON.stringify(
+          {
+            ok: true,
+            file: result.file,
+            totalLines: result.totalLines,
+            from: result.from,
+            to: result.to,
+            capped: result.capped,
+            fullChars: result.fullChars,
+            returnedChars: result.returnedChars,
+            savedTokens: result.savedTokens,
+            outline: result.outline.map((s) => s.line + ' ' + s.kind + ' ' + s.name),
+            text: result.text,
           },
           null,
           2,
@@ -1554,6 +1706,10 @@ const continueQueue = new Map() // sessionId -> { text, taskId, round, at, kind 
  * hook would ask the very same task to close again, forever.
  */
 const closeAsked = new Map()
+
+// 搜索省 token（学自 union-search）：同一 URL 5 分钟内不重复抓取。
+const FETCH_CACHE_MS = 5 * 60 * 1000
+const fetchCache = new Map()
 
 const CONTINUE_TTL_MS = 120_000
 // 排队等页面投递的指令：TTL 内是普通指令；超过 TTL 没人投递（页面关着、宿主
@@ -2685,6 +2841,22 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
     const lastAssistant = recorded?.lastAssistant
     const askedUser = detectQuestion(lastAssistant)
+    // 峰谷省流记账：本地反事实（输出 token × 压缩率），写本地台账；失败一律 fail-open。
+    try {
+      const costState = peakState()
+      // 全天省流：倍率固定 1，不再按峰谷 ×2 算。
+      const sample = estimateSaving({ outputTokens: estimateTokens(lastAssistant), multiplier: 1 })
+      const ledger = recordCost(await readCostLedger(), { peak: costState.peak, ...sample })
+      await writeCostLedger(ledger)
+      costDebug.peak = costState.peak
+      costDebug.label = costState.label
+      costDebug.multiplier = costState.multiplier
+      costDebug.lastSavedTokens = sample.savedTokens
+      costDebug.lastSavedYuan = sample.savedYuan
+      costDebug.recorded += 1
+    } catch {
+      costDebug.errors += 1
+    }
     // 反思：这一轮没把用户的事办完（抛疑问 / 异常结束）时，先把事实存下来
     // （只蒸这一轮），再让续推无视 awaiting-user 与轮次闸门。决策卡仍然停下等我。
     let reflect = { unfulfilled: false, why: 'fulfilled', forceContinue: false, distill: false }
@@ -2699,8 +2871,12 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         config,
       })
       // 机器判据压过启发式：项目自己的自检命令红了，就是"没办完"，而且必须续推。
-      // 没配 qualityCommand 就完全不走这条路（默认关）。
-      if (String(config.qualityCommand ?? '').trim()) {
+      // 没配 qualityCommand 就完全不走这条路（默认关）；默认只在有活动任务时才跑。
+      // 没有活动任务就不跑（每轮十几秒不值）；qualityOnlyWhenTask 设 false 才回到每轮都跑。
+      const activeTask = config.qualityOnlyWhenTask === false ? null : ((await loadState(root))?.activeTask ?? null)
+      const runCheck = shouldRunQuality(config, activeTask)
+      if (!runCheck && String(config.qualityCommand ?? '').trim()) qualityDebug.skipped += 1
+      if (runCheck) {
         try {
           quality = await runQuality(root, { command: config.qualityCommand, timeoutMs: config.qualityTimeoutMs })
           Object.assign(qualityDebug, {
@@ -3006,6 +3182,34 @@ export function wire(ctx, config = {}) {
       }),
     )
   })
+
+  // 编程省 token：先定位再切片、最小 patch、只看失败摘要。
+  if (config?.codingMode !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() => child.systemPrompt.section({ name: 'powerdsh:coding', order: 16, text: CODING_POLICY }))
+    })
+  }
+
+  // 峰谷省流与搜索省 token：高峰期注入精简段，其余时间只注入短的搜索策略。
+  // 每轮装配时现算，所以跨过 09:00/12:00/14:00/18:00 的边界不用重注册。
+  {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:cost',
+          order: 15,
+          text: () => {
+            try {
+              const lean = config?.leanOutput !== false ? leanPromptSection() + '\n\n' : ''
+              return lean + searchFrugalSection()
+            } catch {
+              return ''
+            }
+          },
+        }),
+      )
+    })
+  }
 
   // User-first working policy: obey explicit instructions, think, verify, search.
   if (config?.universalPrompt !== false) {

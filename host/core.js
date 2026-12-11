@@ -67,6 +67,19 @@ export const DEFAULT_CONFIG = {
   // 带着失败尾巴强制续推；绿了不拦。默认空 = 关（不做任何自检）。
   qualityCommand: '',
   qualityTimeoutMs: 300000,
+  // 只在有活动任务时才跑自检：没有任务就没有"办完"可言，一轮十几秒不值。
+  // 想每轮都跑（含纯问答）就设 false。
+  qualityOnlyWhenTask: true,
+  // 全天省流（默认开）：不看峰谷，每一轮都注入精简输出段并本地计量
+  // 反事实省下的 token 与人民币。纯离线、零模型调用。
+  leanOutput: true,
+  // 编程省 token：仓库地图 + 符号切片 + 最小 patch（默认开，纯离线）。
+  codingMode: true,
+  codeMapMaxChars: 6000,
+  codeSliceMaxChars: 4000,
+  // 峰谷口径只在显式打开时才用（默认关：省 token 是常态，不按档位做事）。
+  peakCostMode: false,
+  peakWeekendValley: true,
   // Record each finished turn of the dialogue into the task journal: the raw
   // material distillation works from. Deleted together with the journal when
   // the task closes, so it never outlives the session that produced it.

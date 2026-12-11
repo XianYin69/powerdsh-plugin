@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { applyQuality, qualityDirective, runQuality } from '../host/quality.js'
+import { applyQuality, qualityDirective, runQuality, shouldRunQuality } from '../host/quality.js'
 import { DEFAULT_CONFIG } from '../host/core.js'
 import { cleanupAll, isolateHome, makeRepo } from './helpers.mjs'
 
@@ -45,6 +45,26 @@ describe('runQuality', () => {
   test('the default config keeps the check off (opt-in)', () => {
     assert.equal(DEFAULT_CONFIG.qualityCommand, '')
     assert.equal(DEFAULT_CONFIG.qualityTimeoutMs, 300000)
+    assert.equal(DEFAULT_CONFIG.qualityOnlyWhenTask, true)
+  })
+})
+
+describe('shouldRunQuality', () => {
+  test('no command means no check, whatever the task state', () => {
+    assert.equal(shouldRunQuality({ qualityCommand: '' }, { id: 't-1' }), false)
+    assert.equal(shouldRunQuality({}, null), false)
+    assert.equal(shouldRunQuality({ qualityCommand: '   ' }, { id: 't-1' }), false)
+  })
+
+  test('the default runs only inside a task', () => {
+    assert.equal(shouldRunQuality({ qualityCommand: 'npm test' }, null), false)
+    assert.equal(shouldRunQuality({ qualityCommand: 'npm test' }, { id: 't-1' }), true)
+    assert.equal(shouldRunQuality({ qualityCommand: 'npm test', qualityOnlyWhenTask: true }, null), false)
+  })
+
+  test('qualityOnlyWhenTask=false restores the every-turn check', () => {
+    assert.equal(shouldRunQuality({ qualityCommand: 'npm test', qualityOnlyWhenTask: false }, null), true)
+    assert.equal(shouldRunQuality({ qualityCommand: 'npm test', qualityOnlyWhenTask: false }, { id: 't-1' }), true)
   })
 })
 

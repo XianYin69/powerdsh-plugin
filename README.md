@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 11 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（20 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 13 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（20 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -48,6 +48,8 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
 | `pdsh_memory_merge {root?, apply?, pruneDays?}` | 记忆合并与遗忘：标题相同（忽略日期前缀）的节点合并成一个（保留最新正文，旧的正文/标签/摘要并进来）；`pruneDays` 顺带遗忘更老的节点。默认只报告，`apply=true` 才真的改 |
 | `pdsh_doctor {root?, rebuild?}` | 体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、续推队列落盘往返、配置残留键、记忆索引与节点数、`.pdsh` 可写；`rebuild=true` 时把漂掉的索引重建 |
+| `pdsh_code_map {root?, delta?, maxChars?, maxFiles?}` | 仓库地图（离线）：路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件（未变的复用快照、不读盘） |
+| `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
 
 ### 回答可视化（`pdsh` 代码块 → 卡片）
 
@@ -119,6 +121,13 @@ note: 重启后复查
 | `reflectPromise` | `true` | 「只给了建议/待办却一件没做」也算没办完（已经动过手的轮次里出现「下一步」是回顾，不算） |
 | `qualityCommand` | `（空）` | 每轮结束时跑项目自己的**自检命令**（例如 `npm test`）：红了就是「没办完」，带着失败输出的尾巴强制续推；绿了不拦。默认空 = 关（启发式判据照旧，但机器判据更可信） |
 | `qualityTimeoutMs` | `300000` | 自检命令的超时（毫秒）；超时按失败处理 |
+| `qualityOnlyWhenTask` | `true` | 只在**有活动任务**时才跑自检（纯问答不跑，省下每轮十几秒）；设 `false` 回到每轮都跑 |
+| `leanOutput` | `true` | 全天省流：每一轮都注入精简输出段（去寒暄、技术内容原样、安全确认不压），并在本地台账计量省下的 token 与人民币（不联网、不调模型） |
+| `codingMode` | `true` | 编程省 token：注入「先定位再切片、只写最小 patch」的硬规则，并启用 `pdsh_code_map` / `pdsh_code_slice` 的用量记账；纯离线 |
+| `codeMapMaxChars` | `6000` | 仓库地图单次返回上限（字符）；超出截断并提示用 slice 看具体文件 |
+| `codeSliceMaxChars` | `4000` | 符号切片单次返回上限（字符） |
+| `peakCostMode` | `false` | 可选：按 DeepSeek 峰谷档位细分省流（北京时间工作日 09:00–12:00 / 14:00–18:00 高峰 ×2）；默认关，省 token 是常态 |
+| `peakWeekendValley` | `true` | 只在 `peakCostMode` 打开时有意义：周末全天按谷价 |
 | `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
 | `journalTurns` | `true` | 每轮结束把对话正文追加到任务流水（关掉就只留 `pdsh_journal_note` 的手写记录） |
 | `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
@@ -133,6 +142,23 @@ note: 重启后复查
 | `fetchMaxChars` / `downloadMaxBytes` | 6000 / 50MB | 抓取与下载上限 |
 
 - **省调用账本**：`/pdsh/api?action=state` 的 `stats` 段给"最近 7 天省下的模型调用、机械产出占比、续推投递成功率"。计数器是进程内只涨的，插件在每轮结束时取**差值**累加到 `<DSH_HOME>/powerdsh/stats.json` 当天的桶（只留 60 天），所以重启不清零；设置页顶部直接显示这三个数。没数据时比率是 `null` 而不是假的 0%。
+## 编程省 token（离线，默认开）
+
+编程最贵的动作是「把整个文件读进上下文」。两个离线工具把它拆成更便宜的步骤：
+
+- `pdsh_code_map`：扫出路径 + 顶层符号与行号（JS/TS/Python），默认 **delta**——第二次起只报上次以来变化的文件，未变的复用 `.pdsh` 外的快照（`${DSH_HOME}/powerdsh/code-maps/`），不再读盘。
+- `pdsh_code_slice {file, symbol}`：只取那个符号到下一个顶层符号之间的内容，附文件符号表与总行数；返回里带 `savedTokens`（按整文件反事实算），会累加进省流账本的 `codeSavedTokens`。
+- 配套规则（`powerdsh:coding` 段）：先地图/`grep` 定位再切片、只写最小 patch、命令接 `2>&1 | tail -30`、同一文件不重复读、改完只报改了哪些文件与验证结果。
+- 新建文件与确实要通读的大文件仍走普通读写：这两类没法靠切片省。
+
+## 峰谷省流与搜索省 token（全部离线）
+
+学自三个同类插件，但**不联网、不调远端模型**：
+
+- **峰谷判定**（学自 `dsh-peak-cost-mode`）：北京时间周一至周五 `09:00–12:00` / `14:00–18:00` 为高峰（单价 ×2），周末全天谷价。高峰期往系统提示注入「高峰省流」段——去掉寒暄与铺垫，但代码、命令、路径、报错原文、数字一律原样保留，安全警告与不可逆操作确认不许压。
+- **反事实记账**（同上学来的口径）：每轮按 `estimateTokens(回复)` 与压缩率 `0.35` 估算"不开省流会多花多少 token"，按低谷输出价折算人民币（高峰 ×2），落 `${DSH_HOME}/powerdsh/cost.json`，按北京日期分桶留 60 天。面板显示当前档位与今日省下。
+- **搜索省 token**（学自 `dsh-union-search`）：同一 URL 5 分钟内不重复抓取（`pdsh_fetch` 自带 LRU，命中时返回带 `cached: true`）；提示里固定五条纪律——缓存优先、只要片段、单条摘录 ≤300 字符、不支持翻页就直说、同一段指导一轮只写一次。
+- **压缩仍用我们自己的机械摘要**（`billion-context` 的语义压缩要模型调用，与"不依赖远端模型"冲突，所以只吸收它的口径：事实优先、超预算从尾截断、先排版再压缩）。
 - **跑的是哪版**：`/pdsh/api?action=state` 返回 `boot: { startedAt, pid, commit, branch, root }`——`host/` 不热重载，这一项直接回答「现在的进程是不是我刚改的那版」，不用再去比进程启动时间和提交时间。
 
 ## 自测
@@ -160,7 +186,7 @@ index.js           主机入口（全部逻辑在 host/）
 host/core.js       项目定位、git plumbing、注册表、配置/状态、工具函数
 host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目状态
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
-host/surface.js    HTTP 路由（/pdsh/api）+ 11 个工具 + 系统提示词 + Cordis 接线
+host/surface.js    HTTP 路由（/pdsh/api）+ 13 个工具 + 系统提示词 + Cordis 接线
 client.js          看板 tab、输入框开关、状态条、设置页、工具卡片
 test/              node:test 自测（helpers + core/project/memory/task-flow/surface
                    + continue/journal-turn/wiring/client-boot）

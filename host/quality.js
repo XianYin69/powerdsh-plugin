@@ -54,6 +54,16 @@ export function applyQuality(reflect, quality) {
   return { ...(reflect ?? {}), unfulfilled: true, forceContinue: true, why: 'quality-failed', quality }
 }
 
+/**
+ * 该不该跑自检。默认只在有活动任务时跑：没有任务就没有"办完"可言，一轮十几秒不值。
+ * config.qualityOnlyWhenTask 为 false 时回到"每轮都跑"。
+ */
+export function shouldRunQuality(config = {}, activeTask = null) {
+  if (!String(config?.qualityCommand ?? '').trim()) return false
+  if (config?.qualityOnlyWhenTask === false) return true
+  return Boolean(activeTask)
+}
+
 /** 拼进续推指令的失败尾巴（绿了/没跑就是空串）。 */
 export function qualityDirective(quality, { max = 1200 } = {}) {
   if (!quality?.ran || quality.ok) return ''

@@ -414,6 +414,17 @@ window.__ModuleLoader__.load({
       'settings.quality': '每轮自检命令',
       'settings.qualityPlaceholder': '例如 npm test',
       'settings.qualityHint': '每轮结束时跑这条命令：红了就是"没办完"，带着失败输出强制续推；留空 = 关（默认关）。',
+      'settings.qualityTaskOnly': '只在有任务时自检',
+      'settings.costTitle': '峰谷省流（本地计量，不联网）',
+      'settings.costNow': '当前档位',
+      'settings.costPeak': '高峰 ×2',
+      'settings.costValley': '低谷 ×1',
+      'settings.costAlways': '全天精简（不看峰谷）',
+      'settings.costCode': '代码省下',
+      'settings.coding': '编程省 token',
+      'settings.codingHint': '先用 pdsh_code_map / pdsh_code_slice 定位，只写最小 patch；关掉则回到普通提示。',
+      'settings.costSaved': '今日反事实省下',
+      'settings.qualityTaskOnlyHint': '没有活动任务（纯问答）就不跑，省下每轮十几秒；关掉则每轮都跑。',
       'settings.autoContinue': '自动续推对话',
       'settings.autoContinueNoTask': '没有任务时也继续推进（"我做完了"就是关掉它）',
       'settings.autoContinueNoTaskHint': '关掉后只有开过 pdsh_task_start 的会话才续推；在这里打开就等于撤销"我做完了"。',
@@ -533,6 +544,17 @@ window.__ModuleLoader__.load({
       'settings.quality': 'Per-turn quality command',
       'settings.qualityPlaceholder': 'e.g. npm test',
       'settings.qualityHint': 'Run at every turn end: red means "not done" and forces a continuation carrying the failure output; empty = off (default off).',
+      'settings.qualityTaskOnly': 'Only check inside a task',
+      'settings.costTitle': 'Peak/valley savings (local metering, offline)',
+      'settings.costNow': 'Current tier',
+      'settings.costPeak': 'Peak ×2',
+      'settings.costValley': 'Valley ×1',
+      'settings.costAlways': 'Always lean (no peak gating)',
+      'settings.costCode': 'Code saved',
+      'settings.coding': 'Coding token saver',
+      'settings.codingHint': 'Locate with pdsh_code_map / pdsh_code_slice first, then patch minimally; off restores plain prompting.',
+      'settings.costSaved': 'Saved today (counterfactual)',
+      'settings.qualityTaskOnlyHint': 'Skip when there is no active task (plain Q&A), saving the seconds per turn; turn off to run every turn.',
       'settings.autoContinue': 'Auto-continue the conversation',
       'settings.autoContinueNoTask': 'Keep going even with no active task ("I am done" turns this off)',
       'settings.autoContinueNoTaskHint': 'When off, only sessions with an open pdsh_task_start continue; turn it back on here to undo "I am done".',
@@ -1881,6 +1903,7 @@ window.__ModuleLoader__.load({
           var projects = (data && data.projects) || []
           var root = status.root
           var stats = data && data.stats
+  var cost = data && data.cost
 
           function runDoctorSelfCheck() {
             if (!root || doctorBusy) return
@@ -1948,6 +1971,24 @@ window.__ModuleLoader__.load({
                   }),
                 )
               : null,
+            cost
+              ? h(
+                  'div',
+                  { style: { margin: '2px 0 12px', fontSize: 11, lineHeight: 1.8, color: C.sub } },
+                  h('div', { style: { fontWeight: 600, color: C.text } }, t('settings.costTitle')),
+                  h(
+                    'div',
+                    null,
+                    t('settings.costNow') + ': ' + t('settings.costAlways'),
+                  ),
+                  h(
+                    'div',
+                    null,
+                    t('settings.costSaved') + ': ' + Math.round(cost.today.savedTokens) + ' tokens · ¥' + Number(cost.today.savedYuan || 0).toFixed(4) +
+                      ' · ' + t('settings.costCode') + ': ' + Math.round(cost.today.codeSavedTokens || 0) + ' tokens',
+                  ),
+                )
+              : null,
             stats && stats.derived
               ? h(
                   'div',
@@ -2004,6 +2045,12 @@ window.__ModuleLoader__.load({
                   row(t('settings.quality'), input(config.qualityCommand || '', function (value) {
                     saveConfig({ qualityCommand: value })
                   }, { width: 260, placeholder: t('settings.qualityPlaceholder') }), t('settings.qualityHint')),
+                  row(t('settings.qualityTaskOnly'), toggle(config.qualityOnlyWhenTask !== false, function (value) {
+                    saveConfig({ qualityOnlyWhenTask: value })
+                  }), t('settings.qualityTaskOnlyHint')),
+                  row(t('settings.coding'), toggle(config.codingMode !== false, function (value) {
+                    saveConfig({ codingMode: value })
+                  }), t('settings.codingHint')),
                   row(t('settings.distill'), toggle(config.distillWithLlm === true, function (value) {
                     saveConfig({ distillWithLlm: value })
                   }), t('settings.distillHint')),

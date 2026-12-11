@@ -212,14 +212,14 @@ describe('auto-adoption works without a git repo too', () => {
 })
 
 describe('wire()', () => {
-  test('registers the HTTP route, the policy sections and all eleven tools', async () => {
+  test('registers the HTTP route, the policy sections and all thirteen tools', async () => {
     const { recorded } = await wiredProject()
     assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
-    assert.deepEqual(sections, ['powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:user-first'])
-    assert.equal(recorded.tools.length, 11)
-    for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_fanout', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor']) {
+    assert.deepEqual(sections, ['powerdsh:coding', 'powerdsh:cost', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:user-first'])
+    assert.equal(recorded.tools.length, 13)
+    for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_fanout', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_code_map', 'pdsh_code_slice']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
     }
     assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')
@@ -651,6 +651,9 @@ describe('反思（reflection）：一轮没办完就不许停', () => {
     await writeJson(configPath(root), {
       ...(await import('../host/core.js')).DEFAULT_CONFIG,
       qualityCommand: 'node fail.js',
+      // 这个用例测的是"红判据压过启发式"，不测"要不要跑"：显式指定每轮都跑。
+      // 默认 qualityOnlyWhenTask 是 true，没有活动任务时自检会被跳过（另一条用例管那个）。
+      qualityOnlyWhenTask: false,
     })
     const readReflect = async () => {
       const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id, root })
@@ -671,5 +674,27 @@ describe('反思（reflection）：一轮没办完就不许停', () => {
     })
     assert.match(queued.text, /项目自检失败/, '续推指令带着失败尾巴')
     assert.match(queued.text, /3 tests failed/)
+  })
+
+  test('the default skips the self-check when there is no active task', async () => {
+    const { root, session, recorded } = await wiredProject({ name: 'wiring-quality-idle' })
+    await fs.writeFile(path.join(root, 'fail.js'), "process.exitCode = 1\n")
+    await writeJson(configPath(root), {
+      ...(await import('../host/core.js')).DEFAULT_CONFIG,
+      qualityCommand: 'node fail.js',
+    })
+    const readReflect = async () => {
+      const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id, root })
+      return state.status === 200 ? state.json.reflect : false
+    }
+    const before = await settle(readReflect)
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+    const after = await settle(async () => {
+      const reflect = await readReflect()
+      return reflect && reflect.checked > before.checked ? reflect : false
+    })
+    assert.equal(after.unfulfilled - before.unfulfilled, 0, '没有任务就不自检，红脚本不影响判定')
+    assert.equal(after.quality.skipped - before.quality.skipped, 1, '跳过要记账，别和"没配"混在一起')
+    assert.equal(after.quality.ranAt, before.quality.ranAt, '没有真的跑')
   })
 })

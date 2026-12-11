@@ -34,6 +34,12 @@ import { applyQuality, qualityDirective, runQuality, shouldRunQuality } from './
 import { readStats, recordStats, summarizeStats } from './stats.js'
 import { describePlan, runMerge } from './merge.js'
 import { buildCodeMap, loadCodeMap, saveCodeMap, sliceFile } from './codemap.js'
+import { estimateUsage, extractUsage } from './tokens.js'
+import { thinkingPromptSection } from './thinking.js'
+import { scopePromptSection } from './scope.js'
+import { extractTodos, readRules, readTodos, rulesSection, saveTodos, todoSection } from './relay.js'
+import { hmrStatus, setHmr } from './hotreload.js'
+import { pushWithRetry, syncStatus } from './sync.js'
 import {
   estimateSaving,
   leanPromptSection,
@@ -41,6 +47,7 @@ import {
   peakState,
   readCostLedger,
   recordCost,
+  recordTurnSample,
   searchFrugalSection,
   summarizeCost,
   writeCostLedger,
@@ -1371,6 +1378,55 @@ export function createTools(ctx) {
       },
     },
     {
+      name: 'pdsh_hot_reload',
+      description:
+        '本地热刷新开关：查看或修改当前 profile 的 hmr.root（是否包含本插件目录），写入前备份 profile 的 package.json。打开并重启一次后，host/ 改动由宿主热刷新；不支持时仍回退为重启。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'status | enable | disable' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args) => {
+        const pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+        const home = dshHome()
+        if (args.action === 'status') {
+          return JSON.stringify({ ok: true, ...(await hmrStatus(home, pluginDir)) }, null, 2)
+        }
+        if (args.action === 'enable' || args.action === 'disable') {
+          return JSON.stringify(await setHmr(home, pluginDir, args.action === 'enable'), null, 2)
+        }
+        return JSON.stringify({ ok: false, reason: 'action must be status, enable or disable' })
+      },
+    },
+    {
+      name: 'pdsh_push',
+      description:
+        '把当前分支推到上游：失败按 1×、2× 退避重试（最多 5 次），返回推前/推后的 ahead/behind，让人一眼看出「还没同步」。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root: { type: 'string', description: '项目根（默认本会话根）。' },
+          action: { type: 'string', description: 'status（只看同步状态，默认）| push（真的推）' },
+          attempts: { type: 'number', description: '最多试几次，1..5，默认 3。' },
+        },
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const before = await syncStatus(root)
+        if (args.action !== 'push') return JSON.stringify({ ok: before.ok, before }, null, 2)
+        const pushed = await pushWithRetry(root, { attempts: args.attempts })
+        const after = await syncStatus(root)
+        return JSON.stringify({ ok: pushed.ok, pushed, before, after }, null, 2)
+      },
+    },
+    {
       name: 'pdsh_download',
       description:
         '用本机网络把一个文件下载进当前项目（默认 .pdsh/downloads/），返回本地路径与字节数；有上限（默认 50MB），路径会被限制在项目根目录内。',
@@ -1502,7 +1558,7 @@ async function refreshMemory(root) {
     const { text, stats } = compressText(raw)
     memoryCache.set(keyOf(root), text)
     injectDebug.compress = stats
-    injectDebug.sections = sectionBudget(text)
+    injectDebug.sections = sectionBudget(text, config, relayCache.get(keyOf(root)) ?? null)
   } catch {
     memoryCache.set(keyOf(root), '')
   }
@@ -1615,11 +1671,41 @@ const injectDebug = {
 }
 
 const sectionTokens = (text) => (text ? estimateTokens(text) : 0)
-const sectionBudget = (memoryText) => [
-  { name: 'powerdsh:user-first', order: 10, chars: UNIVERSAL_PROMPT.length, tokens: sectionTokens(UNIVERSAL_PROMPT) },
-  { name: 'powerdsh:orchestration', order: 200, chars: ORCHESTRATION_POLICY.length, tokens: sectionTokens(ORCHESTRATION_POLICY) },
-  { name: 'powerdsh:memory', order: MEMORY_SECTION_ORDER, chars: memoryText.length, tokens: sectionTokens(memoryText) },
-]
+const sectionBudget = (memoryText, config = {}, relay = null) => {
+  const cost = () => {
+    const lean = config.leanOutput !== false ? leanPromptSection() + '\n\n' : ''
+    return lean + searchFrugalSection()
+  }
+  const list = []
+  if (config.universalPrompt !== false) {
+    list.push({ name: 'powerdsh:user-first', order: 10, chars: UNIVERSAL_PROMPT.length, tokens: sectionTokens(UNIVERSAL_PROMPT) })
+  }
+  if (config.scopeDeclare !== false) {
+    const text = scopePromptSection()
+    list.push({ name: 'powerdsh:scope', order: 13, chars: text.length, tokens: sectionTokens(text) })
+  }
+  if (config.leanThinking !== false) {
+    const text = thinkingPromptSection()
+    list.push({ name: 'powerdsh:thinking', order: 14, chars: text.length, tokens: sectionTokens(text) })
+  }
+  // 省流段无条件注册，所以这里也无条件计入。
+  {
+    const text = cost()
+    list.push({ name: 'powerdsh:cost', order: 15, chars: text.length, tokens: sectionTokens(text) })
+  }
+  if (config.codingMode !== false) {
+    list.push({ name: 'powerdsh:coding', order: 16, chars: CODING_POLICY.length, tokens: sectionTokens(CODING_POLICY) })
+  }
+  if (relay?.rules) {
+    list.push({ name: 'powerdsh:rules', order: 240, chars: relay.rules.length, tokens: sectionTokens(relay.rules) })
+  }
+  if (relay?.todo) {
+    list.push({ name: 'powerdsh:todo', order: 241, chars: relay.todo.length, tokens: sectionTokens(relay.todo) })
+  }
+  list.push({ name: 'powerdsh:orchestration', order: 200, chars: ORCHESTRATION_POLICY.length, tokens: sectionTokens(ORCHESTRATION_POLICY) })
+  list.push({ name: 'powerdsh:memory', order: MEMORY_SECTION_ORDER, chars: memoryText.length, tokens: sectionTokens(memoryText) })
+  return list
+}
 
 /**
  * Auto-continue bookkeeping. A task that is still open when a clean turn ends
@@ -2798,6 +2884,17 @@ export async function recordTurn(session, { turn, reason } = {}, root, config) {
       journalDebug.skipped += 1
       return { ok: false, reason: 'empty-turn', lastAssistant, tools, mutated }
     }
+    // 待办接力：把这一轮最后一次 todo_write 落盘，压缩或重启后仍能接着做。
+    const todos = extractTodos(scoped)
+    if (todos && config?.relayTodos !== false) {
+      try {
+        await saveTodos(root, todos)
+        const cached = relayCache.get(keyOf(root))
+        if (cached) relayCache.set(keyOf(root), { ...cached, todo: todoSection(todos) })
+      } catch {
+        /* fail-open：接力状态写不进去，不能影响这一轮 */
+      }
+    }
     const state = await loadState(root)
     const taskId = state.activeTask?.id ?? 'ad-hoc'
     const file = await appendJournal(root, taskId, markdown)
@@ -2810,7 +2907,17 @@ export async function recordTurn(session, { turn, reason } = {}, root, config) {
     }
     journalDebug.turns += 1
     journalDebug.chars += markdown.length
-    return { ok: true, task: taskId, file: path.relative(root, file), chars: markdown.length, lastAssistant, tools, mutated, markdown }
+    return {
+      ok: true,
+      task: taskId,
+      file: path.relative(root, file),
+      chars: markdown.length,
+      lastAssistant,
+      tools,
+      mutated,
+      markdown,
+      usage: extractUsage(scoped),
+    }
   } catch (error) {
     journalDebug.skipped += 1
     journalDebug.lastError = String(error?.message ?? error)
@@ -2846,8 +2953,33 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
       const costState = peakState()
       // 全天省流：倍率固定 1，不再按峰谷 ×2 算。
       const sample = estimateSaving({ outputTokens: estimateTokens(lastAssistant), multiplier: 1 })
-      const ledger = recordCost(await readCostLedger(), { peak: costState.peak, ...sample })
-      await writeCostLedger(ledger)
+      // token 分解：有真实 usage 用真实的，没有就退回本地估算并标 estimated。
+      const realUsage = recorded?.usage
+      const tokens = realUsage && realUsage.found
+        ? realUsage
+        : estimateUsage({ lastAssistant, ourPromptChars: injectDebug.lastBytes || 0, tools: recorded?.tools })
+      const ledger = recordCost(await readCostLedger(), {
+        peak: costState.peak,
+        ...sample,
+        inTokens: tokens.inTokens,
+        outTokens: tokens.outTokens,
+        cachedTokens: tokens.cachedTokens,
+        reasoningTokens: tokens.reasoningTokens || 0,
+        toolCalls: Array.isArray(recorded?.tools) ? recorded.tools.length : 0,
+        turns: 1,
+      })
+      // 轮次流水：同一份台账里留最近若干轮的分解，面板能回答「哪一轮最贵」。
+      await writeCostLedger(
+        recordTurnSample(ledger, {
+          turn: payload?.turn,
+          inTokens: tokens.inTokens,
+          outTokens: tokens.outTokens,
+          cachedTokens: tokens.cachedTokens,
+          reasoningTokens: tokens.reasoningTokens || 0,
+          toolCalls: Array.isArray(recorded?.tools) ? recorded.tools.length : 0,
+          estimated: !(realUsage && realUsage.found),
+        }),
+      )
       costDebug.peak = costState.peak
       costDebug.label = costState.label
       costDebug.multiplier = costState.multiplier
@@ -3101,6 +3233,20 @@ function resolveRootSync(context) {
 
 async function refreshForRoot(root) {
   await refreshMemory(root)
+  await refreshRelay(root)
+}
+
+const relayCache = new Map() // root key -> { rules, todo }
+
+/** 读 rules.md 与 todos.json，缓存成两段注入文本。 */
+async function refreshRelay(root) {
+  try {
+    const rules = await readRules(root)
+    const items = await readTodos(root)
+    relayCache.set(keyOf(root), { rules: rulesSection(rules), todo: todoSection(items) })
+  } catch {
+    relayCache.set(keyOf(root), { rules: '', todo: '' })
+  }
 }
 
 // ---------------------------------------------------------------- wiring
@@ -3182,6 +3328,48 @@ export function wire(ctx, config = {}) {
       }),
     )
   })
+
+  // 项目规则与待办接力：压缩/重启后不必重新解释、重新列计划（默认开）。
+  if (config?.relayRules !== false || config?.relayTodos !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:relay',
+          order: 240,
+          text: (context) => {
+            try {
+              const root = resolveRootSync(context)
+              if (!root) return ''
+              const cached = relayCache.get(keyOf(root))
+              if (!cached) {
+                void refreshRelay(root)
+                return ''
+              }
+              return [config?.relayRules !== false ? cached.rules : '', config?.relayTodos !== false ? cached.todo : '']
+                .filter(Boolean)
+                .join('\n\n')
+            } catch {
+              return ''
+            }
+          },
+        }),
+      )
+    })
+  }
+
+  // 任务性质声明：减少过度拒答（默认开）。
+  if (config?.scopeDeclare !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() => child.systemPrompt.section({ name: 'powerdsh:scope', order: 13, text: scopePromptSection() }))
+    })
+  }
+
+  // 简化思考：有结论就停、不重复论证（默认开）。
+  if (config?.leanThinking !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() => child.systemPrompt.section({ name: 'powerdsh:thinking', order: 14, text: thinkingPromptSection() }))
+    })
+  }
 
   // 编程省 token：先定位再切片、最小 patch、只看失败摘要。
   if (config?.codingMode !== false) {

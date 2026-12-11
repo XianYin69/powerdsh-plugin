@@ -14,10 +14,14 @@ import {
   peakState,
   readCostLedger,
   recordCost,
+  recordTurnSample,
+  RECENT_TURNS,
   searchFrugalSection,
   summarizeCost,
+  summarizeRecentTurns,
 } from '../host/cost.js'
 import { chinaNowAt } from '../host/cost.js'
+
 
 /** 北京挂钟（无夏令时）→ epoch 毫秒。month 从 1 起。 */
 function bj(y, month, day, hour, minute = 0, ms = 0) {
@@ -117,3 +121,45 @@ test('peakState reports the tier and multiplier together', () => {
   assert.equal(midday.multiplier, PEAK_MULTIPLIER)
   assert.equal(midday.label, '周一至周五 9:00-12:00 / 14:00-18:00')
 })
+test('recordTurnSample: 一轮一条，超出上限只留最近 N 轮', () => {
+  let store = { version: 1, days: {} }
+  for (let i = 1; i <= RECENT_TURNS + 5; i += 1) {
+    store = recordTurnSample(store, { turn: i, inTokens: 100, outTokens: 10, cachedTokens: 50, reasoningTokens: 2, toolCalls: 1 }, 1_770_000_000_000 + i)
+  }
+  assert.equal(store.recent.length, RECENT_TURNS)
+  assert.equal(store.recent[store.recent.length - 1].turn, RECENT_TURNS + 5)
+  assert.equal(store.recent[0].turn, 6)
+  assert.equal(store.recent[0].estimated, false)
+})
+
+test('summarizeRecentTurns: 平均值、缓存命中率与最贵一轮', () => {
+  let store = { version: 1, days: {} }
+  store = recordTurnSample(store, { turn: 1, inTokens: 100, outTokens: 10, cachedTokens: 50, toolCalls: 2 })
+  store = recordTurnSample(store, { turn: 2, inTokens: 300, outTokens: 90, cachedTokens: 150, toolCalls: 4, estimated: true })
+  const summary = summarizeRecentTurns(store)
+  assert.equal(summary.count, 2)
+  assert.equal(summary.avgIn, 200)
+  assert.equal(summary.avgOut, 50)
+  assert.equal(summary.avgCached, 100)
+  assert.equal(summary.cacheHitRate, 0.5)
+  assert.equal(summary.topByOut.turn, 2)
+  assert.equal(summary.lastTurn.turn, 2)
+})
+
+test('summarizeRecentTurns: 没有流水时全为 null', () => {
+  const summary = summarizeRecentTurns({ version: 1, days: {}, recent: [] })
+  assert.equal(summary.count, 0)
+  assert.equal(summary.avgIn, null)
+  assert.equal(summary.topByOut, null)
+})
+
+test('summarizeCost 带上轮次流水；readCostLedger 读回后仍在', async () => {
+  let store = { version: 1, days: {} }
+  store = recordCost(store, { peak: false, savedTokens: 30, savedYuan: 0.1, inTokens: 200, outTokens: 20, cachedTokens: 100, turns: 1 })
+  store = recordTurnSample(store, { turn: 3, inTokens: 200, outTokens: 20, cachedTokens: 100 })
+  const summary = summarizeCost(store)
+  assert.equal(summary.recent.count, 1)
+  assert.equal(summary.recent.lastTurn.turn, 3)
+  assert.equal(store.days[dayKey()].inTokens, 200)
+})
+

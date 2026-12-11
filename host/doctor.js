@@ -21,6 +21,7 @@ import {
   writeContinueQueue,
 } from './core.js'
 import { buildIndex, loadIndex } from './memory.js'
+import { syncStatus } from './sync.js'
 
 /** One check: never throws — a broken probe becomes ok:false with the reason. */
 async function check(id, title, fn) {
@@ -66,6 +67,21 @@ export async function runDoctor(root, { boot = null, hydration = false, rebuild 
         detail: same
           ? `进程 ${boot.commit} = 仓库 HEAD ${headSha}（host/ 改动已生效）`
           : `进程跑的是 ${boot?.commit ?? '?'}，仓库 HEAD 是 ${headSha} —— host/ 改动要重启 DSH 才生效`,
+      }
+    }),
+  )
+
+  checks.push(
+    await check('sync', '本地与远端是否同步', async () => {
+      const status = await syncStatus(root)
+      if (!status.ok) return { ok: false, detail: `读不到同步状态：${status.reason ?? 'unknown'}` }
+      if (status.reason === 'no-upstream') return { ok: true, detail: '这个分支没有上游，不需要同步' }
+      if (status.ahead === null) return { ok: false, detail: `上游 ${status.upstream ?? '?'} 在，但算不出 ahead/behind` }
+      return {
+        ok: status.synced,
+        detail: status.synced
+          ? `与 ${status.upstream} 一致（${status.head}）`
+          : `${status.upstream}：领先 ${status.ahead} 个、落后 ${status.behind} 个提交 —— 用 pdsh_push 推`,
       }
     }),
   )

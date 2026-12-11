@@ -421,9 +421,22 @@ window.__ModuleLoader__.load({
       'settings.costValley': '低谷 ×1',
       'settings.costAlways': '全天精简（不看峰谷）',
       'settings.costCode': '代码省下',
+      'settings.costTokens': '今日 token 分解',
+      'settings.costIn': '输入',
+      'settings.costOut': '输出',
+      'settings.costCached': '缓存命中',
+      'settings.costThinking': '思考',
+      'settings.costTools': '工具调用',
       'settings.coding': '编程省 token',
       'settings.codingHint': '先用 pdsh_code_map / pdsh_code_slice 定位，只写最小 patch；关掉则回到普通提示。',
+      'settings.thinking': '简化思考',
+      'settings.thinkingHint': '有结论就停、不重复论证、不空转；安全确认照常。',
+      'settings.scope': '任务性质声明',
+      'settings.scopeHint': '声明这是授权范围内的本地工程任务，减少空泛的安全话术；真实边界不放宽。',
       'settings.costSaved': '今日反事实省下',
+ 'settings.costRecent': '最近几轮',
+ 'settings.costRecentLine': '平均 入 {in} / 出 {out} · 缓存命中 {hit} · 最贵一轮 出 {top}',
+ 'settings.costRecentNone': '还没有轮次流水（这一版跑起来后才有）',
       'settings.qualityTaskOnlyHint': '没有活动任务（纯问答）就不跑，省下每轮十几秒；关掉则每轮都跑。',
       'settings.autoContinue': '自动续推对话',
       'settings.autoContinueNoTask': '没有任务时也继续推进（"我做完了"就是关掉它）',
@@ -551,9 +564,22 @@ window.__ModuleLoader__.load({
       'settings.costValley': 'Valley ×1',
       'settings.costAlways': 'Always lean (no peak gating)',
       'settings.costCode': 'Code saved',
+      'settings.costTokens': 'Token breakdown today',
+      'settings.costIn': 'in',
+      'settings.costOut': 'out',
+      'settings.costCached': 'cached',
+      'settings.costThinking': 'thinking',
+      'settings.costTools': 'tool calls',
       'settings.coding': 'Coding token saver',
       'settings.codingHint': 'Locate with pdsh_code_map / pdsh_code_slice first, then patch minimally; off restores plain prompting.',
+      'settings.thinking': 'Lean thinking',
+      'settings.thinkingHint': 'Stop once you have the answer, no re-arguing, no spinning; safety checks stay.',
+      'settings.scope': 'Scope declaration',
+      'settings.scopeHint': 'Declares authorized local engineering work to cut boilerplate refusals; real limits stay.',
       'settings.costSaved': 'Saved today (counterfactual)',
+ 'settings.costRecent': 'Recent turns',
+ 'settings.costRecentLine': 'avg in {in} / out {out} · cache hit {hit} · costliest turn out {top}',
+ 'settings.costRecentNone': 'No per-turn samples yet (available after this version runs)',
       'settings.qualityTaskOnlyHint': 'Skip when there is no active task (plain Q&A), saving the seconds per turn; turn off to run every turn.',
       'settings.autoContinue': 'Auto-continue the conversation',
       'settings.autoContinueNoTask': 'Keep going even with no active task ("I am done" turns this off)',
@@ -1987,6 +2013,26 @@ window.__ModuleLoader__.load({
                     t('settings.costSaved') + ': ' + Math.round(cost.today.savedTokens) + ' tokens · ¥' + Number(cost.today.savedYuan || 0).toFixed(4) +
                       ' · ' + t('settings.costCode') + ': ' + Math.round(cost.today.codeSavedTokens || 0) + ' tokens',
                   ),
+                  h(
+                    'div',
+                    null,
+                    t('settings.costTokens') + ': ' + t('settings.costIn') + ' ' + Math.round(cost.today.inTokens || 0) +
+                      ' · ' + t('settings.costOut') + ' ' + Math.round(cost.today.outTokens || 0) +
+                      ' · ' + t('settings.costCached') + ' ' + Math.round(cost.today.cachedTokens || 0) +
+                      ' · ' + t('settings.costThinking') + ' ' + Math.round(cost.today.reasoningTokens || 0) +
+                      ' · ' + t('settings.costTools') + ' ' + Math.round(cost.today.toolCalls || 0),
+                  ),
+                  h(
+                    'div',
+                    null,
+                    t('settings.costRecent') + ': ' + (cost.recent && cost.recent.count
+                      ? t('settings.costRecentLine')
+                          .replace('{in}', String(cost.recent.avgIn))
+                          .replace('{out}', String(cost.recent.avgOut))
+                          .replace('{hit}', cost.recent.cacheHitRate === null ? '-' : Math.round(cost.recent.cacheHitRate * 100) + '%')
+                          .replace('{top}', String(cost.recent.topByOut?.out ?? '-'))
+                      : t('settings.costRecentNone')),
+                  ),
                 )
               : null,
             stats && stats.derived
@@ -2051,6 +2097,12 @@ window.__ModuleLoader__.load({
                   row(t('settings.coding'), toggle(config.codingMode !== false, function (value) {
                     saveConfig({ codingMode: value })
                   }), t('settings.codingHint')),
+                  row(t('settings.thinking'), toggle(config.leanThinking !== false, function (value) {
+                    saveConfig({ leanThinking: value })
+                  }), t('settings.thinkingHint')),
+                  row(t('settings.scope'), toggle(config.scopeDeclare !== false, function (value) {
+                    saveConfig({ scopeDeclare: value })
+                  }), t('settings.scopeHint')),
                   row(t('settings.distill'), toggle(config.distillWithLlm === true, function (value) {
                     saveConfig({ distillWithLlm: value })
                   }), t('settings.distillHint')),

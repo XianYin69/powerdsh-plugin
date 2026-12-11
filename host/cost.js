@@ -130,8 +130,55 @@ export function costPath() {
 /** 本地台账：按北京日期分桶，留 60 天，重启不丢。 */
 export async function readCostLedger() {
   const raw = await readJson(costPath(), null)
-  if (!raw || typeof raw !== 'object' || typeof raw.days !== 'object' || !raw.days) return { version: 1, days: {} }
-  return { version: 1, days: raw.days }
+  if (!raw || typeof raw !== 'object' || typeof raw.days !== 'object' || !raw.days) return { version: 1, days: {}, recent: [] }
+  const recent = Array.isArray(raw.recent) ? raw.recent.filter((row) => row && typeof row === 'object').slice(-RECENT_TURNS) : []
+  return { version: 1, days: raw.days, recent }
+}
+
+/** 轮次流水：只留最近 60 轮，用来回答「token 花在哪一轮」。 */
+export const RECENT_TURNS = 60
+
+/** 记一轮的 token 分解；days 汇总仍由 recordCost 负责。 */
+export function recordTurnSample(store, sample = {}, ms = Date.now(), { keep = RECENT_TURNS } = {}) {
+  const base = store && typeof store === 'object' ? store : { version: 1, days: {} }
+  const recent = Array.isArray(base.recent) ? base.recent.slice(-keep) : []
+  const num = (value) => Math.max(0, Math.round(Number(value) || 0))
+  recent.push({
+    at: new Date(ms).toISOString(),
+    turn: Number(sample.turn) || null,
+    in: num(sample.inTokens),
+    out: num(sample.outTokens),
+    cached: num(sample.cachedTokens),
+    reasoning: num(sample.reasoningTokens),
+    tools: num(sample.toolCalls),
+    estimated: sample.estimated === true,
+  })
+  return { ...base, recent: recent.slice(-keep) }
+}
+
+/** 最近若干轮的汇总：平均值 + 最贵的一轮（按输出）。 */
+export function summarizeRecentTurns(store, { limit = 20 } = {}) {
+  const rows = Array.isArray(store?.recent) ? store.recent.slice(-Math.max(1, limit)) : []
+  if (!rows.length) return { count: 0, avgIn: null, avgOut: null, avgCached: null, cacheHitRate: null, topByOut: null, lastTurn: null }
+  const total = rows.reduce(
+    (acc, row) => ({
+      in: acc.in + (Number(row.in) || 0),
+      out: acc.out + (Number(row.out) || 0),
+      cached: acc.cached + (Number(row.cached) || 0),
+    }),
+    { in: 0, out: 0, cached: 0 },
+  )
+  const count = rows.length
+  const top = rows.reduce((best, row) => ((Number(row.out) || 0) > (Number(best?.out) || 0) ? row : best), rows[0])
+  return {
+    count,
+    avgIn: Math.round(total.in / count),
+    avgOut: Math.round(total.out / count),
+    avgCached: Math.round(total.cached / count),
+    cacheHitRate: total.in > 0 ? Math.min(1, total.cached / total.in) : null,
+    topByOut: top ?? null,
+    lastTurn: rows[rows.length - 1],
+  }
 }
 
 export function dayKey(ms = Date.now()) {
@@ -142,7 +189,21 @@ export function dayKey(ms = Date.now()) {
   return String(y) + '-' + m + '-' + d
 }
 
-const EMPTY_BUCKET = { peakCalls: 0, valleyCalls: 0, peakOutputTokens: 0, valleyOutputTokens: 0, savedTokens: 0, savedYuan: 0, codeSavedTokens: 0 }
+const EMPTY_BUCKET = {
+  peakCalls: 0,
+  valleyCalls: 0,
+  peakOutputTokens: 0,
+  valleyOutputTokens: 0,
+  savedTokens: 0,
+  savedYuan: 0,
+  codeSavedTokens: 0,
+  inTokens: 0,
+  outTokens: 0,
+  cachedTokens: 0,
+  reasoningTokens: 0,
+  toolCalls: 0,
+  turns: 0,
+}
 
 /** 记一次：高峰或低谷的输出 token 与反事实省下的钱。 */
 export function recordCost(store, sample, ms = Date.now(), { keepDays = KEEP_DAYS } = {}) {
@@ -153,6 +214,7 @@ export function recordCost(store, sample, ms = Date.now(), { keepDays = KEEP_DAY
   const peak = sample ? sample.peak : null
   const out = Math.max(0, Number(sample && sample.outputTokens) || 0)
   const codeSaved = Math.max(0, Number(sample && sample.codeSavedTokens) || 0)
+  const pick = (key) => Math.max(0, Math.round(Number(sample && sample[key]) || 0))
   const next = {
     ...previous,
     peakCalls: previous.peakCalls + (peak === true ? 1 : 0),
@@ -162,6 +224,12 @@ export function recordCost(store, sample, ms = Date.now(), { keepDays = KEEP_DAY
     savedTokens: previous.savedTokens + Math.max(0, Number(sample && sample.savedTokens) || 0),
     savedYuan: previous.savedYuan + Math.max(0, Number(sample && sample.savedYuan) || 0),
     codeSavedTokens: previous.codeSavedTokens + codeSaved,
+    inTokens: previous.inTokens + pick('inTokens'),
+    outTokens: previous.outTokens + pick('outTokens'),
+    cachedTokens: previous.cachedTokens + pick('cachedTokens'),
+    reasoningTokens: previous.reasoningTokens + pick('reasoningTokens'),
+    toolCalls: previous.toolCalls + pick('toolCalls'),
+    turns: previous.turns + pick('turns'),
     updatedAt: nowIso(),
   }
   days[key] = next
@@ -201,5 +269,6 @@ export function summarizeCost(store, ms = Date.now(), options = {}) {
     today,
     week: sum(weekAgo),
     all: sum('1970-01-01'),
+    recent: summarizeRecentTurns(store),
   }
 }

@@ -73,6 +73,14 @@ export const DEFAULT_CONFIG = {
   // 全天省流（默认开）：不看峰谷，每一轮都注入精简输出段并本地计量
   // 反事实省下的 token 与人民币。纯离线、零模型调用。
   leanOutput: true,
+  // 简化思考：注入「有结论就停、不重复论证」的段（默认开，纯提示）。
+  leanThinking: true,
+  // 任务性质声明：减少对正常工程任务的过度拒答（默认开，纯提示）。
+  scopeDeclare: true,
+  // 项目规则 .pdsh/rules.md 注入（默认开，缺文件时不占预算）。
+  relayRules: true,
+  // 待办接力：把上次 todo_write 里未完成的条目注入（默认开）。
+  relayTodos: true,
   // 编程省 token：仓库地图 + 符号切片 + 最小 patch（默认开，纯离线）。
   codingMode: true,
   codeMapMaxChars: 6000,

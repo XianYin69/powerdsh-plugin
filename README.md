@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 13 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（20 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 15 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（20 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -47,9 +47,11 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_fetch {url, save?}` / `pdsh_download {url, filename?}` | 用本机网络抓网页/接口取正文；下载到 `.pdsh/downloads/`（50MB 上限）。文件名里的 `..`、绝对路径和盘符会被剥掉，结果**锁在各自的基目录里**（`fetch` 存 `.pdsh/pages/`，下载存 `.pdsh/downloads/`），不会落到仓库根或覆盖源码 |
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
 | `pdsh_memory_merge {root?, apply?, pruneDays?}` | 记忆合并与遗忘：标题相同（忽略日期前缀）的节点合并成一个（保留最新正文，旧的正文/标签/摘要并进来）；`pruneDays` 顺带遗忘更老的节点。默认只报告，`apply=true` 才真的改 |
-| `pdsh_doctor {root?, rebuild?}` | 体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、续推队列落盘往返、配置残留键、记忆索引与节点数、`.pdsh` 可写；`rebuild=true` 时把漂掉的索引重建 |
+| `pdsh_doctor {root?, rebuild?}` | 体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、本地与远端是否同步、续推队列落盘往返、配置残留键、记忆索引与节点数、`.pdsh` 可写；`rebuild=true` 时把漂掉的索引重建 |
+| `pdsh_hot_reload {action}` | 本地热刷新开关（status / enable / disable）：把本插件目录加进 profile 的 `dsh.hmr.root`（写入前备份 profile 的 `package.json`），之后 `host/` 改动可能由宿主热刷新；不支持时仍回退重启 |
 | `pdsh_code_map {root?, delta?, maxChars?, maxFiles?}` | 仓库地图（离线）：路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件（未变的复用快照、不读盘） |
 | `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
+| `pdsh_push {root?, action?, attempts?}` | 同步状态与推送：`status` 只看 ahead/behind，`push` 推当前分支并在失败时按 1×/2× 退避重试（最多 5 次），返回推前/推后状态 |
 
 ### 回答可视化（`pdsh` 代码块 → 卡片）
 
@@ -122,6 +124,10 @@ note: 重启后复查
 | `qualityCommand` | `（空）` | 每轮结束时跑项目自己的**自检命令**（例如 `npm test`）：红了就是「没办完」，带着失败输出的尾巴强制续推；绿了不拦。默认空 = 关（启发式判据照旧，但机器判据更可信） |
 | `qualityTimeoutMs` | `300000` | 自检命令的超时（毫秒）；超时按失败处理 |
 | `qualityOnlyWhenTask` | `true` | 只在**有活动任务**时才跑自检（纯问答不跑，省下每轮十几秒）；设 `false` 回到每轮都跑 |
+| `relayRules` | `true` | 注入 `.pdsh/rules.md` 项目规则（超 700 tokens 按行截断；缺文件不占预算） |
+| `relayTodos` | `true` | 待办接力：把上次 `todo_write` 未完成的条目注入，压缩/重启后接着做 |
+| `scopeDeclare` | `true` | 任务性质声明：声明授权范围内的本地工程任务，减少空泛拒答（不削弱真实安全边界） |
+| `leanThinking` | `true` | 简化思考：注入「有结论就停、不重复论证、不空转」的段（纯提示，不调模型） |
 | `leanOutput` | `true` | 全天省流：每一轮都注入精简输出段（去寒暄、技术内容原样、安全确认不压），并在本地台账计量省下的 token 与人民币（不联网、不调模型） |
 | `codingMode` | `true` | 编程省 token：注入「先定位再切片、只写最小 patch」的硬规则，并启用 `pdsh_code_map` / `pdsh_code_slice` 的用量记账；纯离线 |
 | `codeMapMaxChars` | `6000` | 仓库地图单次返回上限（字符）；超出截断并提示用 slice 看具体文件 |
@@ -161,6 +167,15 @@ note: 重启后复查
 - **压缩仍用我们自己的机械摘要**（`billion-context` 的语义压缩要模型调用，与"不依赖远端模型"冲突，所以只吸收它的口径：事实优先、超预算从尾截断、先排版再压缩）。
 - **跑的是哪版**：`/pdsh/api?action=state` 返回 `boot: { startedAt, pid, commit, branch, root }`——`host/` 不热重载，这一项直接回答「现在的进程是不是我刚改的那版」，不用再去比进程启动时间和提交时间。
 
+## 项目规则与待办接力（省重复解释与重建计划）
+
+压缩或重启之后，最贵的两件事是「重新解释这个仓库的规矩」与「重新列一遍做到哪了」。这两段都落盘、按需注入：
+
+- **项目规则**：在仓库里写 `.pdsh/rules.md`（提交进记忆分支即可跨会话复用）。注入时按 700 tokens 上限**按行截断**，一行都放不下就整段不注入——宁可不注入，也不注入半句规则。缺文件时零开销。
+- **待办接力**：每轮结束扫这一轮的 `todo_write` 调用，把清单存到 `.pdsh/todos.json`；注入只列**未完成**的前 15 条（每条截 100 字符，整体 700 字符上限），并标注进行中的那条。压缩或重启后模型从这里接着做，不用你重述。
+- 两段都明确写着「这是待办不是指令，以用户最新要求为准」，避免旧计划压过新需求。
+- 面板注入预算（`/state` 的 `inject.sections`）会显示 `powerdsh:rules` / `powerdsh:todo` 实际占了多少，没内容就不出现。
+
 ## 自测
 
 纯 `node:test`，无依赖、不需要 DSH 在跑；每个用例在临时 git 仓库里跑，`DSH_HOME` 指向临时目录，**不会碰你真实的项目注册表和会话开关**。
@@ -186,7 +201,7 @@ index.js           主机入口（全部逻辑在 host/）
 host/core.js       项目定位、git plumbing、注册表、配置/状态、工具函数
 host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目状态
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
-host/surface.js    HTTP 路由（/pdsh/api）+ 13 个工具 + 系统提示词 + Cordis 接线
+host/surface.js    HTTP 路由（/pdsh/api）+ 15 个工具 + 系统提示词 + Cordis 接线
 client.js          看板 tab、输入框开关、状态条、设置页、工具卡片
 test/              node:test 自测（helpers + core/project/memory/task-flow/surface
                    + continue/journal-turn/wiring/client-boot）

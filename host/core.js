@@ -79,6 +79,15 @@ export const DEFAULT_CONFIG = {
   scopeDeclare: true,
   // 项目规则 .pdsh/rules.md 注入（默认开，缺文件时不占预算）。
   relayRules: true,
+  // 注入瘦身：记忆目录同标题去重 + 条数上限（确定性，不影响前缀稳定性）。
+  injectSlim: true,
+  injectMaxEntries: 40,
+  // 去重读护栏：同一轮里重复读同一目标直接回上次结果。
+  dedupeReads: true,
+  // 记忆分支只在本机：装 pre-push 钩子、拒推记忆分支。
+  memoryBranchLocalOnly: true,
+  // SMS 家目录（技能包写到 <smsHome>/skills）；留空则读 env SMS_HOME 或默认位置。
+  smsHome: '',
   // 待办接力：把上次 todo_write 里未完成的条目注入（默认开）。
   relayTodos: true,
   // 编程省 token：仓库地图 + 符号切片 + 最小 patch（默认开，纯离线）。

@@ -212,14 +212,14 @@ describe('auto-adoption works without a git repo too', () => {
 })
 
 describe('wire()', () => {
-  test('registers the HTTP route, the policy sections and all fifteen tools', async () => {
+  test('registers the HTTP route, the policy sections and all seventeen tools', async () => {
     const { recorded } = await wiredProject()
     assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
     assert.deepEqual(sections, ['powerdsh:coding', 'powerdsh:cost', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:thinking', 'powerdsh:user-first'])
-    assert.equal(recorded.tools.length, 15)
-    for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_fanout', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_hot_reload', 'pdsh_push']) {
+    assert.equal(recorded.tools.length, 17)
+    for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_fanout', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_hot_reload', 'pdsh_push', 'pdsh_skill', 'pdsh_sms']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
     }
     assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')

@@ -6,11 +6,12 @@ const ok = (stdout) => ({ ok: true, stdout, stderr: '' })
 const bad = (stderr) => ({ ok: false, stdout: '', stderr })
 
 function fakeRun(answers) {
+  const withBranch = [...answers, ['rev-parse --abbrev-ref HEAD', ok('main\n')]]
   const calls = []
   const run = async (root, ...args) => {
     const key = args.join(' ')
     calls.push({ root, key })
-    for (const [match, reply] of answers) if (key.includes(match)) return typeof reply === 'function' ? reply(calls) : reply
+    for (const [match, reply] of withBranch) if (key.includes(match)) return typeof reply === 'function' ? reply(calls) : reply
     return bad('unexpected: ' + key)
   }
   return { run, calls }
@@ -70,7 +71,7 @@ test('pushWithRetry: 第一次成功只调一次', async () => {
   assert.equal(result.ok, true)
   assert.equal(result.attempts, 1)
   assert.equal(sleeps.length, 0)
-  assert.equal(calls.length, 1)
+  assert.equal(calls.filter((call) => call.key.startsWith('push')).length, 1)
 })
 
 test('pushWithRetry: 失败后按 1×、2× 退避重试并成功', async () => {
@@ -89,7 +90,39 @@ test('pushWithRetry: 用尽次数后 ok:false 并留每次的错误', async () =
   const result = await pushWithRetry('/repo', { run, attempts: 9, sleep: async () => {} })
   assert.equal(result.ok, false)
   assert.equal(result.attempts, 5) // 上限夹到 5
-  assert.equal(calls.length, 5)
+  assert.equal(calls.filter((call) => call.key.startsWith('push')).length, 5)
   assert.equal(result.tried.length, 5)
   assert.equal(result.reason, 'Could not connect to server')
+})
+
+test('pushWithRetry: 记忆分支拒推，不调 git push', async () => {
+  const answers = [['rev-parse --abbrev-ref HEAD', ok('PowerDSH\n')]]
+  const { run, calls } = fakeRun(answers)
+  const result = await pushWithRetry('/repo', { run, sleep: async () => {} })
+  assert.equal(result.ok, false)
+  assert.equal(result.refused, true)
+  assert.equal(result.attempts, 0)
+  assert.equal(calls.filter((call) => call.key.startsWith('push')).length, 0)
+})
+
+test('pushWithRetry: localOnly=false 时不拦记忆分支', async () => {
+  const answers = [['rev-parse --abbrev-ref HEAD', ok('PowerDSH\n')], ['push', ok('')]]
+  const { run, calls } = fakeRun(answers)
+  const result = await pushWithRetry('/repo', { run, localOnly: false, sleep: async () => {} })
+  assert.equal(result.ok, true)
+  assert.equal(calls.filter((call) => call.key.startsWith('push')).length, 1)
+})
+
+test('installMemoryGuard 写出 pre-push 钩子并在 memoryGuardInstalled 里可见', async () => {
+  const os = await import('node:os')
+  const nodePath = await import('node:path')
+  const fsMod = await import('node:fs/promises')
+  const root = await fsMod.mkdtemp(nodePath.join(os.tmpdir(), 'pdsh-guard-'))
+  const { installMemoryGuard, memoryGuardInstalled } = await import('../host/sync.js')
+  const installed = await installMemoryGuard(root)
+  assert.equal(installed.ok, true)
+  const text = await fsMod.readFile(nodePath.join(root, '.git', 'hooks', 'pre-push'), 'utf8')
+  assert.ok(text.includes('PowerDSH'))
+  const guard = await memoryGuardInstalled(root)
+  assert.equal(guard.installed, true)
 })

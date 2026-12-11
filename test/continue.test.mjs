@@ -29,15 +29,50 @@ const task = { id: 'task-007', goal: '接入支付回调', branch: 'PowerDSH-tas
 const root = 'C:/work/demo'
 
 describe('continueDecision', () => {
-  test('no open task still continues by default (and can be turned off)', () => {
+  test('no open task still continues by default', () => {
     // "不用我一遍遍喊继续": without this the plugin only nudged inside tasks
     assert.equal(continueDecision({ activeTask: null, config: DEFAULT_CONFIG, rounds: 0 }).queue, true)
-    const strict = { ...DEFAULT_CONFIG, autoContinueWithoutTask: false }
-    assert.deepEqual(continueDecision({ activeTask: null, config: strict, rounds: 0 }), {
-      queue: false,
-      why: 'no-active-task',
-    })
     assert.equal(continueDecision({ activeTask: task, config: DEFAULT_CONFIG, rounds: 1 }).queue, true)
+    // 面板只留「自动续推」一个开关：没有任务不再单独拦，改由续推概率决定。
+    const strict = { ...DEFAULT_CONFIG, autoContinueWithoutTask: false }
+    assert.equal(continueDecision({ activeTask: null, config: strict, rounds: 0 }).queue, true)
+  })
+
+  test('续推概率不到阈值就不排轮次（这条治的是 1/8→2/8 空转）', () => {
+    assert.deepEqual(
+      continueDecision({
+        activeTask: task,
+        config: DEFAULT_CONFIG,
+        reason: 'completed',
+        rounds: 1,
+        reflect: { unfulfilled: false, why: 'fulfilled', forceContinue: false, score: { p: 0.32, decision: false } },
+      }),
+      { queue: false, why: 'low-signal', score: 0.32 },
+    )
+  })
+
+  test('概率过阈值就排轮次，哪怕启发式没判出没办完', () => {
+    const decision = continueDecision({
+      activeTask: task,
+      config: DEFAULT_CONFIG,
+      reason: 'completed',
+      rounds: 1,
+      reflect: { unfulfilled: true, why: 'score', forceContinue: false, score: { p: 0.61, decision: true } },
+    })
+    assert.equal(decision.queue, true)
+    assert.equal(decision.round, 2)
+  })
+
+  test('反思强制续推不看概率（自检红/异常收尾这类已经走 forceContinue）', () => {
+    const decision = continueDecision({
+      activeTask: task,
+      config: DEFAULT_CONFIG,
+      reason: 'completed',
+      rounds: 1,
+      reflect: { unfulfilled: true, why: 'question', forceContinue: true, score: { p: 0.2, decision: false } },
+    })
+    assert.equal(decision.queue, true)
+    assert.equal(decision.forced, true)
   })
 
   test('respects the per-project switch', () => {

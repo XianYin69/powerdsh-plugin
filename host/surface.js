@@ -38,8 +38,18 @@ import { estimateUsage, extractUsage } from './tokens.js'
 import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
 import { extractTodos, readRules, readTodos, rulesSection, saveTodos, todoSection } from './relay.js'
+import {
+  calibrationReport,
+  readScoreLedger,
+  recordOutcome,
+  scoreContinuation,
+  writeScoreLedger,
+} from './continue-score.js'
 import { hmrStatus, setHmr } from './hotreload.js'
-import { pushWithRetry, syncStatus } from './sync.js'
+import { installMemoryGuard, memoryGuardInstalled, pushWithRetry, syncStatus } from './sync.js'
+import { createReadCache, isReadCall } from './dedup.js'
+import { SKILL_TARGETS, convertSkill, isValidSkillName, listSkills, readSkill, skillsRoot, smsSkeleton, writeSkill } from './skills.js'
+import { callEntity, createEntity, readEntities, routeEntities, smsHomeOf } from './sms.js'
 import {
   estimateSaving,
   leanPromptSection,
@@ -477,8 +487,13 @@ export function createHandler(ctx, hooks) {
               pending: autoTimers.size,
               rounds: sessionId ? autoRounds.get(sessionId)?.rounds ?? 0 : null,
             },
-            reflect: { ...reflectDebug, quality: { ...qualityDebug } },
+            reflect: {
+              ...reflectDebug,
+              quality: { ...qualityDebug },
+              calibration: reflectDebug.calibration ?? calibrationReport(await readScoreLedger().catch(() => null)),
+            },
             cost: { ...summarizeCost(await readCostLedger(), Date.now(), { weekendValley: (status?.config?.peakWeekendValley ?? true) !== false }), debug: { ...costDebug } },
+      dedupe: { ...readCacheDebug, entries: readCache.size() },
             stats: summarizeStats(await readStats()),
             pressure: mine,
             scope: {
@@ -1254,6 +1269,12 @@ export function createTools(ctx) {
           text = /<\s*(html|body|div|p)\b/i.test(raw.slice(0, 500)) ? htmlToText(raw) : raw
           fetchCache.set(key, { at: Date.now(), status, url: finalUrl, contentType, text })
         }
+        const repeated = fresh || !dedupeReadsEnabled ? null : readCache.get('pdsh_fetch', { url: key, cap })
+        if (repeated) {
+          readCacheDebug.hits += 1
+          readCacheDebug.savedChars += String(repeated).length
+          return repeated
+        }
         const body = text.length > cap ? `${text.slice(0, cap)}\n… (截断，共 ${text.length} 字符)` : text
         let saved
         if (args.save && root) {
@@ -1266,7 +1287,7 @@ export function createTools(ctx) {
           await fs.writeFile(file, `# ${args.url}\n\n抓取时间：${nowIso()}\n状态：${status}\n\n${text}\n`, 'utf8')
           saved = path.relative(root, file)
         }
-        return JSON.stringify(
+        const payload = JSON.stringify(
           {
             ok: status >= 200 && status < 400,
             status,
@@ -1280,6 +1301,9 @@ export function createTools(ctx) {
           null,
           2,
         )
+        // 同一轮里再抓同一个 URL：直接回这份结果，不再请求、不再回灌正文。
+        if (!fresh && dedupeReadsEnabled) readCache.set('pdsh_fetch', { url: key, cap }, payload)
+        return payload
       },
     },
     {
@@ -1348,6 +1372,14 @@ export function createTools(ctx) {
         const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
         const config = await loadConfig(root)
+        const repeatedSlice = dedupeReadsEnabled
+          ? readCache.get('pdsh_code_slice', { file: args.file, symbol: args.symbol, start: args.start, end: args.end, maxChars: args.maxChars })
+          : null
+        if (repeatedSlice) {
+          readCacheDebug.hits += 1
+          readCacheDebug.savedChars += String(repeatedSlice).length
+          return repeatedSlice
+        }
         const result = await sliceFile(root, args.file, {
           symbol: args.symbol,
           start: args.start,
@@ -1358,7 +1390,7 @@ export function createTools(ctx) {
           return JSON.stringify({ ok: false, reason: result.reason, outline: (result.symbols || []).map((s) => s.line + ' ' + s.kind + ' ' + s.name) }, null, 2)
         }
         void recordCodeSaving(result.savedTokens)
-        return JSON.stringify(
+        const slicePayload = JSON.stringify(
           {
             ok: true,
             file: result.file,
@@ -1375,6 +1407,185 @@ export function createTools(ctx) {
           null,
           2,
         )
+        if (dedupeReadsEnabled) {
+          readCache.set('pdsh_code_slice', { file: result.file, symbol: args.symbol, start: args.start, end: args.end, maxChars: args.maxChars }, slicePayload)
+        }
+        return slicePayload
+      },
+    },
+    {
+      name: 'pdsh_skill',
+      description:
+        '技能层（离线，不启动任何服务）：加载与创建三种格式的技能包——codex（~/.codex/skills/<name>/SKILL.md）、dsh（~/.dsh/skills，宿主下个会话才出现在技能目录）、SMS（$SMS_HOME/skills，生成 SMS 技能包标准目录，交给它的 convert_skills.py 转原子服务）。action=list|get|save。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'list（列技能）| get（读全文）| save（创建/更新）| convert（换格式：正文不动，frontmatter 按目标格式重写）' },
+          to: { type: 'string', description: 'convert 的目标格式：codex | dsh | sms' },
+          toDir: { type: 'string', description: 'convert 的目标根目录（覆盖 to 的默认位置）' },
+          target: { type: 'string', description: 'codex | dsh | sms；list 省略则三个都列' },
+          name: { type: 'string', description: '技能名（kebab-case）' },
+          description: { type: 'string', description: '一句话说明（写进 frontmatter）' },
+          body: { type: 'string', description: 'SKILL.md 正文（Markdown）' },
+          dir: { type: 'string', description: '自定义根目录（覆盖该 target 的默认位置）' },
+          meta: { type: 'object', description: '其余 frontmatter 字段：codex 认 argumentHint/userInvocable/allowedTools；dsh 认 whenToUse/tags；sms 认 version/license/category/scope。' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const skillRoot = await sessionRoot(ctx, exec).catch(() => null)
+        const config = skillRoot ? await loadConfig(skillRoot).catch(() => null) : null
+        const target = String(args.target ?? '').trim()
+        const dirOf = (kind, override) => {
+          if (override) return path.resolve(String(override))
+          if (kind === 'sms') return skillsRoot('sms', { smsHome: resolveSmsHome(config) })
+          return skillsRoot(kind, { home: os.homedir() })
+        }
+        if (args.action === 'list') {
+          const targets = target ? [target] : SKILL_TARGETS
+          const out = []
+          for (const kind of targets) {
+            if (!SKILL_TARGETS.includes(kind)) return JSON.stringify({ ok: false, reason: 'target must be codex, dsh or sms' })
+            const root = dirOf(kind, args.dir)
+            const exists = await fs
+              .access(root)
+              .then(() => true, () => false)
+            out.push({ target: kind, root, exists, skills: exists ? await listSkills(root) : [] })
+          }
+          return JSON.stringify({ ok: true, targets: out }, null, 2)
+        }
+        if (args.action === 'get') {
+          const kind = target || 'codex'
+          if (!SKILL_TARGETS.includes(kind)) return JSON.stringify({ ok: false, reason: 'target must be codex, dsh or sms' })
+          const found = await readSkill(dirOf(kind, args.dir), args.name)
+          if (!found.ok) return JSON.stringify({ ok: false, reason: found.reason, path: found.path }, null, 2)
+          return JSON.stringify({ ok: true, target: kind, name: found.name, path: found.path, data: found.data, body: found.body.slice(0, 20000) }, null, 2)
+        }
+        if (args.action === 'convert') {
+          const fromKind = target || 'codex'
+          const toKind = String(args.to ?? 'dsh').trim()
+          if (!SKILL_TARGETS.includes(fromKind) || !SKILL_TARGETS.includes(toKind)) {
+            return JSON.stringify({ ok: false, reason: 'target/to must be codex, dsh or sms' })
+          }
+          const toRoot = dirOf(toKind, args.toDir)
+          const converted = await convertSkill({
+            fromRoot: dirOf(fromKind, args.dir),
+            toRoot,
+            name: args.name,
+            fromTarget: fromKind,
+            toTarget: toKind,
+            description: args.description ?? null,
+            body: args.body ?? null,
+            files: null,
+          })
+          return JSON.stringify({ ok: converted.ok, ...converted }, null, 2)
+        }
+        if (args.action === 'save') {
+          const kind = target || 'codex'
+          if (!SKILL_TARGETS.includes(kind)) return JSON.stringify({ ok: false, reason: 'target must be codex, dsh or sms' })
+          if (!isValidSkillName(args.name)) {
+            return JSON.stringify({ ok: false, reason: 'bad-name', hint: 'kebab-case：小写字母/数字/连字符，最长 64' })
+          }
+          const root = dirOf(kind, args.dir)
+          const files = kind === 'sms' ? smsSkeleton(args.name, args.description, args.meta) : null
+          const saved = await writeSkill(root, {
+            name: args.name,
+            description: args.description,
+            body: args.body,
+            target: kind,
+            meta: args.meta,
+            files,
+          })
+          return JSON.stringify({ ok: saved.ok, target: kind, ...saved }, null, 2)
+        }
+        return JSON.stringify({ ok: false, reason: 'action must be list, get or save' })
+      },
+    },
+    {
+      name: 'pdsh_sms',
+      description:
+        'SMS 兼容层（离线，不起 SMS）：部分实现 smsocket 软总线的作用——list 扫 $SMS_HOME 下 program_files 的实体清单、route 按 name/keywords/description/ops 确定性打分选服务、invoke 按 spawn 协议（python -B 入口 + stdin JSONL 信封）真调一次、create 生成可安装的实体包（info.json/flow/nodes/node/scripts/README）。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'list | route | invoke | create | status' },
+          query: { type: 'string', description: 'route：要选服务的意图描述' },
+          name: { type: 'string', description: 'invoke/create：实体名（kebab-case）' },
+          qid: { type: 'string', description: 'invoke：用 QID 找实体；create：显式指定 QID（不传就写 QID-B-PENDING-<name>）' },
+          op: { type: 'string', description: 'invoke：域.动词' },
+          body: { type: 'object', description: 'invoke：信封 body' },
+          timeoutMs: { type: 'number', description: 'invoke：超时（默认 60000）' },
+          python: { type: 'string', description: 'invoke：python 解释器（默认 python；Windows 上也可试 py）' },
+          description: { type: 'string', description: 'create：服务描述' },
+          keywords: { type: 'array', items: { type: 'string' }, description: 'create：检索关键词' },
+          ops: { type: 'array', items: { type: 'object' }, description: 'create：op 列表 [{name,timeout_ms,params:[{name,kind,required}],stream,qos}]' },
+          kind: { type: 'string', description: 'create：service（默认）| application' },
+          version: { type: 'string', description: 'create：版本（默认 0.1.0）' },
+          force: { type: 'boolean', description: 'create：同名目录已存在时覆盖（默认 false，拒绝）' },
+          home: { type: 'string', description: 'SMS_HOME 覆盖（默认按配置/env/平台推断）' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const skillRoot = await sessionRoot(ctx, exec).catch(() => null)
+        const config = skillRoot ? await loadConfig(skillRoot).catch(() => null) : null
+        const home = args.home ? path.resolve(String(args.home)) : smsHomeOf(config)
+        if (args.action === 'status') {
+          const exists = await fs.access(home).then(() => true, () => false)
+          const entities = exists ? await readEntities(home) : []
+          return JSON.stringify({
+            ok: true,
+            home,
+            exists,
+            services: entities.filter((row) => row.kind === 'service').length,
+            applications: entities.filter((row) => row.kind === 'application').length,
+            note: exists ? '只读本地目录，没有连软总线（SMS 不需要在跑）' : '这个 SMS_HOME 还不存在；create 会按需建目录',
+          }, null, 2)
+        }
+        if (args.action === 'create') {
+          const created = await createEntity({
+            home,
+            name: args.name,
+            description: args.description,
+            keywords: args.keywords,
+            ops: args.ops,
+            qid: args.qid,
+            version: args.version,
+            kind: args.kind,
+            force: args.force === true,
+          })
+          return JSON.stringify(created, null, 2)
+        }
+        const entities = await readEntities(home)
+        if (args.action === 'list') {
+          return JSON.stringify({
+            ok: true,
+            home,
+            count: entities.length,
+            entities: entities.map((row) => ({ name: row.name, kind: row.kind, qid: row.qid, ops: row.ops.map((op) => op.name), keywords: row.keywords })),
+          }, null, 2)
+        }
+        if (args.action === 'route') {
+          return JSON.stringify({ ok: true, home, query: String(args.query ?? ''), candidates: routeEntities(entities, args.query, { limit: 5 }) }, null, 2)
+        }
+        if (args.action === 'invoke') {
+          const wanted = String(args.name ?? '').trim()
+          const wantedQid = String(args.qid ?? '').trim()
+          const entry = entities.find((row) => (wantedQid ? row.qid === wantedQid : row.name === wanted))
+          if (!entry) return JSON.stringify({ ok: false, reason: 'entity-not-found', home, name: wanted, qid: wantedQid, known: entities.map((row) => row.name) }, null, 2)
+          const result = await callEntity(entry, {
+            op: String(args.op ?? ''),
+            body: args.body ?? {},
+            timeoutMs: Number(args.timeoutMs) || 60000,
+            python: String(args.python ?? 'python'),
+          })
+          return JSON.stringify(result, null, 2)
+        }
+        return JSON.stringify({ ok: false, reason: 'action must be list, route, invoke, create or status' })
       },
     },
     {
@@ -1411,7 +1622,7 @@ export function createTools(ctx) {
         additionalProperties: false,
         properties: {
           root: { type: 'string', description: '项目根（默认本会话根）。' },
-          action: { type: 'string', description: 'status（只看同步状态，默认）| push（真的推）' },
+          action: { type: 'string', description: 'status（只看同步状态，默认）| push（真的推）| install-guard（装 pre-push 钩子，阻止记忆分支外推）' },
           attempts: { type: 'number', description: '最多试几次，1..5，默认 3。' },
         },
       },
@@ -1419,9 +1630,13 @@ export function createTools(ctx) {
       execute: async (args, exec) => {
         const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        if (args.action === 'install-guard') {
+          return JSON.stringify({ ok: true, ...(await installMemoryGuard(root)), guard: await memoryGuardInstalled(root) }, null, 2)
+        }
         const before = await syncStatus(root)
         if (args.action !== 'push') return JSON.stringify({ ok: before.ok, before }, null, 2)
-        const pushed = await pushWithRetry(root, { attempts: args.attempts })
+        const config = await loadConfig(root)
+        const pushed = await pushWithRetry(root, { attempts: args.attempts, localOnly: config.memoryBranchLocalOnly !== false })
         const after = await syncStatus(root)
         return JSON.stringify({ ok: pushed.ok, pushed, before, after }, null, 2)
       },
@@ -1548,12 +1763,17 @@ async function refreshMemory(root) {
   try {
     const config = await loadConfig(root)
     subagentInjectEnabled = config.injectInSubagents === true
+    dedupeReadsEnabled = config.dedupeReads !== false
     if (!config.enabled || config.injectEnabled === false) {
       memoryCache.set(keyOf(root), '')
       return
     }
     const cap = Number(config.injectTokenCap ?? 2400)
-    const raw = await injectText(root, cap, { compact: config.injectCompact !== false })
+    const raw = await injectText(root, cap, {
+      compact: config.injectCompact !== false,
+      slim: config.injectSlim !== false,
+      maxEntries: Number(config.injectMaxEntries ?? 40),
+    })
     // 确定性收尾压缩：幂等 + 同输入同输出，所以同一批节点不会让注入前缀漂移。
     const { text, stats } = compressText(raw)
     memoryCache.set(keyOf(root), text)
@@ -1743,6 +1963,9 @@ const reflectDebug = {
   errors: 0,
   lastReason: '',
   lastError: '',
+  // 本地离线的续推概率判定：最近一次分数、命中的证据、校准后的经验值。
+  score: null,
+  calibration: null,
 }
 
 /**
@@ -1795,6 +2018,23 @@ const closeAsked = new Map()
 
 // 搜索省 token（学自 union-search）：同一 URL 5 分钟内不重复抓取。
 const FETCH_CACHE_MS = 5 * 60 * 1000
+// 同一轮里的重复读：键是工具名 + 参数，轮次结束清空，不会跨轮给陈旧内容。
+const readCache = createReadCache({ maxEntries: 40 })
+const readCacheDebug = { hits: 0, misses: 0, savedChars: 0 }
+// 上一轮排了续推时记下当时的概率；这一轮结束拿「有没有真的动手」去校准它。
+const pendingScores = new Map()
+
+/** SMS_HOME：配置 > env SMS_HOME > %LOCALAPPDATA%/SMS（Windows）/ ~/.sms。 */
+function resolveSmsHome(config) {
+  const fromConfig = String(config?.smsHome ?? '').trim()
+  if (fromConfig) return fromConfig
+  const fromEnv = String(process.env.SMS_HOME ?? '').trim()
+  if (fromEnv) return fromEnv
+  if (process.platform === 'win32') return path.join(os.homedir(), 'AppData', 'Local', 'SMS')
+  return path.join(os.homedir(), '.sms')
+}
+// 开关从项目配置读（与 subagentInjection 同一套懒加载方式）。
+let dedupeReadsEnabled = true
 const fetchCache = new Map()
 
 const CONTINUE_TTL_MS = 120_000
@@ -2004,6 +2244,7 @@ export function detectPromise(text) {
 
 /** 把内部判定码翻成人话——续推指令要说人话。 */
 export function reflectReasonLabel(why) {
+  if (why === 'score') return '判定有活没干完'
   const key = String(why ?? '')
   if (key === 'question') return '抛疑问'
   if (key === 'decision-card') return '等你拍板'
@@ -2150,7 +2391,11 @@ export function continueDecision({ activeTask, config, reason, rounds, askedUser
   // question or an error, so "waiting for the human" and "the round budget is
   // spent" are not reasons to stop — the fuse below is the only stop.
   const forced = Boolean(reflect?.forceContinue)
-  if (!activeTask && config?.autoContinueWithoutTask === false && !forced) return { queue: false, why: 'no-active-task' }
+  // 走概率：只有证据说「事没办完」才排轮次。没有这一条时，干净收尾 + 有任务就会一直排，
+  // 于是模型被自己的「无未完成事项」逼出 1/8 → 2/8 空转。
+  if (!forced && reflect?.score && reflect.score.decision !== true) {
+    return { queue: false, why: 'low-signal', score: reflect.score.p }
+  }
   // Pause for the human: the task stays open and the round counter is kept, so
   // the answer's next turn picks the task back up instead of starting over.
   if (askedUser && !forced) return { queue: false, why: 'awaiting-user' }
@@ -2525,14 +2770,6 @@ async function reflectDistill({ agent, root, config, reflect, turnMarkdown, task
 async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality = null } = {}) {
   if (!sessionId) return
   const state = await loadState(root)
-  const sessionScoped = !state.activeTask
-  if (sessionScoped && config?.autoContinueWithoutTask === false) {
-    autoDebug.skipped += 1
-    autoDebug.lastReason = 'no-active-task'
-    clearAutoTimer(sessionId)
-    autoRounds.delete(sessionId)
-    return
-  }
   if (config.autoContinue === false) {
     autoDebug.skipped += 1
     autoDebug.lastReason = 'disabled'
@@ -2611,6 +2848,9 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
     lastAssistant,
     continueMode: continueModeOf(sessionId),
   })
+  // 排了续推就记下当时的概率，等下一轮用「有没有真的动手」校准它。
+  if (decision.queue && reflect?.score) pendingScores.set(sessionId, reflect.score.p)
+  else pendingScores.delete(sessionId)
   const forcedKey = `${taskId}:${reflect?.why ?? 'question'}`
   if (decision.queue && decision.forced && lastForced.get(sessionId) !== forcedKey) {
     reflectDebug.forced += 1
@@ -2945,6 +3185,8 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     // memory, and continuing them would queue directives no page can deliver.
     if (agent?.session?.header?.parentSession) return
     pressureBySession.set(sessionId, pressureOf(live, agent?.session))
+    // 新的一轮：上一轮的读缓存作废（否则会拿到过期的文件内容）。
+    readCache.reset()
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
     const lastAssistant = recorded?.lastAssistant
     const askedUser = detectQuestion(lastAssistant)
@@ -3026,6 +3268,54 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
           qualityDebug.lastError = String(error?.message ?? error)
         }
       }
+      // 上一轮排了续推、这一轮就是它唤醒的：用「这一轮有没有真的动手」当结果，
+      // 记进本地校准台账——这是检验「概率准不准」的唯一依据，全程离线。
+      const pendingScore = pendingScores.get(sessionId)
+      if (pendingScore !== null && pendingScore !== undefined) {
+        pendingScores.delete(sessionId)
+        try {
+          const ledger = recordOutcome(await readScoreLedger(), {
+            p: pendingScore,
+            worked: recorded?.mutated === true,
+            at: nowIso(),
+          })
+          await writeScoreLedger(ledger)
+        } catch {
+          reflectDebug.errors += 1
+        }
+      }
+      // 本地离线的续推概率：把这一轮能拿到的证据（自检结论、待办清单、收尾方式、
+      // 工具结果、末尾文案、有没有动过手）算成一个数，并留下命中的证据供解释。
+      const openTodos = (await readTodos(root).catch(() => []))
+        .filter((item) => item.status !== 'completed' && item.status !== 'cancelled').length
+      const turnKind = String(payload?.reason?.kind ?? '').trim()
+      const score = scoreContinuation({
+        qualityRed: quality?.ran === true && quality.ok === false,
+        turnError: Boolean(turnKind) && !['completed', 'cancelled', 'aborted'].includes(turnKind),
+        openTodos,
+        questionBack: askedUser !== true && detectQuestion(recorded?.lastAssistant),
+        promiseUnmet: detectPromise(recorded?.lastAssistant) === true && recorded?.mutated !== true,
+        toolFailed: recorded?.lastToolFailed === true,
+        activeTask: Boolean(activeTask),
+        workedClean: recorded?.mutated === true && turnKind === 'completed',
+        stoppedByHuman: turnKind === 'cancelled' || turnKind === 'aborted',
+        decisionCard: askedUser === true,
+        doneDeclared: isNoWorkTurn(recorded?.lastAssistant, turnKind),
+      })
+      reflectDebug.score = score
+      reflect = { ...reflect, score }
+      // 概率说「还有活没干完」时也算没办完：待办未清、工具刚失败这类证据能自己触发续推，
+      // 而不是等某条启发式规则刚好撞上。
+      if (score.decision && !reflect.unfulfilled && askedUser !== true) {
+        reflect = {
+          ...reflect,
+          unfulfilled: true,
+          why: 'score',
+          forceContinue: config.reflectForceContinue !== false,
+          distill: reflect.distill !== false,
+        }
+      }
+      reflectDebug.calibration = calibrationReport(await readScoreLedger().catch(() => null))
       reflectDebug.checked += 1
       if (reflect.unfulfilled) {
         reflectDebug.unfulfilled += 1

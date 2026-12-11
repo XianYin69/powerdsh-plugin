@@ -32,7 +32,7 @@ describe('runDoctor', () => {
     const failed = report.checks.filter((c) => !c.ok)
     assert.deepEqual(failed.map((c) => c.id), [], JSON.stringify(failed, null, 2))
     assert.equal(report.ok, true)
-    assert.equal(report.checks.length, 10)
+    assert.equal(report.checks.length, 11)
     assert.match(report.summary, /全过/)
   })
 

@@ -25,6 +25,7 @@ import {
   writeText,
 } from './core.js'
 import { formatDirectoryEntry } from './compress.js'
+import { slimDirectory } from './slim.js'
 import { mechanicalJournalNodes, mechanicalTurnNode } from './distill.js'
 
 const oneLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim()
@@ -248,8 +249,14 @@ export async function search(root, query, limit = 10) {
  * is model-driven instead of a blind top-k dump.
  */
 export async function injectText(root, capTokens, options = {}) {
-  const entries = await loadIndex(root)
-  if (!entries.length) return ''
+  const raw = await loadIndex(root)
+  if (!raw.length) return ''
+  // 目录瘦身（确定性）：同标题只留最新一条，再按 injectMaxEntries 截断。
+  // 只跟节点集合有关，不跟当前提问有关，所以前缀不会每轮漂。
+  const slimmed = options.slim === false
+    ? { entries: raw, dropped: 0 }
+    : slimDirectory(raw, { maxEntries: Number(options.maxEntries ?? 40) })
+  const entries = slimmed.entries
   // 极致压缩（surface 按 config.injectCompact 传进来，默认开）：前言压成两行、
   // 目录只留 id + 标题 + 截断摘要，tags 与完整摘要交给 pdsh_memory_search 检索。
   // 结构上省，而不是词法上省——散文没有可去重的东西，实测规则只能省 0 字节。
@@ -281,8 +288,9 @@ export async function injectText(root, capTokens, options = {}) {
     shown += 1
   }
   if (!shown) return ''
-  if (shown < entries.length) {
-    lines.push(`（另有 ${entries.length - shown} 条未列出，检索可覆盖全部。）`)
+  const hidden = (entries.length - shown) + (slimmed.dropped || 0)
+  if (hidden > 0) {
+    lines.push(`（另有 ${hidden} 条未列出，检索可覆盖全部。）`)
   }
   return lines.join('\n')
 }

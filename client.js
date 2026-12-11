@@ -437,11 +437,16 @@ window.__ModuleLoader__.load({
  'settings.costRecent': '最近几轮',
  'settings.costRecentLine': '平均 入 {in} / 出 {out} · 缓存命中 {hit} · 最贵一轮 出 {top}',
  'settings.costRecentNone': '还没有轮次流水（这一版跑起来后才有）',
+ 'settings.dedupe': '去重读',
+ 'settings.dedupeLine': '命中 {hits} 次 · 省下约 {chars} 字符',
       'settings.qualityTaskOnlyHint': '没有活动任务（纯问答）就不跑，省下每轮十几秒；关掉则每轮都跑。',
       'settings.autoContinue': '自动续推对话',
-      'settings.autoContinueNoTask': '没有任务时也继续推进（"我做完了"就是关掉它）',
-      'settings.autoContinueNoTaskHint': '关掉后只有开过 pdsh_task_start 的会话才续推；在这里打开就等于撤销"我做完了"。',
-      'settings.autoContinueHint': '干净结束的一轮之后，如果任务还没收尾，就用一条紧凑指令把 agent 唤醒继续（受轮数上限约束）。',
+      'settings.autoContinueHint': '一轮结束后按「续推概率」判定：自检没过、待办未清、异常收尾、把疑问抛回给你等证据足够（p≥0.5）才唤醒继续，否则不排空轮次。',
+      'settings.continueScore': '续推判定',
+      'settings.continueScoreLine': 'p={p} · {reasons}',
+      'settings.continueScoreNone': '还没有判定（这一版跑起来后才有）',
+      'settings.continueScoreCalib': '校准：高于阈值实际动手 {above} · 低于阈值 {below}（样本 {n}）',
+      'settings.continueScoreNoData': '样本还不够',
       'settings.maxRounds': '单任务续推上限（轮）',
       'settings.projects': '已授权项目',
       'settings.ok': '已授权',
@@ -580,10 +585,15 @@ window.__ModuleLoader__.load({
  'settings.costRecent': 'Recent turns',
  'settings.costRecentLine': 'avg in {in} / out {out} · cache hit {hit} · costliest turn out {top}',
  'settings.costRecentNone': 'No per-turn samples yet (available after this version runs)',
+ 'settings.dedupe': 'Repeat reads',
+ 'settings.dedupeLine': '{hits} hits · about {chars} chars saved',
       'settings.qualityTaskOnlyHint': 'Skip when there is no active task (plain Q&A), saving the seconds per turn; turn off to run every turn.',
       'settings.autoContinue': 'Auto-continue the conversation',
-      'settings.autoContinueNoTask': 'Keep going even with no active task ("I am done" turns this off)',
-      'settings.autoContinueNoTaskHint': 'When off, only sessions with an open pdsh_task_start continue; turn it back on here to undo "I am done".',
+      'settings.continueScore': 'Continue score',
+      'settings.continueScoreLine': 'p={p} · {reasons}',
+      'settings.continueScoreNone': 'No verdict yet (available after this version runs)',
+      'settings.continueScoreCalib': 'Calibration: worked {above} above threshold · {below} below (n={n})',
+      'settings.continueScoreNoData': 'not enough samples',
       'settings.autoContinueHint': 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
       'settings.maxRounds': 'Auto-continue rounds per task',
       'settings.projects': 'Authorized projects',
@@ -2033,6 +2043,34 @@ window.__ModuleLoader__.load({
                           .replace('{top}', String(cost.recent.topByOut?.out ?? '-'))
                       : t('settings.costRecentNone')),
                   ),
+                  data && data.reflect && data.reflect.score
+                    ? h(
+                        'div',
+                        null,
+                        t('settings.continueScore') + ': ' + t('settings.continueScoreLine')
+                          .replace('{p}', String(data.reflect.score.p))
+                          .replace('{reasons}', (data.reflect.score.reasons || []).map(function (r) { return r.label }).join(' + ') || '无证据'),
+                      )
+                    : h('div', null, t('settings.continueScore') + ': ' + t('settings.continueScoreNone')),
+                  data && data.reflect && data.reflect.calibration && data.reflect.calibration.samples
+                    ? h(
+                        'div',
+                        null,
+                        t('settings.continueScoreCalib')
+                          .replace('{above}', data.reflect.calibration.aboveRate === null ? t('settings.continueScoreNoData') : Math.round(data.reflect.calibration.aboveRate * 100) + '%')
+                          .replace('{below}', data.reflect.calibration.belowRate === null ? t('settings.continueScoreNoData') : Math.round(data.reflect.calibration.belowRate * 100) + '%')
+                          .replace('{n}', String(data.reflect.calibration.samples)),
+                      )
+                    : null,
+                  data && data.dedupe
+                    ? h(
+                        'div',
+                        null,
+                        t('settings.dedupe') + ': ' + t('settings.dedupeLine')
+                          .replace('{hits}', String(data.dedupe.hits || 0))
+                          .replace('{chars}', String(data.dedupe.savedChars || 0)),
+                      )
+                    : null,
                 )
               : null,
             stats && stats.derived
@@ -2112,9 +2150,6 @@ window.__ModuleLoader__.load({
                   row(t('settings.autoContinue'), toggle(config.autoContinue !== false, function (value) {
                     saveConfig({ autoContinue: value })
                   })),
-                  row(t('settings.autoContinueNoTask'), toggle(config.autoContinueWithoutTask !== false, function (value) {
-                    saveConfig({ autoContinueWithoutTask: value })
-                  }), t('settings.autoContinueNoTaskHint')),
                   row(
                     t('settings.cap'),
                     input(String(config.injectTokenCap || 2400), function (value) {

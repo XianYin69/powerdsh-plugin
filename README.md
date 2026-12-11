@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 15 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（20 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 17 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（20 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -51,7 +51,9 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_hot_reload {action}` | 本地热刷新开关（status / enable / disable）：把本插件目录加进 profile 的 `dsh.hmr.root`（写入前备份 profile 的 `package.json`），之后 `host/` 改动可能由宿主热刷新；不支持时仍回退重启 |
 | `pdsh_code_map {root?, delta?, maxChars?, maxFiles?}` | 仓库地图（离线）：路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件（未变的复用快照、不读盘） |
 | `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
-| `pdsh_push {root?, action?, attempts?}` | 同步状态与推送：`status` 只看 ahead/behind，`push` 推当前分支并在失败时按 1×/2× 退避重试（最多 5 次），返回推前/推后状态 |
+| `pdsh_sms {action, name?, qid?, op?, body?, query?, timeoutMs?, python?, description?, keywords?, ops?, kind?, version?, force?, home?}` | SMS 兼容层（离线，不起 SMS）：`list` 扫 `$SMS_HOME` 下 program_files 的实体清单、`route` 按 name/keywords/description/ops 确定性打分选服务、`invoke` 按 spawn 协议真调一次（`python -B <entry>` + stdin 一行 JSONL 信封 `{op,body}`，读 stdout 最后一行 JSON；错误码 4001/4002/4100/4022）、`create` 生成可安装实体包（info.json + flow/flow.json + flow/nodes/<op>-in|-out.json + node/<op>.md + scripts/main.py 的 JSONL 循环 + 每个 op 的占位脚本 + README）、`status` 看 home 与实体数。**QID 只认显式传入**——本机没有 SMS 的 qid.py，没传就写 `QID-B-PENDING-<name>` 并在 README 标「待 SMS 生成」 |
+| `pdsh_skill {action, target?, to?, name?, description?, body?, dir?, toDir?, meta?}` | 技能层（离线，不起任何服务）：`list`/`get`/`save`/`convert`（换格式：正文原样搬，frontmatter 按目标格式重写，源文件不动，丢掉的键如实报告）。三种格式——**codex**（`~/.codex/skills/<name>/SKILL.md`，frontmatter 认 argument-hint / user-invocable / allowed-tools）、**dsh**（`~/.dsh/skills`，宿主下个会话才扫到）、**sms**（`$SMS_HOME/skills/<name>/`，一次生成 SMS 技能包标准目录 17 个文件：README/agent 四格式/asset/branch/scripts/dependence/references/resistance/planned_tasks/update/CHANGELOG/LICENSE，交给 SMS 的 `convert_skills.py` 转原子服务；实体 info.json 与 QID 由 SMS 自己生成）。覆盖前把旧文件备份成 `SKILL.md.bak-<时间戳>` |
+| `pdsh_push {root?, action?, attempts?}` | 同步状态与推送：`status` 只看 ahead/behind，`push` 推当前分支并在失败时按 1×/2× 退避重试（最多 5 次），`install-guard` 装 pre-push 钩子阻止记忆分支外推；返回推前/推后状态 |
 
 ### 回答可视化（`pdsh` 代码块 → 卡片）
 
@@ -107,12 +109,17 @@ note: 重启后复查
 | `injectEnabled` | `true` | 把记忆目录注入系统上下文 |
 | `injectTokenCap` | `2400` | 注入预算（低于 200 会被忽略） |
 | `injectCompact` | `true` | 注入段极致压缩：目录只留 id + 标题 + 截断摘要，前言压成两行；细节仍可 `pdsh_memory_search` 检索 |
+| `injectSlim` | `true` | 目录瘦身：同标题（忽略日期前缀）只留最新一条，再按上限截断。只跟节点集合有关，不跟提问有关，所以前缀不会每轮漂 |
+| `injectMaxEntries` | `40` | 目录最多列多少条（去重后再截断） |
+| `smsHome` | `（空）` | SMS 家目录：技能包写到 `<smsHome>/skills`。留空则读 `env SMS_HOME`，再退到 `%LOCALAPPDATA%/SMS`（Windows）或 `~/.sms` |
+| `dedupeReads` | `true` | 去重读护栏：同一轮里重复读同一文件/同一网页直接回上次结果（轮次结束清空，不会跨轮给陈旧内容） |
+| `memoryBranchLocalOnly` | `true` | 记忆分支只在本机：授权时自动装 pre-push 钩子，`pdsh_push` 拒推记忆分支；手敲 `git push` 推记忆分支也会被拦 |
 | `injectInSubagents` | `false` | 子智能体也注入（默认不，省 token） |
 | `autoCommit` | `true` | 每轮结束快照到 `PowerDSH` |
 | `orchestrate` | `true` | 注入编排规则 |
-| `autoContinue` | `true` | 自动续推：任务未收尾时，干净结束一轮后排一条续推指令；页面**只在输入框为空且空闲**时投递 |
+| `autoContinue` | `true` | 自动续推（面板上唯一的续推开关）：一轮结束后按**续推概率**判定，证据足够才排一条续推指令；页面**只在输入框为空且空闲**时投递 |
 | `autoContinueMaxRounds` | `8` | 自动续推轮次上限 |
-| `autoContinueWithoutTask` | `true` | 没开任务时也续推（`pdsh_project action=pause` 就是关它） |
+| `autoContinueWithoutTask` | `true` | 兼容字段：以前用来「没开任务时也续推」，现在判定改由续推概率负责，面板不再显示这个开关（配置仍被接受，不影响判定） |
 | `continueQueueMaxAgeMs` | `86400000` | 排队等页面投递的续推指令最长留多久（毫秒）。超过 TTL（2 分钟）没人投递的指令不再静默丢弃，而是转成「续推待确认」等你点头；再超过这条上限才真的丢掉。队列落盘在 `<DSH_HOME>/powerdsh/continue-queue.json`，关页面、重启宿主都能接上 |
 | `reflectEnabled` | `true` | **反思**：一轮结束时判定这一轮是不是"没把用户的事办完"（结尾抛疑问 / 这一轮异常结束） |
 | `reflectForceContinue` | `true` | 判定没办完就**无视"等你回答"与轮次闸门**强制续推；决策卡（`ask_user_question`）除外 |
@@ -167,6 +174,65 @@ note: 重启后复查
 - **压缩仍用我们自己的机械摘要**（`billion-context` 的语义压缩要模型调用，与"不依赖远端模型"冲突，所以只吸收它的口径：事实优先、超预算从尾截断、先排版再压缩）。
 - **跑的是哪版**：`/pdsh/api?action=state` 返回 `boot: { startedAt, pid, commit, branch, root }`——`host/` 不热重载，这一项直接回答「现在的进程是不是我刚改的那版」，不用再去比进程启动时间和提交时间。
 
+## SMS 兼容层（部分实现软总线：发现 / 决策 / 调用 / 创建）
+
+`pdsh_sms` 让 DSH 侧能直接用你自己的 SMS 插件——**全部离线、不启动 SMS、不连端口**：
+
+| action | 做什么 |
+|---|---|
+| status | `$SMS_HOME` 在哪、存不存在、里面有多少个实体 |
+| list | 扫 `program_files/{services,applications}/<name>/info.json`，列出 name / kind / QID / ops / keywords |
+| route {query} | 按 name（完全相同 +6 / 命中 +3）、keyword（+2）、description 词元（+1）、op 名（+1.5）确定性打分，给出该用哪个服务与理由 |
+| invoke {name\|qid, op, body} | 按实体声明的 **spawn 协议**真调一次：`python -B <entry>`，stdin 写一行 JSONL 信封 `{"op":"…","body":{…}}`，读 stdout 最后一行的 JSON |
+| create {name, description, keywords, ops} | 生成可安装的实体包（见下） |
+
+错误码沿用 SMS 的：`4001` 信封/参数非法、`4002` op 不在本服务清单、`4100` 内部错误或能力缺失、`4022` 超时。实体声明了 `permissions.danger` 时**拒调**，不自动执行。
+
+`create` 生成的目录（照真实实体的形状，可直接交给 SMS 的导入流程）：
+
+```
+program_files/services/<name>/
+├─ info.json              # quantum-service/v1.1：mode=spawn、entry=scripts/main.py、ops[]（in/out schema 路径、qos、timeout_ms）
+├─ README.md              # 启动示例（JSONL 信封）、错误码、权限、来源
+├─ flow/flow.json         # {flow:v1, ref_service, ref_id, nodes[{id,doc,script,next}]}
+├─ flow/nodes/<op>-in.json   # 入参 JSON Schema（按你给的 params 生成）
+├─ flow/nodes/<op>-out.json  # 出参 JSON Schema（ok/result/text/exit_code/error.code）
+├─ node/<op>.md           # 每个 op 的文档
+└─ scripts/main.py + <op>.py  # 入口循环 + 每个 op 的占位实现（echo 回来并标注「还没实现」）
+```
+
+- 生成完 `pdsh_sms invoke` 就能立刻跑通（占位脚本会回 `{"ok":true, result:{echo:…}, text:"…还没实现"}`），所以「创建」不会给你一个跑不起来的东西。
+- **QID 只认你显式传的**：本机没有 SMS 的 `qid.py`，编不出合法 QID。不传就写 `QID-B-PENDING-<name>` 并在 README 里标「待 SMS 生成」——不伪造看起来合法的 id。
+- 落库仍走 SMS 自己的流程：`python -B sms-suite.py import <目录> --entity`（本插件不代跑，也不改 SMS 的库）。
+- Windows 上 `stdin`/`stdout` 默认是 ANSI 代码页：生成的入口会把两个流都强制 UTF-8，否则中文来回一次就乱码（这是踩过并修掉的坑）。
+## 技能层（codex / dsh / SMS 三种格式）
+
+一个工具 `pdsh_skill {action: list|get|save}` 管三处技能根，全部是本地文件读写——**不启动任何服务、不联网**：
+
+| target | 落盘位置 | 格式 |
+|---|---|---|
+| codex | `~/.codex/skills/<name>/SKILL.md` | `name` / `description` / `argument-hint` / `user-invocable` / `allowed-tools` |
+| dsh | `~/.dsh/skills/<name>/SKILL.md` | `name` / `description`（可选 `whenToUse` / `tags`） |
+| sms | `$SMS_HOME/skills/<name>/` | `name` / `version` / `description` / `license` / `metadata.category` / `scope` |
+
+- `sms` 目标一次生成 SMS 技能包的**标准目录**（17 个文件）：`README.md`、`agent/` 四格式提示词、`asset/`、`branch/`、`scripts/`、`dependence/`（含 `deps.json`）、`references/`、`resistance/`、`planned_tasks/`（含 `template.json`）、`update/`、`CHANGELOG.md`、`LICENSE`。这个目录就是 SMS 的 `tools/convert_skills.py --apply` 的**输入**。
+- `$SMS_HOME` 解析顺序：配置 `smsHome` > `env SMS_HOME` > `%LOCALAPPDATA%/SMS`（Windows）/ `~/.sms`。
+- 覆盖同名技能前，旧文件备份成 `SKILL.md.bak-<时间戳>`；技能名强制 kebab-case（它是目录名）。
+- 三种目标都可以用 `dir` 参数覆盖根目录，方便写到别处；`convert` 用 `target`（源）+ `to`（目标）+ `toDir`（目标目录）。
+- **`convert` 是「让 DSH 能调用 codex skill」的那一步**：codex 的 `argument-hint` / `user-invocable` / `allowed-tools` 在 DSH 技能里没有对应键（`~/.dsh/skills` 用的是 `name` / `description` / `whenToUse` / `tags`），转换时这些键会被丢掉并在结果里列出——不会为了「不丢」而编造语义。反过来 dsh → codex 会把 `whenToUse` 这类键标成丢弃。
+
+**两条诚实边界**：
+1. 宿主在**会话开始时**扫描 `~/.dsh/skills`；插件写进去的技能要下个会话才出现在技能目录里。`~/.codex/skills` 对 DSH 不可见——pdsh 能按需读它的正文（这就是「加载」），但不会改变 DSH 的技能目录。
+2. SMS 目标只产出**技能包**。原子服务实体（`program_files/services/<name>/` 的 `info.json`、QID、`flow/`）由 SMS 自己的转换器生成——这里不复刻它的 QID 算法，避免生成出对不上号的东西。
+## 去重读与目录瘦身（省输入 token）
+
+两处最容易被重复付费的地方：
+
+- **重复读**：同一轮里把同一个文件或同一个网页读两遍，第二次的正文仍然是全额输入。现在 `pdsh_fetch` 与 `pdsh_code_slice` 会在同一轮内命中缓存直接回上次结果；`save: true` 这类带写入副作用的读**不缓存**。轮次一结束就清空，所以不会拿到过期内容。命中数在 `/state` 的 `dedupe` 段可见。
+- **目录膨胀**：历史节点越攒越多，目录里同标题的条目（例如每天一条「反思」）会重复占预算。注入前按「忽略日期前缀的标题」去重，只留最新那条，再按 `injectMaxEntries` 截断，被省掉的条数在目录末尾如实写明（检索仍覆盖全部）。
+
+两处都是**确定性**的：同一批节点永远给同样的目录，前缀不会因为你的提问而每轮变化——否则省下的目录 token 还不够赔前缀缓存失效的代价。
+
 ## 项目规则与待办接力（省重复解释与重建计划）
 
 压缩或重启之后，最贵的两件事是「重新解释这个仓库的规矩」与「重新列一遍做到哪了」。这两段都落盘、按需注入：
@@ -201,7 +267,7 @@ index.js           主机入口（全部逻辑在 host/）
 host/core.js       项目定位、git plumbing、注册表、配置/状态、工具函数
 host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目状态
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
-host/surface.js    HTTP 路由（/pdsh/api）+ 15 个工具 + 系统提示词 + Cordis 接线
+host/surface.js    HTTP 路由（/pdsh/api）+ 17 个工具 + 系统提示词 + Cordis 接线
 client.js          看板 tab、输入框开关、状态条、设置页、工具卡片
 test/              node:test 自测（helpers + core/project/memory/task-flow/surface
                    + continue/journal-turn/wiring/client-boot）
@@ -225,11 +291,13 @@ docs/DETAIL.md     功能说明与设计取舍
 - **决策卡仍然是真的暂停**：`ask_user_question` / `computer_ask` 是「必须你拍板」，不是「它在犯犹豫」——这种轮次照旧停下等你（dock 显示「等你回答」），任务保持打开、轮次保留，只做蒸馏。所以：**要我拍板就弹卡，不拍板就别问**。
 - - **承诺未履行也算没办完**（`reflectPromise`）：一轮**没有任何写操作**却以「如果只做三件：A → B → C」这类清单收尾，就是要用户替它开工——判成没办完，强制续推。已经改过文件的轮次里出现「下一步/后续」是回顾，不触发，所以总结轮不会自己救火。
 - **反思熔断只数「没办完」的链**：连续 N 轮没办完才熔断（`reflectMaxRounds`）；**事办完的那一轮（`completed`）打破链条，轮次重置**——已完成的会话不会把 12 轮烧完。异常（`error`）收尾仍是同一条链，不重置。
-- 反思的现场证据在 `/pdsh/api?action=state` 的 `reflect` 段：`checked`（判了几轮）、`unfulfilled`（判成没办完几轮）、`forced`（真的无视闸门逼了几次续推）、`deferred`（决策卡停下等你的次数）、`distilled`（蒸出几个节点）。
+- 反思的现场证据在 `/pdsh/api?action=state` 的 `reflect` 段：`score`（最近一次续推概率与命中的证据）、`calibration`（分数段样本与实际动手率）、`checked`（判了几轮）、`unfulfilled`（判成没办完几轮）、`forced`（真的无视闸门逼了几次续推）、`deferred`（决策卡停下等你的次数）、`distilled`（蒸出几个节点）。
 - **上下文到 50% 先存事实再压缩**：`pressure.ratio ≥ compactAtPressure`（默认 0.5）时，插件先把这一轮的流水蒸馏成记忆节点并提交，再调用 `ctx.compaction.compactNow()` 强制压缩；压缩后如果压力只降了不到 2 个点，下一轮不会重复压（避免为一点波动连续烧模型调用）。两步都 fail-open，压缩失败不影响这一轮结束。
 - **自己当压缩后端**：宿主没装 compaction 实现时，PowerDSH 按平台协议自己折叠会话——`compaction/start` → 一条带 `compact-checkpoint` source、`surfaceOp: replace` 的摘要消息 → `compaction/summary` → `compaction/end`。安全规则：**只在工具调用/结果配平为 0 的切点动手**（否则会把工具调用和结果拆开，冷恢复直接崩）、保留尾部、任何失败只追加 `compaction/end{error}` 并放弃。区间选择是纯函数 `pickCompactionRange()`，12 例单测覆盖平衡切点、尾保留、最小规模与失败路径。
 - **发起对话前也会查**：除了轮末，`agent/pre-step` 在**每轮第 1 步进入模型之前**再查一次窗口——所以“上一轮攒满、这一轮开新对话”时是**先压缩再对话**，模型看到的就是压缩后的历史。中间步骤（step>1）不压，避免在自己正踩的那一步下面改写历史。
-- **"我做完了"有正式出口**：`pdsh_project {action:'pause'}` 停掉会话级续推（任务级不受影响），`action:'resume'` 恢复——也可以直接在设置面板用「自动续推对话 / 没有任务时也继续推进」两个开关切，不用记工具名。没有这条出口时，agent 只能靠耗尽 8 轮预算才会停——那是拿轮次当停表。
+- **"我做完了"有正式出口**：`pdsh_project {action:'pause'}` 停掉会话级续推（任务级不受影响），`action:'resume'` 恢复——也可以直接在设置面板用「自动续推对话」这一个开关切，不用记工具名。没有这条出口时，agent 只能靠耗尽 8 轮预算才会停——那是拿轮次当停表。
+- **续推判定是本地离线的概率，不是「有没有任务」**（`host/continue-score.js`，零网络零模型）：把这一轮能拿到的证据加权成一个 0..1 的数，`p ≥ 0.5` 才排轮次。正证据：项目自检没过（+0.9，最强）、这一轮异常收尾（+0.8）、待办清单还有未完成项（+0.7）、把疑问抛回给你（+0.65）、说了要做却没动手（+0.6）、最后一个工具调用失败（+0.45）、有未收尾的任务（+0.15）；负证据：明确说了没活干（−0.9）、在等你拍板（−0.8）、你主动中止（−0.7）、这一轮动了手且干净收尾（−0.3）；先验偏置 −0.6——**没有证据就不排**。这就是以前「干净结束 + 有任务 = 再排一轮」逼出 1/8 → 2/8 空转的根治：只有任务而没证据时不再续推。
+- **概率会被数据校准**：排了续推就记下当时的 p，下一轮用「这一轮有没有真的动手（用了写操作工具）」当结果记进 `<DSH_HOME>/powerdsh/continue-scores.json`，按分数段做 Beta 平滑。设置面板显示「续推判定 p=… · 命中的证据」与「高于阈值实际动手 x% · 低于阈值 y%（样本 n）」——阈值准不准，看得到。
 - **插话不消耗轮次、也不取消续推**：只有「指令驱动」的轮次才算一轮预算；你自己打字插一句，预算会被清零（人在掌舵时"是不是在空转"这个判据不成立），续推继续。
 - **轮次用完不静默停**：到 `autoContinueMaxRounds`（默认 8）时 dock 会弹一张决策卡——「续推轮次用完（8/8）：继续推进还是现在收尾？」。点「继续推进」= 轮次重置并立刻排一条授权指令；点「现在收尾」= 排一条收尾指令让 agent 蒸馏并关任务。两个按钮都走同一条页面投递路径。
 - **每次续推都等你点头（`continueConsent`，默认开）**：自动续推排出来的指令不再直接投递，而是先在 composer 左侧弹一枚「是否续推？」按钮（「继续推进」/「不续推」）。点「继续推进」= 清掉 `needConsent`，指令照原路投递；点「不续推」= 撤掉这次续推，并给活动任务排一条收尾指令（蒸馏记忆、关闭任务），不让它悬着。同一时刻只摆一张提案；超过 2 分钟还没人投递的提案不再被丢掉，而是转成「续推待确认」（见 `continueQueueMaxAgeMs`：队列落盘，关页面/重启宿主都能接上，默认最多留 24 小时），`/pdsh/api?action=state` 的 `continue.needConsent` 就是按钮的显示条件、`continue.stale` 标出这条是接回来的；关掉 `continueConsent` 退回旧行为（排出来就投递）。`continue.mode` 还能把某个会话钉在「只收尾、不再续推」上（`close`），再切回 `continue` 会撤掉没投递的收尾指令。

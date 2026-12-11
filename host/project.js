@@ -29,6 +29,7 @@ import {
   dirtyPaths,
   git,
 } from './core.js'
+import { installMemoryGuard } from './sync.js'
 
 async function scaffold(root) {
   const dir = pdshDir(root)
@@ -83,6 +84,11 @@ export async function authorizeProject(root, options = {}) {
     'pdsh: scaffold project (.pdsh/ + README)',
   )
 
+  // 记忆分支只在本机：装一道 pre-push 钩子，手敲 git push 也推不出去。
+  // 失败不影响授权（护栏不是前置条件）。
+  const config = await loadConfig(root)
+  const guard = config.memoryBranchLocalOnly === false ? { ok: false, skipped: true } : await installMemoryGuard(root)
+
   const entry = {
     root: path.resolve(root),
     title: options.title ?? path.basename(root),
@@ -91,6 +97,7 @@ export async function authorizeProject(root, options = {}) {
     config: configPath(root),
     registry: registryPath(),
     snapshot,
+    memoryGuard: guard?.ok === true,
   }
   const projects = await upsertRegistry({
     root: entry.root,

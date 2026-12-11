@@ -21,7 +21,7 @@ import {
   writeContinueQueue,
 } from './core.js'
 import { buildIndex, loadIndex } from './memory.js'
-import { syncStatus } from './sync.js'
+import { memoryGuardInstalled, syncStatus } from './sync.js'
 
 /** One check: never throws — a broken probe becomes ok:false with the reason. */
 async function check(id, title, fn) {
@@ -82,6 +82,18 @@ export async function runDoctor(root, { boot = null, hydration = false, rebuild 
         detail: status.synced
           ? `与 ${status.upstream} 一致（${status.head}）`
           : `${status.upstream}：领先 ${status.ahead} 个、落后 ${status.behind} 个提交 —— 用 pdsh_push 推`,
+      }
+    }),
+  )
+
+  checks.push(
+    await check('memory-guard', '记忆分支不会推到远端', async () => {
+      const guard = await memoryGuardInstalled(root)
+      return {
+        ok: guard.installed,
+        detail: guard.installed
+          ? 'pre-push 钩子已装：要推的 ref 里含记忆分支会被拦下'
+          : '没有 pre-push 钩子——手动 git push 有可能把记忆分支推出去（调 pdsh_push action=install-guard 装上）',
       }
     }),
   )

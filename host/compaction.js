@@ -51,10 +51,28 @@ export function pickCompactionRange({ seqs, delta, retainTail = 24, minNodes = 1
     const value = delta instanceof Map ? delta.get(seq) : delta?.[seq]
     return Number(value) || 0
   }
-  // Balance per index, so a candidate cut can be checked cheaply.
+  // The surface does not ascend from index 0: the re-rendered protected system head
+  // keeps the NEWEST seq at the front, and nodes appended right after it can do the
+  // same (measured on a real log: [4292, 4392, 4274, 4278, …]). A fold must be a
+  // contiguous ascending slice, so it starts at the longest ascending suffix; the
+  // misordered prefix stays visible and is never shadowed. Giving up on the first
+  // such prefix (the old rule) made every compaction report "no-safe-range".
+  let base = 0
+  for (let i = list.length - 2; i >= 0; i -= 1) {
+    if (!(Number(list[i]) < Number(list[i + 1]))) {
+      base = i + 1
+      break
+    }
+  }
+  // Balance per index, so a candidate cut can be checked cheaply. Only the folded
+  // span has to balance — that is the invariant a cut must keep.
   let balance = 0
   const balanced = []
   for (let i = 0; i < list.length; i += 1) {
+    if (i < base) {
+      balanced.push(false)
+      continue
+    }
     balance += ofSeq(list[i])
     balanced.push(balance === 0)
   }
@@ -65,13 +83,11 @@ export function pickCompactionRange({ seqs, delta, retainTail = 24, minNodes = 1
   const tails = [Math.max(1, retainTail), Math.max(1, Math.floor(retainTail / 2)), 1]
   for (const tail of tails) {
     const limit = list.length - tail
-    for (let i = Math.min(limit, list.length - 1) - 1; i >= minNodes - 1; i -= 1) {
+    for (let i = Math.min(limit, list.length - 1) - 1; i >= base + minNodes - 1; i -= 1) {
       if (!balanced[i]) continue
-      // The surface does not necessarily ascend: the protected system head sits at
-      // index 0 with the newest seq, so a slice can start after it ends. A range
-      // like that is rejected by the loader — refuse here instead of writing it.
-      if (!(Number(list[0]) < Number(list[i]))) return null
-      return { start: list[0], end: list[i], shadowedSeqs: list.slice(0, i + 1), retained: list.length - (i + 1) }
+      // start must stay strictly older than end, or the loader refuses the range.
+      if (!(Number(list[base]) < Number(list[i]))) continue
+      return { start: list[base], end: list[i], shadowedSeqs: list.slice(base, i + 1), retained: list.length - (i + 1) }
     }
   }
   return null

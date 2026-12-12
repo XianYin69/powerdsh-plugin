@@ -474,6 +474,116 @@ describe('graph model (what the picture is allowed to draw)', () => {
   })
 })
 
+/**
+ * The picture is readable or it is not: these four functions are the whole of
+ * 'the board looks messy' that can be asserted without a browser. A label that
+ * overlaps its neighbour is the bug the user reported, so the plan must refuse
+ * to draw it, and zoom must stay inside its range or the graph becomes blank.
+ */
+describe('graph view geometry (readable, and zoomable)', () => {
+  const { sandbox } = boot()
+  const canvasOf = sandbox.pdshGraphCanvas
+  const planOf = sandbox.pdshGraphLabelPlan
+  const zoomOf = sandbox.pdshGraphZoom
+  const fitOf = sandbox.pdshGraphFit
+  const plain = (value) => JSON.parse(JSON.stringify(value))
+
+  test('the canvas grows with the node count instead of squeezing every node', () => {
+    for (const fn of [canvasOf, planOf, zoomOf, fitOf]) assert.equal(typeof fn, 'function')
+    const small = canvasOf(1)
+    const big = canvasOf(24)
+    const huge = canvasOf(100)
+    assert.ok(big.width > small.width && huge.width > big.width)
+    assert.ok(big.height > 300, 'a 24-node graph gets a taller box than the old 300px strip')
+    assert.equal(canvasOf(0).width, small.width, 'an empty graph still has a valid box')
+  })
+
+  test('overlapping captions are dropped, busiest nodes first', () => {
+    // Five nodes on one spot: at most one caption can be placed there.
+    const items = Array.from({ length: 5 }, (_, i) => ({
+      id: 'n' + i,
+      title: '同一位置的标题' + i,
+      x: 100,
+      y: 100,
+      radius: 6,
+      degree: 5 - i,
+    }))
+    const shown = plain(planOf(items, { width: 400, height: 300, fontSize: 11, maxChars: 12 }))
+    assert.equal(shown.length, 1, 'only one caption fits where the nodes coincide')
+    assert.equal(shown[0], 'n0', 'the highest-degree node wins the space')
+  })
+
+  test('a well-spaced graph keeps its captions, and off-canvas ones are dropped', () => {
+    const spread = Array.from({ length: 6 }, (_, i) => ({
+      id: 's' + i,
+      title: '节点' + i,
+      x: 40 + i * 120,
+      y: 60 + (i % 2) * 120,
+      radius: 6,
+      degree: 1,
+    }))
+    assert.equal(plain(planOf(spread, { width: 800, height: 400 })).length, 6)
+    const offCanvas = [{ id: 'far', title: '很远', x: 790, y: 390, radius: 6, degree: 1 }]
+    assert.deepEqual(plain(planOf(offCanvas, { width: 400, height: 300 })), [], 'a caption that leaves the box is not drawn')
+  })
+
+  test('zoom clamps inside its range, so the picture can neither vanish nor blur out', () => {
+    assert.equal(zoomOf(1, 1.25), 1.25)
+    assert.equal(zoomOf(4.5, 2), 5, 'capped at the maximum')
+    assert.equal(zoomOf(0.5, 0.1), 0.4, 'floored at the minimum')
+    assert.equal(zoomOf(0, 1), 1, 'a missing base falls back to 1:1')
+    assert.equal(zoomOf(1, 0), 1, 'a zero factor is not a zoom')
+  })
+
+  test('reset frames at 1:1 — the picture never shrinks itself into illegibility', () => {
+    const wide = plain(fitOf(600, 400, 900, 420, { padding: 10 }))
+    assert.equal(wide.zoom, 1, 'a roomy pane needs no zoom')
+    assert.equal(wide.x, 150, 'and centres the graph horizontally')
+    assert.equal(wide.y, 10, 'and vertically')
+    const tight = plain(fitOf(600, 400, 300, 200, { padding: 10 }))
+    assert.equal(tight.zoom, 1, 'a cramped pane centres instead of shrinking — captions stay readable')
+    assert.equal(tight.x, -150, 'the overflow is centred, so dragging reaches both ends')
+    const huge = plain(fitOf(2000, 1600, 900, 420, { padding: 10 }))
+    assert.equal(huge.zoom, 1, 'a big graph still starts at 1:1; the zoom buttons and drag cover the rest')
+    const floored = plain(fitOf(600, 400, 300, 200, { padding: 10, minZoom: 0.4 })).zoom
+    assert.ok(floored >= 0.4 && floored < 1, 'an explicit floor lets the reset shrink, but no further than asked')
+  })
+})
+
+describe('会议室行（列表与页头共用的一份形状）', () => {
+  const { sandbox } = boot()
+  const row = sandbox.pdshMeetingRow
+
+  test('counts are non-negative integers even from dirty data', () => {
+    assert.equal(typeof row, 'function')
+    const shape = row({ id: 'm1', topic: ' 议题 ', status: 'closed', statements: '3', decisions: -2, actions: null })
+    assert.equal(shape.id, 'm1')
+    assert.equal(shape.topic, '议题')
+    assert.equal(shape.status, 'closed')
+    assert.equal(shape.statements, 3)
+    assert.equal(shape.decisions, 0, 'a negative count is not a count')
+    assert.equal(shape.actions, 0)
+  })
+
+  test('a missing meeting still yields a drawable row', () => {
+    const shape = row(null)
+    assert.equal(shape.id, '')
+    assert.equal(shape.topic, '（未填议题）')
+    assert.equal(shape.status, 'open', 'an unknown status shows as in-progress rather than vanishing')
+    assert.equal(shape.statements, 0)
+  })
+
+  test('the tab is called PowerDSH and both views have labels', () => {
+    const { ctx, dicts } = fakeCtx()
+    boot().module.factory(() => react).apply(ctx)
+    const zh = (dicts[0] && dicts[0].zh) || {}
+    assert.equal(zh['tab.title'], 'PowerDSH', 'the tab is the product, not "memory"')
+    assert.equal(zh['panel.board'], '看板')
+    assert.equal(zh['panel.meetings'], '会议室')
+    assert.ok(zh['meeting.empty'] && zh['meeting.empty'].includes('pdsh_meeting'))
+  })
+})
+
 describe('pdshContinueState (why the dock says what it says)', () => {
   const { sandbox } = boot()
   const cont = sandbox.pdshContinueState

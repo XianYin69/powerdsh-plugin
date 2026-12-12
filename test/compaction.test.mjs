@@ -7,6 +7,7 @@ import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange, rangeText } from '../host/compaction.js'
+import { distillTargetOf } from '../host/surface.js'
 import { cleanupAll } from './helpers.mjs'
 
 after(cleanupAll)
@@ -71,6 +72,27 @@ describe('pickCompactionRange', () => {
     const delta = new Map([[10, 1]])
     const range = pickCompactionRange({ seqs, delta, retainTail: 8, minNodes: 4 })
     assert.equal(range.end, 9, 'cannot fold 10 while its result is outside the range')
+  })
+
+  // Replayed from a real session log (the one whose /state showed compact.plan
+  // {cut:null, fold:0} with selfReason "no-safe-range"): `protectedSeqs` had already
+  // dropped the system head 4292, and what was left starts with the newest node. The old
+  // rule hit the first balanced candidate, saw 4392 > 4320 and `return null`ed.
+  const failingSurface = [4392, 4274, 4278, 4281, 4293, 4294, 4295, 4296, 4301, 4303, 4309, 4313, 4316, 4320, 4329, 4333, 4348, 4358, 4359, 4360, 4361, 4363, 4367, 4376, 4380, 4383, 4398, 4399, 4400, 4401, 4402, 4404, 4408, 4411, 4415, 4421, 4425, 4428]
+
+  test('a newest node in front of the ascending run is skipped, not fatal', () => {
+    const range = pickCompactionRange({ seqs: failingSurface, delta: new Map(), retainTail: 24, minNodes: 12 })
+    assert.ok(range, 'a fold exists once the misordered prefix is skipped')
+    assert.equal(range.start, 4274, 'the fold starts at the ascending run')
+    assert.equal(range.end, 4320)
+    assert.equal(range.shadowedSeqs.length, 13)
+    assert.ok(!range.shadowedSeqs.includes(4392), 'the newest node in front stays visible')
+    assert.equal(range.retained, 24)
+  })
+
+  test('a purely descending list still refuses (no ascending run worth folding)', () => {
+    const descending = Array.from({ length: 30 }, (_, i) => 300 - i)
+    assert.equal(pickCompactionRange({ seqs: descending, delta: new Map(), retainTail: 1, minNodes: 4 }), null)
   })
 })
 
@@ -237,6 +259,31 @@ describe('performCompaction (the four-event protocol)', () => {
     assert.deepEqual(session.log, [], 'nothing is appended when the head cannot be avoided')
   })
 
+  // Regression for the live failure: `protectedSeqs` already drops the head, but a node
+  // appended after it still sits in front of the ascending run — the picker must skip
+  // both instead of declaring "no-safe-range".
+  test('skips the head and the node in front of it, then folds the ascending run', async () => {
+    const session = fakeSession(manyEvents())
+    const nodes = session.surface.nodes
+    const head = nodes[0]
+    const newest = nodes[nodes.length - 1]
+    session.surface.nodes = [head, newest, ...nodes.slice(1, -1)]
+    const result = await performCompaction({
+      session,
+      summarize: async () => '摘要',
+      provider: 'p',
+      model: 'm',
+      retainTail: 3,
+      minNodes: 4,
+      protectedSeqs: [head],
+    })
+    assert.equal(result.ok, true)
+    const summary = session.log[1]
+    assert.ok(!summary.data.shadowedSeqs.includes(head))
+    assert.ok(!summary.data.shadowedSeqs.includes(newest))
+    assert.ok(summary.data.shadowedRange.start < summary.data.shadowedRange.end)
+  })
+
   test('missing session or summariser is reported, not thrown', async () => {
     assert.equal((await performCompaction({})).reason, 'no-session')
     assert.equal((await performCompaction({ session: fakeSession([]) })).reason, 'no-summarizer')
@@ -360,5 +407,17 @@ describe('mechanicalCompactionSummary (deterministic, no model)', () => {
   test('empty input returns empty, so the caller can treat it as a failure', () => {
     assert.equal(mechanicalCompactionSummary(''), '')
     assert.equal(mechanicalCompactionSummary(null), '')
+  })
+})
+
+describe('distillTargetOf (who the pre-compaction distillation writes as)', () => {
+  test('an active task distils under its own id', () => {
+    const task = { id: 't-42', goal: '干点什么' }
+    assert.equal(distillTargetOf(task), task)
+  })
+
+  test('an ad-hoc session still has a target, so compaction cannot bury it undigested', () => {
+    assert.deepEqual(distillTargetOf(null), { id: 'ad-hoc', goal: '（没有开任务的会话）' })
+    assert.equal(distillTargetOf(undefined).id, 'ad-hoc')
   })
 })

@@ -38,6 +38,8 @@ import { estimateUsage, extractUsage } from './tokens.js'
 import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
 import { extractTodos, readRules, readTodos, rulesSection, saveTodos, todoSection } from './relay.js'
+import { closeMeeting, listMeetings, meetingBrief, nextSpeakers, openMeeting, readMeeting, recordStatement } from './meeting.js'
+import { assignTicket, createTicket, createTicketsFromMeeting, listTickets, moveTicket, readTicket, ticketBoard } from './tickets.js'
 import {
   calibrationReport,
   readScoreLedger,
@@ -724,6 +726,32 @@ export function createHandler(ctx, hooks) {
           const node = await readNode(root, id)
           return send(res, node ? 200 : 404, node ? { ok: true, node } : { ok: false, error: 'not found' })
         }
+        case 'meeting.list': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const meetings = await listMeetings(root)
+          return send(res, 200, { ok: true, root, meetings })
+        }
+        case 'meeting.get': {
+          const root = pick('root')
+          const id = pick('id')
+          if (!root || !id) return send(res, 400, { ok: false, error: 'root and id are required' })
+          const meeting = await readMeeting(root, id)
+          return send(res, meeting ? 200 : 404, meeting ? { ok: true, meeting } : { ok: false, error: 'not found' })
+        }
+        case 'ticket.list': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const tickets = await listTickets(root)
+          return send(res, 200, { ok: true, root, tickets, board: ticketBoard(tickets) })
+        }
+        case 'ticket.get': {
+          const root = pick('root')
+          const id = pick('id')
+          if (!root || !id) return send(res, 400, { ok: false, error: 'root and id are required' })
+          const ticket = await readTicket(root, id)
+          return send(res, ticket ? 200 : 404, ticket ? { ok: true, ticket } : { ok: false, error: 'not found' })
+        }
         case 'memory.save': {
           const root = pick('root')
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
@@ -1231,6 +1259,206 @@ export function createTools(ctx) {
           null,
           2,
         )
+      },
+    },
+    {
+      name: 'pdsh_meeting',
+      description:
+        '会议室：一个议题，多角色发言，收敛成决议与行动项（第一期把会开起来，第二期把行动项转成工单）。' +
+        ' open 给出每位参与者的发言提示词与派发方式——架构/风险走真子智能体，产品/开发/测试由主线自己分饰；speak 记一条发言；close 收敛成决议与行动项；status/list 看进度。会议落在 .pdsh/meetings/ 的 markdown。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['open', 'status', 'speak', 'close', 'list'], description: 'open 开会 / status 看进度 / speak 记发言 / close 收敛 / list 列会议' },
+          id: { type: 'string', description: '会议 id；status/speak/close 省略时取最近一场未关的会' },
+          topic: { type: 'string', description: 'open：议题' },
+          agenda: { type: 'string', description: 'open：议程' },
+          roles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'open：参与者角色，默认 product / architect / risk / dev',
+          },
+          role: { type: 'string', description: 'speak：发言人角色（必须在名单里）' },
+          text: { type: 'string', description: 'speak：发言正文' },
+          summary: { type: 'string', description: 'close：结论' },
+          decisions: { type: 'array', items: { type: 'string' }, description: 'close：决议，至少一条，重复的会合并' },
+          actions: {
+            type: 'array',
+            description: 'close：行动项；第二期据此生成工单，所以尽量带负责人',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                owner: { type: 'string' },
+                text: { type: 'string' },
+                priority: { type: 'string' },
+              },
+              required: ['text'],
+            },
+          },
+          root: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const action = String(args.action ?? '').trim().toLowerCase()
+        const currentId = async () => {
+          if (args.id) return String(args.id)
+          const open = (await listMeetings(root)).find((meeting) => meeting.status === 'open')
+          return open ? open.id : ''
+        }
+        try {
+          if (action === 'open') {
+            const opened = await openMeeting(root, { topic: args.topic, agenda: args.agenda, roles: args.roles })
+            if (!opened.ok) return JSON.stringify(opened)
+            const brief = meetingBrief(opened.meeting, root)
+            return JSON.stringify(
+              {
+                ok: true,
+                id: opened.meeting.id,
+                file: path.relative(root, opened.file),
+                topic: opened.meeting.topic,
+                roster: opened.meeting.roster.map((role) => ({ role: role.role, label: role.label, mode: role.mode })),
+                brief,
+                instruction:
+                  '下一步：对 mode=subagent 的参与者，在同一轮里各调用一次 subagent（把 brief.prompt 原样作为任务）；其余参与者由你自己扮演。' +
+                  '每得到一段发言就用 pdsh_meeting {action:"speak", role, text} 记进会议；全部发完再 close 收敛成决议与行动项。',
+                estimatedPromptTokens: brief.reduce((sum, item) => sum + estimateTokens(item.prompt), 0),
+                note: '模型调用只花在架构/风险两个座位上；其余角度由主线分饰，省调用不省角度。',
+              },
+              null,
+              2,
+            )
+          }
+          if (action === 'list') {
+            const meetings = await listMeetings(root)
+            return JSON.stringify({ ok: true, count: meetings.length, meetings }, null, 2)
+          }
+          const id = await currentId()
+          if (!id) return JSON.stringify({ ok: false, reason: 'no open meeting; call action=open first' })
+          if (action === 'status') {
+            const meeting = await readMeeting(root, id)
+            if (!meeting) return JSON.stringify({ ok: false, reason: `no meeting ${id}` })
+            return JSON.stringify(
+              {
+                ok: true,
+                id,
+                topic: meeting.topic,
+                agenda: meeting.agenda,
+                status: meeting.status,
+                roster: meeting.roster.map((role) => ({ role: role.role, label: role.label, mode: role.mode })),
+                spoken: meeting.statements.map((statement) => statement.role),
+                pending: nextSpeakers(meeting).pending,
+                decisions: meeting.decisions,
+                actions: meeting.actions,
+              },
+              null,
+              2,
+            )
+          }
+          if (action === 'speak') {
+            const spoke = await recordStatement(root, id, { role: args.role, text: args.text })
+            if (!spoke.ok) return JSON.stringify(spoke)
+            return JSON.stringify(
+              { ok: true, id, pending: spoke.pending, complete: spoke.complete, statements: spoke.meeting.statements.length },
+              null,
+              2,
+            )
+          }
+          if (action === 'close') {
+            const closed = await closeMeeting(root, id, { summary: args.summary, decisions: args.decisions, actions: args.actions })
+            if (!closed.ok) return JSON.stringify(closed)
+            return JSON.stringify(
+              {
+                ok: true,
+                id,
+                status: closed.meeting.status,
+                decisions: closed.meeting.decisions,
+                actions: closed.meeting.actions,
+                warnings: closed.warnings,
+                next: '第二期：这些行动项会转成工单，在角色之间流转。',
+              },
+              null,
+              2,
+            )
+          }
+          return JSON.stringify({ ok: false, reason: `unknown action ${action}; use open / status / speak / close / list` })
+        } catch (error) {
+          return JSON.stringify({ ok: false, reason: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      name: 'pdsh_ticket',
+      description:
+        '企业（第二期）：把会议室的行动项变成可追踪工单，或在角色之间流转。' +
+        ' dispatch 把一场已结束会议的行动项派成工单（幂等，重复派不会造重复单）；create 手开一张；move 走状态机（open→doing→review→done，可 blocked）；assign 只改负责人/优先级。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['dispatch', 'create', 'list', 'move', 'assign'], description: 'dispatch 派单 / create 手开 / list 看板 / move 迁移状态 / assign 改负责人' },
+          id: { type: 'string', description: 'move/assign：工单 id，如 T-3' },
+          meeting: { type: 'string', description: 'dispatch：会议 id，省略取最近一场已结束的会' },
+          text: { type: 'string', description: 'create：工单标题' },
+          owner: { type: 'string', description: 'create/assign：负责人角色' },
+          priority: { type: 'string', description: 'create/assign：优先级，如 P0/P1/P2' },
+          to: { type: 'string', enum: ['open', 'doing', 'review', 'done', 'blocked'], description: 'move：目标状态' },
+          by: { type: 'string', description: 'move：谁在迁（doing 时若无 owner 会成为负责人）' },
+          note: { type: 'string', description: 'move：写进工单备注的一句说明' },
+          root: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const action = String(args.action ?? '').trim().toLowerCase()
+        try {
+          if (action === 'list') {
+            const tickets = await listTickets(root)
+            return JSON.stringify({ ok: true, count: tickets.length, board: ticketBoard(tickets) }, null, 2)
+          }
+          if (action === 'dispatch') {
+            const meetings = await listMeetings(root)
+            const meetingId = String(args.meeting ?? '') || (meetings.find((meeting) => meeting.status === 'closed') || {}).id || ''
+            if (!meetingId) return JSON.stringify({ ok: false, reason: 'no closed meeting to dispatch; close a meeting first' })
+            const meeting = await readMeeting(root, meetingId)
+            if (!meeting) return JSON.stringify({ ok: false, reason: `no meeting ${meetingId}` })
+            const result = await createTicketsFromMeeting(root, meeting)
+            return JSON.stringify(
+              {
+                ok: result.ok,
+                meeting: meetingId,
+                created: (result.created || []).map((ticket) => ({ id: ticket.id, title: ticket.title, owner: ticket.owner, priority: ticket.priority })),
+                skipped: result.skipped || [],
+                reason: result.reason,
+              },
+              null,
+              2,
+            )
+          }
+          if (action === 'create') {
+            const created = await createTicket(root, { text: args.text, owner: args.owner, priority: args.priority })
+            return JSON.stringify(created.ok ? { ok: true, ticket: created.ticket } : created, null, 2)
+          }
+          if (action === 'move') {
+            const moved = await moveTicket(root, args.id, args.to, { by: args.by, note: args.note })
+            return JSON.stringify(moved.ok ? { ok: true, ticket: moved.ticket, reflected: moved.reflected ?? null } : moved, null, 2)
+          }
+          if (action === 'assign') {
+            const assigned = await assignTicket(root, args.id, { owner: args.owner, priority: args.priority })
+            return JSON.stringify(assigned.ok ? { ok: true, ticket: assigned.ticket } : assigned, null, 2)
+          }
+          return JSON.stringify({ ok: false, reason: `unknown action ${action}; use dispatch / create / list / move / assign` })
+        } catch (error) {
+          return JSON.stringify({ ok: false, reason: String(error?.message ?? error) })
+        }
       },
     },
     {
@@ -2435,17 +2663,22 @@ export function proposalConsent({ config, kind = 'continue' } = {}) {
 async function maybeCompact({ agent, sessionId, root, config, pressure, turn = null }) {
   const threshold = Number(config?.compactAtPressure ?? 0.5)
   if (!shouldCompact({ pressure, threshold, lastRatio: compactedAt.get(sessionId) })) return null
-  const task = (await loadState(root)).activeTask
+  const activeTask = (await loadState(root)).activeTask
+  const task = distillTargetOf(activeTask)
   const report = { ratio: pressure?.ratio ?? null, distilled: null, compaction: null, warnings: [] }
 
   // At the line the distillation is not optional: compaction is about to bury the
   // journal, and "先存事实再压缩" is the whole point. `compactDistill: false` is
   // the escape hatch for anyone who wants neither path at all.
-  if (task && config?.compactDistill !== false) {
+  if (config?.compactDistill !== false) {
     try {
       // 默认先机械抽取（distillMechanicalFirst）：流水里写着事实，捞得出来就不调
       // 模型；整份流水都捞不出事实的纯讨论才升级到模型摘要。
-      const distilled = await distillJournalNow(root, task, makeDistill(hostCtx ?? {}, { agent }, config), {
+      // An ad-hoc session distils MECHANICALLY ONLY: a task's closing summary is worth
+      // a model call, but paying one at every ad-hoc compaction is the cost this plugin
+      // exists to avoid. With no extractable facts there is nothing to write.
+      const distiller = activeTask ? makeDistill(hostCtx ?? {}, { agent }, config) : null
+      const distilled = await distillJournalNow(root, task, distiller, {
         mechanicalFirst: config?.distillMechanicalFirst !== false,
         mechanicalMinFacts: Number(config?.distillMinFacts ?? 2),
         maxNodes: Number(config?.distillMaxNodes ?? 4),
@@ -2609,6 +2842,19 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
     compactDebug.lastRatio = null
   }
   return report
+}
+
+/**
+ * What the pre-compaction distillation writes as: the active task, or the ad-hoc
+ * pseudo-task whose journal is `<date>-ad-hoc.md`.
+ *
+ * A session without a task still has a journal, and the point of distilling before
+ * compaction is that the facts survive it — whether or not someone remembered to
+ * open a task. Until this existed, an ad-hoc afternoon reached the memory branch
+ * only as raw scaffolding while every compaction reported `distilled: 0`.
+ */
+export function distillTargetOf(activeTask) {
+  return activeTask ?? { id: 'ad-hoc', goal: '（没有开任务的会话）' }
 }
 
 /**
@@ -3018,6 +3264,23 @@ export function stripHarnessBlocks(value) {
     .trim()
 }
 
+/**
+ * Is this `user/message` something the human said?
+ *
+ * DSH delivers its own context as separate `user/message` events, each carrying a
+ * `source.kind` (`runtime-context`, `skill-catalog`, `time-context`, and the PTC
+ * batching guidance `dsh-ops:batching-guidance`). Measured on a live session: one
+ * turn carried ~14 KB of "# Batch tool calls … ## Step 0 - the plan line", and the
+ * journal recorded that scaffolding as the user's words — it drowned the real
+ * request and ate the `journalTurnMaxChars` budget before the answer could land.
+ * Dialogue is `user` plus the plugin's own `powerdsh`; no `source` at all is a
+ * human (older logs predate the field).
+ */
+export function isDialogueUserMessage(data) {
+  const kind = data?.source?.kind
+  return kind === undefined || kind === '' || kind === 'user' || kind === 'powerdsh'
+}
+
 /** Plain text of one message: text blocks only (reasoning and tool blocks are noise here). */
 export function messageText(message) {
   const blocks = Array.isArray(message?.content) ? message.content : []
@@ -3051,6 +3314,7 @@ export function renderTurn({ turn, reason, events, maxChars = 4000, at } = {}) {
   for (const event of Array.isArray(events) ? events : []) {
     if (!event || typeof event !== 'object') continue
     if (event.type === 'user/message') {
+      if (!isDialogueUserMessage(event.data)) continue
       const body = messageText(event.data)
       if (!body) continue
       const auto = event.data?.source?.kind === 'powerdsh'

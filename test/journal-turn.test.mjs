@@ -70,6 +70,31 @@ describe('harness wrappers (the journal records the human, not the context)', ()
     assert.match(text, /这个项目还能跑吗/)
     assert.doesNotMatch(text, /注入/)
   })
+
+  // Measured on a live session (2026-12-11): the PTC batching guidance arrives as its
+  // OWN `user/message` with source.kind 'dsh-ops:batching-guidance', and every journal
+  // turn recorded "# Batch tool calls … ## Step 0 - the plan line" as the user's words —
+  // the real request then got truncated at journalTurnMaxChars.
+  test('runtime context is not the user: only dialogue is journalled', () => {
+    const scaffolding = '# Batch tool calls\n\n## Core rules\n\n1. **Call tools only inside run_code**.\n\n## Step 0 - the plan line'
+    const events = [
+      userEvent('做', { kind: 'user' }),
+      userEvent(scaffolding, { kind: 'dsh-ops:batching-guidance', contributor: 'batching-guidance', revision: '9', turn: 1, step: 1 }),
+      userEvent('<system-reminder>当前工作目录…</system-reminder>', { kind: 'runtime-context', form: 'snapshot' }),
+      userEvent('Time sampled while preparing turn 1', { kind: 'time-context' }),
+      userEvent('<system-reminder>技能目录</system-reminder>', { kind: 'skill-catalog', form: 'catalog' }),
+      assistantEvent('好'),
+    ]
+    const text = renderTurn({ turn: 13, events })
+    assert.match(text, /### 第 13 轮/)
+    assert.match(text, /做/)
+    assert.doesNotMatch(text, /Batch tool calls|Core rules|Step 0 - the plan line|当前工作目录|Time sampled|技能目录/)
+    // 负控 1：缺 source 的老日志仍当人话（老流水不能被洗空）
+    assert.match(renderTurn({ turn: 1, events: [userEvent('老的用户消息')] }), /老的用户消息/)
+    // 负控 2：自动续推照旧保留，且仍标成「自动续推」
+    const auto = renderTurn({ turn: 1, events: [userEvent('[PowerDSH 自动续推 1/8] 推进', { kind: 'powerdsh' })] })
+    assert.match(auto, /\*\*用户（自动续推）\*\*：/)
+  })
 })
 
 describe('renderTurn', () => {

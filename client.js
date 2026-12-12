@@ -187,6 +187,117 @@ function pdshGraphLabel(title, max) {
   return chars.slice(0, Math.max(1, limit - 1)).join('') + '…'
 }
 
+// Module scope, because these pure helpers are tested directly and the factory's
+// locals are not reachable from out here.
+var GRAPH_CANVAS_MIN_W = 320
+var GRAPH_CANVAS_MIN_H = 300
+var GRAPH_ZOOM_MIN = 0.4
+var GRAPH_ZOOM_MAX = 5
+
+/**
+ * Canvas size for the graph, in CSS pixels.
+ *
+ * The picture used to be laid out in 320×300 and drawn with `width:100%`: inside a
+ * wide board pane the browser scales that up ~3×, so an 8px caption rendered ~24px
+ * and every sentence landed on its neighbours. Sizing the canvas by the node count
+ * gives a cell big enough for a caption at 1:1; zoom covers what is still dense.
+ */
+function pdshGraphCanvas(count, options) {
+  var opts = options || {}
+  var cell = Number(opts.cell) > 0 ? Number(opts.cell) : 132
+  var minWidth = Number(opts.minWidth) > 0 ? Number(opts.minWidth) : GRAPH_CANVAS_MIN_W
+  var minHeight = Number(opts.minHeight) > 0 ? Number(opts.minHeight) : GRAPH_CANVAS_MIN_H
+  var total = Math.max(1, Math.floor(Number(count) || 0))
+  var side = Math.max(1, Math.ceil(Math.sqrt(total)))
+  return {
+    width: Math.max(minWidth, side * cell),
+    height: Math.max(minHeight, side * Math.round(cell * 0.84)),
+  }
+}
+
+/**
+ * Which captions may be drawn — decided by collision, not by hope.
+ *
+ * Ranked by degree (the busy nodes are the ones worth reading first), each box is
+ * placed only when it overlaps nothing already placed and stays inside the canvas.
+ * A skipped node still shows its caption while hovered, so nothing is lost.
+ */
+function pdshGraphLabelPlan(items, options) {
+  var opts = options || {}
+  var fontSize = Number(opts.fontSize) > 0 ? Number(opts.fontSize) : 11
+  var maxChars = Number(opts.maxChars) > 0 ? Number(opts.maxChars) : 12
+  var width = Number(opts.width) > 0 ? Number(opts.width) : GRAPH_CANVAS_MIN_W
+  var height = Number(opts.height) > 0 ? Number(opts.height) : GRAPH_CANVAS_MIN_H
+  var gap = Number(opts.gap) >= 0 ? Number(opts.gap) : 3
+  var list = Array.isArray(items) ? items : []
+  var ranked = list.slice().sort(function (a, b) {
+    var left = Number(a && a.degree) || 0
+    var right = Number(b && b.degree) || 0
+    if (right !== left) return right - left
+    return String(a && a.id) < String(b && b.id) ? -1 : String(a && a.id) > String(b && b.id) ? 1 : 0
+  })
+  var placed = []
+  var shown = []
+  for (var index = 0; index < ranked.length; index += 1) {
+    var item = ranked[index] || {}
+    var text = pdshGraphLabel(item.title, maxChars)
+    if (!text) continue
+    var boxWidth = Array.from(text).length * fontSize * 0.64 + 4
+    var boxHeight = fontSize + 2
+    var radius = Number(item.radius) > 0 ? Number(item.radius) : 5
+    var box = { x: (Number(item.x) || 0) - boxWidth / 2, y: (Number(item.y) || 0) + radius + 3, w: boxWidth, h: boxHeight }
+    if (box.x < 0 || box.x + box.w > width || box.y + box.h > height) continue
+    var collides = false
+    for (var other = 0; other < placed.length; other += 1) {
+      var taken = placed[other]
+      if (box.x < taken.x + taken.w + gap && taken.x < box.x + box.w + gap && box.y < taken.y + taken.h + gap && taken.y < box.y + box.h + gap) {
+        collides = true
+        break
+      }
+    }
+    if (collides) continue
+    placed.push(box)
+    shown.push(item.id)
+  }
+  return shown
+}
+
+/** Clamp a zoom factor: the board must never zoom itself into a blank or a blur. */
+function pdshGraphZoom(current, factor, options) {
+  var opts = options || {}
+  var min = Number(opts.min) > 0 ? Number(opts.min) : GRAPH_ZOOM_MIN
+  var max = Number(opts.max) > 0 ? Number(opts.max) : GRAPH_ZOOM_MAX
+  var value = Number(current)
+  var applied = Number(factor)
+  if (!(value > 0) || !Number.isFinite(value)) value = 1
+  if (!(applied > 0) || !Number.isFinite(applied)) applied = 1
+  var next = value * applied
+  if (!Number.isFinite(next) || next <= 0) next = value
+  return Math.round(Math.min(max, Math.max(min, next)) * 1000) / 1000
+}
+
+/** Frame the whole graph inside the visible box — the 'reset' view. */
+function pdshGraphFit(width, height, viewWidth, viewHeight, options) {
+  var opts = options || {}
+  var padding = Number(opts.padding) >= 0 ? Number(opts.padding) : 0
+  var canvasWidth = Number(width) > 0 ? Number(width) : 0
+  var canvasHeight = Number(height) > 0 ? Number(height) : 0
+  var visibleWidth = Number(viewWidth) > 0 ? Number(viewWidth) : canvasWidth
+  var visibleHeight = Number(viewHeight) > 0 ? Number(viewHeight) : canvasHeight
+  // The reset view never shrinks the picture: captions are drawn at 1:1, and a
+  // shrunken graph is exactly the unreadable thing being fixed. If the canvas is
+  // bigger than the pane, it is centred and the drag/zoom controls cover the rest.
+  var floor = Number(opts.minZoom) > 0 ? Number(opts.minZoom) : 1
+  var ceiling = Number(opts.maxZoom) > 0 ? Number(opts.maxZoom) : GRAPH_ZOOM_MAX
+  var zoom = 1
+  if (canvasWidth > 0 && canvasHeight > 0 && visibleWidth > 0 && visibleHeight > 0) {
+    zoom = Math.min((visibleWidth - padding * 2) / canvasWidth, (visibleHeight - padding * 2) / canvasHeight)
+  }
+  zoom = Math.max(floor, Math.min(ceiling, zoom))
+  var clamped = pdshGraphZoom(zoom, 1)
+  return { zoom: clamped, x: (visibleWidth - canvasWidth * clamped) / 2, y: (visibleHeight - canvasHeight * clamped) / 2 }
+}
+
 /**
  * Describe the Host's auto-continue state for the dock and the board.
  *
@@ -246,6 +357,140 @@ function pdshGroupByTask(nodes) {
     return a.first - b.first
   })
   return groups.map(function (group) { return { task: group.task, nodes: group.nodes } })
+}
+
+/** How many nodes the board asks for; the header must not present it as a total. */
+var PDSH_BOARD_LIMIT = 50
+
+/**
+ * Two style shorthands for the board's list geometry.
+ *
+ * The board lives in a sidebar pane, so every text cell can be arbitrarily
+ * long: summaries carry file paths, tags can be URLs, ids are long. A flex
+ * child refuses to shrink below its content without a zero min-width, and an
+ * unbreakable word (path, URL) pushes the pane into a horizontal scrollbar.
+ * Uneven row heights are what "the board looks messy" means on screen, so the
+ * title and summary are clamped to a fixed line count and the full text stays
+ * in the title tooltip.
+ *
+ * Pure and at module scope so the node harness can assert the exact
+ * properties instead of trusting a screenshot.
+ */
+function pdshWrapStyle(extra) {
+  return Object.assign({ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }, extra || {})
+}
+
+/** Clamp a block to N lines so every row in the list has the same shape. */
+function pdshClampStyle(lines) {
+  var n = Number(lines) > 0 ? Math.floor(Number(lines)) : 1
+  return { display: '-webkit-box', WebkitLineClamp: n, WebkitBoxOrient: 'vertical', overflow: 'hidden' }
+}
+
+/**
+ * 会议行：列表与页头都只用这一个形状，所以它是纯函数、可断言。
+ *
+ * 数字一律夹到非负整数（接口偶尔给字符串或缺字段）；议题取字符串；状态只有
+ * open / closed，未知状态当 open——宁可显示成进行中，也不要让一行因为脏数据消失。
+ */
+function pdshMeetingRow(meeting) {
+  var m = meeting || {}
+  var count = function (value) {
+    var number = Number(value)
+    return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0
+  }
+  return {
+    id: String(m.id === undefined || m.id === null ? '' : m.id),
+    topic: String(m.topic === undefined || m.topic === null ? '' : m.topic).trim() || '（未填议题）',
+    status: m.status === 'closed' ? 'closed' : 'open',
+    statements: count(m.statements),
+    decisions: count(m.decisions),
+    actions: count(m.actions),
+  }
+}
+
+/**
+ * 工单看板的五列，顺序与 host 侧状态机一致；空列也保留。
+ */
+var PDSH_TICKET_STATUSES = ['open', 'doing', 'review', 'done', 'blocked']
+
+/** 状态 → locale key；未知状态按 open，宁可显示成未开始，也不让一行消失。 */
+var PDSH_TICKET_LABEL_KEYS = {
+  open: 'ticket.status.open',
+  doing: 'ticket.status.doing',
+  review: 'ticket.status.review',
+  done: 'ticket.status.done',
+  blocked: 'ticket.status.blocked',
+}
+
+function pdshTicketStatusKey(status) {
+  return Object.prototype.hasOwnProperty.call(PDSH_TICKET_LABEL_KEYS, status)
+    ? PDSH_TICKET_LABEL_KEYS[status]
+    : PDSH_TICKET_LABEL_KEYS.open
+}
+
+/**
+ * 工单卡片与详情的唯一形状：缺字段全归一，备注只留 {at, text}。
+ *
+ * 纯函数，面板与探针断言同一份形状；host 偶尔给 null 或字符串时，渲染不炸、
+ * 也不会让一张有内容的卡因为一个脏字段消失。
+ */
+function pdshTicketCard(ticket) {
+  var t = ticket && typeof ticket === 'object' ? ticket : {}
+  var text = function (value) {
+    return value === undefined || value === null ? '' : String(value).trim()
+  }
+  var notes = Array.isArray(t.notes) ? t.notes : []
+  return {
+    id: text(t.id),
+    title: text(t.title) || '（未填内容）',
+    status: Object.prototype.hasOwnProperty.call(PDSH_TICKET_LABEL_KEYS, t.status) ? String(t.status) : 'open',
+    owner: text(t.owner),
+    priority: text(t.priority) || 'P2',
+    source: text(t.source),
+    createdAt: text(t.createdAt),
+    updatedAt: text(t.updatedAt),
+    notes: notes
+      .filter(function (note) {
+        return note && typeof note === 'object'
+      })
+      .map(function (note) {
+        return { at: text(note.at), text: text(note.text) }
+      })
+      .filter(function (note) {
+        return note.text !== ''
+      }),
+  }
+}
+
+/**
+ * ticket.list 的 payload → 五列（每列 {status, tickets}）。
+ *
+ * 优先用 host 给的 board（列顺序与空列由 host 定），没有就按 tickets 自己分组；
+ * 两边都坏时仍返回五列空列——看板少一列会让人以为那个状态不存在。
+ */
+function pdshTicketBoard(payload) {
+  var source = payload && typeof payload === 'object' ? payload : {}
+  var rows = Array.isArray(source.tickets) ? source.tickets : []
+  var given = Array.isArray(source.board) ? source.board : null
+  return PDSH_TICKET_STATUSES.map(function (status) {
+    var column = null
+    if (given) {
+      for (var i = 0; i < given.length; i += 1) {
+        if (given[i] && given[i].status === status) {
+          column = given[i]
+          break
+        }
+      }
+    }
+    var tickets
+    if (column && Array.isArray(column.tickets)) tickets = column.tickets
+    else if (!given) {
+      tickets = rows.filter(function (row) {
+        return row && row.status === status
+      })
+    } else tickets = []
+    return { status: status, tickets: tickets }
+  })
 }
 
 /**
@@ -343,7 +588,50 @@ window.__ModuleLoader__.load({
     // finally shows the key itself. Nested objects therefore resolve to nothing
     // (every label renders as its raw key), which is why these are dot-keyed.
     var zh = {
-      'tab.title': 'PowerDSH 记忆',
+      'tab.title': 'PowerDSH',
+      'panel.board': '看板',
+      'panel.meetings': '会议室',
+      'panel.tickets': '工单',
+      'meeting.title': '会议室',
+      'meeting.total': '{n} 场',
+      'meeting.counts': '{s} 发言 · {d} 决议 · {a} 行动项',
+      'meeting.refresh': '刷新',
+      'meeting.empty': '还没有会议。让主线开会：pdsh_meeting {action:"open", topic:"…"}',
+      'meeting.error': '读取失败',
+      'meeting.open': '进行中',
+      'meeting.closed': '已结束',
+      'meeting.topic': '议题',
+      'meeting.agenda': '议程',
+      'meeting.roles': '参与者',
+      'meeting.speeches': '发言',
+      'meeting.decisions': '决议',
+      'meeting.actions': '行动项',
+      'meeting.summary': '结论',
+      'meeting.subagent': '子智能体',
+      'meeting.selfplay': '自演',
+      'meeting.nospeech': '（还没有发言）',
+      'meeting.nodecision': '（未收敛）',
+      'meeting.noaction': '（无）',
+      'ticket.title': '工单',
+      'ticket.total': '{n} 张',
+      'ticket.refresh': '刷新',
+      'ticket.empty': '还没有工单。会议行动项可以派成工单：pdsh_ticket {action:"dispatch"}',
+      'ticket.error': '读取失败',
+      'ticket.columnEmpty': '（空）',
+      'ticket.owner': '负责人',
+      'ticket.id': '编号',
+      'ticket.status': '状态',
+      'ticket.priority': '优先级',
+      'ticket.source': '来源会议',
+      'ticket.createdAt': '创建',
+      'ticket.updatedAt': '更新',
+      'ticket.notes': '备注',
+      'ticket.noNotes': '（还没有备注）',
+      'ticket.status.open': '未开始',
+      'ticket.status.doing': '进行中',
+      'ticket.status.review': '待验收',
+      'ticket.status.done': '已完成',
+      'ticket.status.blocked': '已阻塞',
       'toggle.on': 'PowerDSH 已开',
       'toggle.off': 'PowerDSH 已关',
       'toggle.hint': '开关本项目记忆的检索注入与每轮快照',
@@ -368,6 +656,8 @@ window.__ModuleLoader__.load({
       'board.save': '保存',
       'board.saved': '已保存',
       'board.nodes': '节点',
+      'board.shown': '已显示 {n} 条',
+      'board.shownCap': '已显示 {n} 条（上限，可能还有更多）',
       'board.project': '项目',
       'board.noProject': '尚未绑定任何项目。到「设置 → PowerDSH」指定项目根目录。',
       'board.detail': '节点详情',
@@ -377,7 +667,10 @@ window.__ModuleLoader__.load({
       'board.healthBad': '不一致',
       'board.list': '清单',
       'board.graph': '关系图',
-      'board.graphHint': '连线＝同一任务或共享标签；点节点看正文。',
+      'board.zoomIn': '放大',
+      'board.zoomOut': '缩小',
+      'board.zoomReset': '重置',
+      'board.graphHint': '连线＝同一任务或共享标签；滚轮缩放、拖动平移，点节点看正文。',
       'settings.title': 'PowerDSH',
       'settings.root': '项目根目录',
       'settings.rootHint': '自动接管：你打开哪个工作区，就把哪个目录接管为项目（写入 .pdsh/ 并建 PowerDSH 分支）。这个目录没有 git 会先 git init 再接管；盘根、home、临时目录与 DSH 默认工作区除外。',
@@ -491,7 +784,50 @@ window.__ModuleLoader__.load({
       'dock.injectStableTitle': '记忆段与上一轮逐字节相同：稳定前缀能命中缓存',
     }
     var en = {
-      'tab.title': 'PowerDSH memory',
+      'tab.title': 'PowerDSH',
+      'panel.board': 'Board',
+      'panel.meetings': 'Meetings',
+      'panel.tickets': 'Tickets',
+      'meeting.title': 'Meeting room',
+      'meeting.total': '{n} meetings',
+      'meeting.counts': '{s} speeches · {d} decisions · {a} actions',
+      'meeting.refresh': 'Refresh',
+      'meeting.empty': 'No meetings yet. Let the agent open one: pdsh_meeting {action:"open", topic:"…"}',
+      'meeting.error': 'Could not read',
+      'meeting.open': 'In progress',
+      'meeting.closed': 'Closed',
+      'meeting.topic': 'Topic',
+      'meeting.agenda': 'Agenda',
+      'meeting.roles': 'Participants',
+      'meeting.speeches': 'Speeches',
+      'meeting.decisions': 'Decisions',
+      'meeting.actions': 'Action items',
+      'meeting.summary': 'Outcome',
+      'meeting.subagent': 'subagent',
+      'meeting.selfplay': 'played by the lead',
+      'meeting.nospeech': '(no speeches yet)',
+      'meeting.nodecision': '(not converged)',
+      'meeting.noaction': '(none)',
+      'ticket.title': 'Tickets',
+      'ticket.total': '{n} tickets',
+      'ticket.refresh': 'Refresh',
+      'ticket.empty': 'No tickets yet. Dispatch meeting action items into tickets: pdsh_ticket {action:"dispatch"}',
+      'ticket.error': 'Could not read',
+      'ticket.columnEmpty': '(empty)',
+      'ticket.owner': 'Owner',
+      'ticket.id': 'ID',
+      'ticket.status': 'Status',
+      'ticket.priority': 'Priority',
+      'ticket.source': 'Source meeting',
+      'ticket.createdAt': 'Created',
+      'ticket.updatedAt': 'Updated',
+      'ticket.notes': 'Notes',
+      'ticket.noNotes': '(no notes yet)',
+      'ticket.status.open': 'Not started',
+      'ticket.status.doing': 'In progress',
+      'ticket.status.review': 'In review',
+      'ticket.status.done': 'Done',
+      'ticket.status.blocked': 'Blocked',
       'toggle.on': 'PowerDSH on',
       'toggle.off': 'PowerDSH off',
       'toggle.hint': 'Toggle memory retrieval and turn snapshots for this project',
@@ -516,6 +852,8 @@ window.__ModuleLoader__.load({
       'board.save': 'Save',
       'board.saved': 'Saved',
       'board.nodes': 'Nodes',
+      'board.shown': 'Shown {n}',
+      'board.shownCap': 'Shown {n} (cap reached; more exist)',
       'board.project': 'Project',
       'board.noProject': 'No project yet. Pick a root in Settings → PowerDSH.',
       'board.detail': 'Node detail',
@@ -525,7 +863,10 @@ window.__ModuleLoader__.load({
       'board.healthBad': 'inconsistent',
       'board.list': 'List',
       'board.graph': 'Graph',
-      'board.graphHint': 'Links = same task or shared tag; click a node to read it.',
+      'board.zoomIn': 'Zoom in',
+      'board.zoomOut': 'Zoom out',
+      'board.zoomReset': 'Reset',
+      'board.graphHint': 'Links = same task or shared tag; wheel to zoom, drag to pan, click a node to read it.',
       'settings.title': 'PowerDSH',
       'settings.root': 'Project root',
       'settings.rootHint': 'Auto-adopted: whichever workspace you open becomes the project (.pdsh/ plus a PowerDSH branch). A directory without git gets `git init` first; drive roots, your home, temp dirs and the DSH default workspace are skipped.',
@@ -760,6 +1101,8 @@ window.__ModuleLoader__.load({
           color: C.text,
           fontSize: 12,
           width: opts.width || 200,
+          minWidth: 0,
+          boxSizing: 'border-box',
           outline: 'none',
         },
       })
@@ -778,6 +1121,10 @@ window.__ModuleLoader__.load({
             background: palette.layer,
             color: palette.sub,
             whiteSpace: 'nowrap',
+            maxWidth: '100%',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            verticalAlign: 'middle',
           },
         },
         text,
@@ -1177,15 +1524,19 @@ window.__ModuleLoader__.load({
         // ----------------------------------------------------------- graph view
         var GRAPH_W = 320
         var GRAPH_H = 300
+        // The graph pane gets a real box instead of a 300px strip. The zoom range lives
+        // at module scope, next to the helpers that clamp it.
+        var GRAPH_VIEW_H = 420
         var GRAPH_COLORS = ['#3b7ddd', '#3fa45b', '#c0392b', '#d68910', '#8e44ad', '#16a085']
 
         function GraphView(props) {
           var nodes = (props && props.nodes) || []
           var onSelect = props && props.onSelect
+          var canvas = pdshGraphCanvas(nodes.length)
           var model = React.useMemo(function () {
             var links = pdshGraphLinks(nodes)
-            return { links: links, points: pdshGraphLayout(nodes, links, { width: GRAPH_W, height: GRAPH_H, iterations: 220 }) }
-          }, [nodes])
+            return { links: links, points: pdshGraphLayout(nodes, links, { width: canvas.width, height: canvas.height, padding: 34, iterations: 260 }) }
+          }, [nodes, canvas.width, canvas.height])
 
           var positions = {}
           model.points.forEach(function (point) {
@@ -1207,64 +1558,199 @@ window.__ModuleLoader__.load({
             }
           })
 
+          // Every node carries what the caption plan needs, and the plan decides who
+          // gets a sentence: overlapping labels were the whole reason the picture read
+          // as noise. A skipped node still shows its caption while hovered.
+          var items = nodes.map(function (node) {
+            var point = positions[node.id] || { x: 0, y: 0 }
+            var deg = degree[node.id] || 0
+            return { id: node.id, title: node.title || '', x: point.x, y: point.y, radius: 5 + Math.min(5, deg), degree: deg }
+          })
+          var labels = React.useMemo(function () {
+            return pdshGraphLabelPlan(items, { width: canvas.width, height: canvas.height, fontSize: 11, maxChars: 12 })
+          }, [nodes, model.points])
+          var labelSet = {}
+          labels.forEach(function (id) {
+            labelSet[id] = true
+          })
+
+          var viewState = React.useState(null)
+          var view = viewState[0]
+          var setView = viewState[1]
+          var hoverState = React.useState('')
+          var hover = hoverState[0]
+          var setHover = hoverState[1]
+          var boxRef = React.useRef(null)
+          var dragRef = React.useRef(null)
+
+          // Zoom is the answer to 'the picture is unreadable': the fit frames the whole
+          // graph, the wheel takes you into a dense cluster, and drag moves the frame.
+          var fit = function () {
+            var box = boxRef.current
+            var visibleWidth = box && box.clientWidth > 0 ? box.clientWidth : canvas.width
+            var visibleHeight = box && box.clientHeight > 0 ? box.clientHeight : canvas.height
+            setView(pdshGraphFit(canvas.width, canvas.height, visibleWidth, visibleHeight, { padding: 14 }))
+          }
+
+          React.useEffect(function () {
+            fit()
+          }, [canvas.width, canvas.height])
+
+          React.useEffect(function () {
+            var box = boxRef.current
+            if (!box || typeof box.addEventListener !== 'function') return
+            var onWheel = function (event) {
+              event.preventDefault()
+              var rect = box.getBoundingClientRect()
+              var atX = event.clientX - rect.left
+              var atY = event.clientY - rect.top
+              var factor = event.deltaY < 0 ? 1.18 : 1 / 1.18
+              setView(function (previous) {
+                var from = previous || pdshGraphFit(canvas.width, canvas.height, rect.width, rect.height, { padding: 14 })
+                var zoom = pdshGraphZoom(from.zoom, factor)
+                var ratio = zoom / (from.zoom > 0 ? from.zoom : zoom)
+                return { zoom: zoom, x: atX - ratio * (atX - from.x), y: atY - ratio * (atY - from.y) }
+              })
+            }
+            box.addEventListener('wheel', onWheel, { passive: false })
+            return function () {
+              box.removeEventListener('wheel', onWheel)
+            }
+          }, [canvas.width, canvas.height])
+
+          var onDown = function (event) {
+            if (event && event.button !== 0) return
+            dragRef.current = { x: event.clientX, y: event.clientY, fromX: (view && view.x) || 0, fromY: (view && view.y) || 0 }
+          }
+          var onMove = function (event) {
+            var drag = dragRef.current
+            if (!drag) return
+            setView(function (previous) {
+              var base = previous || { zoom: 1, x: 0, y: 0 }
+              return { zoom: base.zoom, x: drag.fromX + (event.clientX - drag.x), y: drag.fromY + (event.clientY - drag.y) }
+            })
+          }
+          var onUp = function () {
+            dragRef.current = null
+          }
+          var zoomBy = function (factor) {
+            setView(function (previous) {
+              var base = previous || { zoom: 1, x: 0, y: 0 }
+              var zoom = pdshGraphZoom(base.zoom, factor)
+              var ratio = zoom / (base.zoom > 0 ? base.zoom : zoom)
+              var box = boxRef.current
+              var centreX = box && box.clientWidth > 0 ? box.clientWidth / 2 : canvas.width / 2
+              var centreY = box && box.clientHeight > 0 ? box.clientHeight / 2 : canvas.height / 2
+              return { zoom: zoom, x: centreX - ratio * (centreX - base.x), y: centreY - ratio * (centreY - base.y) }
+            })
+          }
+
+          var framed = view || pdshGraphFit(canvas.width, canvas.height, GRAPH_W, GRAPH_H, { padding: 14 })
+          var transform = 'translate(' + Math.round(framed.x) + ',' + Math.round(framed.y) + ') scale(' + framed.zoom + ')'
+
           return h(
             'div',
             { style: { padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 } },
             h(
-              'svg',
+              'div',
               {
-                viewBox: '0 0 ' + GRAPH_W + ' ' + GRAPH_H,
-                width: '100%',
-                height: GRAPH_H,
-                style: { display: 'block', touchAction: 'manipulation' },
+                ref: boxRef,
+                onPointerDown: onDown,
+                onPointerMove: onMove,
+                onPointerUp: onUp,
+                onPointerLeave: onUp,
+                style: {
+                  position: 'relative',
+                  height: GRAPH_VIEW_H,
+                  overflow: 'hidden',
+                  border: '1px solid ' + C.line,
+                  borderRadius: 6,
+                  cursor: 'grab',
+                  touchAction: 'none',
+                },
               },
-              model.links.map(function (link, index) {
-                var from = positions[link.a]
-                var to = positions[link.b]
-                if (!from || !to) return null
-                return h('line', {
-                  key: 'edge-' + index,
-                  x1: from.x,
-                  y1: from.y,
-                  x2: to.x,
-                  y2: to.y,
-                  stroke: link.sameTask ? C.accent : C.line,
-                  strokeOpacity: link.sameTask ? 0.55 : 0.4,
-                  strokeWidth: 1 + Math.min(2, link.shared.length * 0.7),
-                  strokeDasharray: link.sameTask ? undefined : '3 3',
-                })
-              }),
-              nodes.map(function (node) {
-                var point = positions[node.id]
-                if (!point) return null
-                var radius = 5 + Math.min(5, degree[node.id] || 0)
-                var color = colorOf[node.task ? String(node.task) : ''] || C.accent
-                return h(
+              h(
+                'svg',
+                { width: '100%', height: '100%', style: { display: 'block' } },
+                h(
                   'g',
-                  {
-                    key: node.id,
-                    onClick: function () {
-                      if (typeof onSelect === 'function') onSelect(node)
-                    },
-                    style: { cursor: 'pointer' },
-                  },
-                  h('title', null, node.title + (node.task ? ' · ' + node.task : '')),
-                  h('circle', {
-                    cx: point.x,
-                    cy: point.y,
-                    r: radius,
-                    fill: color,
-                    fillOpacity: 0.88,
-                    stroke: C.bg,
-                    strokeWidth: 1.5,
+                  { transform: transform },
+                  model.links.map(function (link, index) {
+                    var from = positions[link.a]
+                    var to = positions[link.b]
+                    if (!from || !to) return null
+                    return h('line', {
+                      key: 'edge-' + index,
+                      x1: from.x,
+                      y1: from.y,
+                      x2: to.x,
+                      y2: to.y,
+                      stroke: link.sameTask ? C.accent : C.line,
+                      strokeOpacity: link.sameTask ? 0.55 : 0.4,
+                      strokeWidth: 1 + Math.min(2, link.shared.length * 0.7),
+                      strokeDasharray: link.sameTask ? undefined : '3 3',
+                    })
                   }),
-                  h(
-                    'text',
-                    { x: point.x, y: point.y + radius + 9, textAnchor: 'middle', fontSize: 8, fill: C.sub },
-                    pdshGraphLabel(node.title, 10),
-                  ),
-                )
-              }),
+                  nodes.map(function (node) {
+                    var point = positions[node.id]
+                    if (!point) return null
+                    var radius = 5 + Math.min(5, degree[node.id] || 0)
+                    var color = colorOf[node.task ? String(node.task) : ''] || C.accent
+                    var caption = labelSet[node.id] || hover === node.id
+                    return h(
+                      'g',
+                      {
+                        key: node.id,
+                        onClick: function () {
+                          if (typeof onSelect === 'function') onSelect(node)
+                        },
+                        onMouseEnter: function () {
+                          setHover(node.id)
+                        },
+                        onMouseLeave: function () {
+                          setHover('')
+                        },
+                        style: { cursor: 'pointer' },
+                      },
+                      h('title', null, node.title + (node.task ? ' · ' + node.task : '')),
+                      h('circle', {
+                        cx: point.x,
+                        cy: point.y,
+                        r: radius,
+                        fill: color,
+                        fillOpacity: 0.88,
+                        stroke: C.bg,
+                        strokeWidth: 1.5,
+                      }),
+                      caption
+                        ? h(
+                            'text',
+                            {
+                              x: point.x,
+                              y: point.y + radius + 13,
+                              textAnchor: 'middle',
+                              fontSize: 11,
+                              fill: hover === node.id ? C.text : C.sub,
+                              style: { paintOrder: 'stroke', stroke: C.bg, strokeWidth: 3 },
+                            },
+                            pdshGraphLabel(node.title, 12),
+                          )
+                        : null,
+                    )
+                  }),
+                ),
+              ),
+              h(
+                'div',
+                { style: { position: 'absolute', top: 6, right: 6, display: 'flex', gap: 4 } },
+                button(t('board.zoomOut'), function () {
+                  zoomBy(1 / 1.25)
+                }, { title: t('board.zoomOut') }),
+                button(t('board.zoomIn'), function () {
+                  zoomBy(1.25)
+                }, { title: t('board.zoomIn') }),
+                button(t('board.zoomReset'), fit, { title: t('board.zoomReset') }),
+              ),
             ),
             h('div', { style: { fontSize: 10, color: C.sub } }, t('board.graphHint')),
           )
@@ -1312,7 +1798,7 @@ window.__ModuleLoader__.load({
               setData(payload)
               var activeRoot = payload && payload.status && payload.status.root
               if (!activeRoot) return
-              apiGet('memory.list', { root: activeRoot, q: nextQuery || '', limit: 50 }).then(function (list) {
+              apiGet('memory.list', { root: activeRoot, q: nextQuery || '', limit: PDSH_BOARD_LIMIT }).then(function (list) {
                 setNodes((list && list.nodes) || [])
               })
             })
@@ -1385,7 +1871,7 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: { padding: 12, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 8 } },
-                h('div', { style: { fontSize: 11, color: C.sub } }, detail.id + ' · ' + (detail.created || '')),
+                h('div', { style: pdshWrapStyle({ fontSize: 11, color: C.sub }) }, detail.id + ' · ' + (detail.created || '')),
                 input(detail.title || '', function (value) {
                   setDetail(Object.assign({}, detail, { title: value }))
                 }, { width: '100%' }),
@@ -1398,6 +1884,8 @@ window.__ModuleLoader__.load({
                     setDetail(Object.assign({}, detail, { bodyText: event.target.value }))
                   },
                   style: {
+                    width: '100%',
+                    boxSizing: 'border-box',
                     minHeight: 240,
                     padding: 10,
                     borderRadius: 8,
@@ -1415,6 +1903,7 @@ window.__ModuleLoader__.load({
           }
 
           function renderNode(node) {
+            var summary = node.summary || ''
             return h(
               'div',
               {
@@ -1422,17 +1911,41 @@ window.__ModuleLoader__.load({
                 onClick: function () {
                   open(node.id)
                 },
-                style: { padding: '9px 12px', borderBottom: '1px solid ' + C.line, cursor: 'pointer' },
+                style: pdshWrapStyle({ padding: '9px 12px', borderBottom: '1px solid ' + C.line, cursor: 'pointer' }),
               },
-              h('div', { style: { fontSize: 12, color: C.text, marginBottom: 3 } }, node.title),
-              h('div', { style: { fontSize: 11, color: C.sub, lineHeight: 1.55 } }, node.summary || '—'),
               h(
                 'div',
-                { style: { display: 'flex', gap: 5, marginTop: 5, flexWrap: 'wrap' } },
+                { title: node.title, style: Object.assign({ fontSize: 12, color: C.text, marginBottom: 3 }, pdshClampStyle(2)) },
+                node.title,
+              ),
+              h(
+                'div',
+                { title: summary, style: Object.assign({ fontSize: 11, color: C.sub, lineHeight: 1.55 }, pdshClampStyle(3)) },
+                summary || '—',
+              ),
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: 5, marginTop: 5, flexWrap: 'wrap' } },
                 (node.tags || []).map(function (value) {
                   return chip(String(value))
                 }),
-                h('span', { style: { fontSize: 10, color: C.sub } }, node.id),
+                h(
+                  'span',
+                  {
+                    title: node.id,
+                    style: {
+                      fontSize: 10,
+                      color: C.sub,
+                      marginLeft: 'auto',
+                      maxWidth: '45%',
+                      flex: 'none',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    },
+                  },
+                  node.id,
+                ),
               ),
             )
           }
@@ -1456,7 +1969,9 @@ window.__ModuleLoader__.load({
                     style: {
                       display: 'flex',
                       alignItems: 'center',
-                      gap: 6,
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      minWidth: 0,
                       padding: '6px 12px',
                       background: C.layer,
                       borderBottom: '1px solid ' + C.line,
@@ -1465,10 +1980,26 @@ window.__ModuleLoader__.load({
                       color: C.sub,
                       position: 'sticky',
                       top: 0,
+                      zIndex: 1,
                     },
                   },
-                  h('span', null, (shut ? '▸ ' : '▾ ') + (group.task || t('board.unassigned'))),
-                  h('span', null, t('board.groupCount', { n: group.nodes.length })),
+                  h(
+                    'span',
+                    {
+                      title: group.task || t('board.unassigned'),
+                      style: {
+                        flex: 1,
+                        minWidth: 0,
+                        fontWeight: 600,
+                        color: C.text,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      },
+                    },
+                    (shut ? '▸ ' : '▾ ') + (group.task || t('board.unassigned')),
+                  ),
+                  h('span', { style: { flex: 'none' } }, t('board.groupCount', { n: group.nodes.length })),
                 ),
                 shut ? null : group.nodes.map(renderNode),
               )
@@ -1480,66 +2011,105 @@ window.__ModuleLoader__.load({
             { style: { display: 'flex', flexDirection: 'column', height: '100%', background: C.bg, color: C.text } },
             h(
               'div',
-              { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid ' + C.line, flexWrap: 'wrap' } },
-              h('strong', { style: { fontSize: 12 } }, t('board.title')),
-              projects.length > 1
-                ? h(
-                    'select',
-                    {
-                      value: root,
-                      title: t('board.project'),
-                      onChange: function (event) {
-                        var next = event.target.value
-                        setSelected(next)
-                        load(query, next)
+              { style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 12px', borderBottom: '1px solid ' + C.line } },
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' } },
+                h(
+                  'strong',
+                  { style: { fontSize: 12, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                  t('board.title'),
+                ),
+                projects.length > 1
+                  ? h(
+                      'select',
+                      {
+                        value: root,
+                        title: t('board.project'),
+                        onChange: function (event) {
+                          var next = event.target.value
+                          setSelected(next)
+                          load(query, next)
+                        },
+                        style: {
+                          height: 24,
+                          minWidth: 0,
+                          borderRadius: 6,
+                          border: '1px solid ' + C.line,
+                          background: C.layer,
+                          color: C.text,
+                          fontSize: 11,
+                          padding: '0 6px',
+                          maxWidth: 190,
+                        },
                       },
-                      style: {
-                        height: 24,
-                        borderRadius: 6,
-                        border: '1px solid ' + C.line,
-                        background: C.layer,
-                        color: C.text,
-                        fontSize: 11,
-                        padding: '0 6px',
-                        maxWidth: 190,
-                      },
-                    },
-                    projects.map(function (project) {
-                      return h('option', { key: project.root, value: project.root }, project.title || basename(project.root))
-                    }),
-                  )
-                : chip(basename(root)),
-              h('span', { style: { flex: 1 } }),
-              input(query, function (value) {
-                setQuery(value)
-                load(value)
-              }, { placeholder: t('board.search'), width: 150 }),
-              button(t('board.list'), function () {
-                setView('list')
-              }, { primary: view === 'list', title: t('board.list') }),
-              button(t('board.graph'), function () {
-                setView('graph')
-              }, { primary: view === 'graph', title: t('board.graph') }),
-              view === 'list'
-                ? button(grouped ? t('board.ungroup') : t('board.group'), function () {
-                    setGrouped(!grouped)
-                  }, { primary: grouped, title: t('board.group') })
-                : null,
-              button(t('board.reindex'), reindex),
-              button(t('board.export'), exportMemory),
-              button(t('board.refresh'), function () {
-                load(query, root)
-              }),
+                      projects.map(function (project) {
+                        return h('option', { key: project.root, value: project.root }, project.title || basename(project.root))
+                      }),
+                    )
+                  : chip(basename(root)),
+                h('span', { style: { flex: 1 } }),
+                input(query, function (value) {
+                  setQuery(value)
+                  load(value)
+                }, { placeholder: t('board.search'), width: 150 }),
+              ),
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' } },
+                button(t('board.list'), function () {
+                  setView('list')
+                }, { primary: view === 'list', title: t('board.list') }),
+                button(t('board.graph'), function () {
+                  setView('graph')
+                }, { primary: view === 'graph', title: t('board.graph') }),
+                view === 'list'
+                  ? button(grouped ? t('board.ungroup') : t('board.group'), function () {
+                      setGrouped(!grouped)
+                    }, { primary: grouped, title: t('board.group') })
+                  : null,
+                h('span', { style: { flex: 1 } }),
+                button(t('board.reindex'), reindex),
+                button(t('board.export'), exportMemory),
+                button(t('board.refresh'), function () {
+                  load(query, root)
+                }),
+              ),
             ),
             h(
               'div',
-              { style: { fontSize: 11, color: C.sub, padding: '5px 12px', borderBottom: '1px solid ' + C.line, display: 'flex', gap: 12, flexWrap: 'wrap' } },
-              h('span', null, t('board.nodes') + ': ' + nodes.length),
-              health ? h('span', null, t('board.health') + ': ' + (health.stale ? t('board.healthBad') : t('board.healthOk'))) : null,
+              {
+                style: {
+                  fontSize: 11,
+                  color: C.sub,
+                  padding: '5px 12px',
+                  borderBottom: '1px solid ' + C.line,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                  minWidth: 0,
+                },
+              },
+              // The list is capped, so say "shown" instead of presenting the page
+              // size as the number of nodes that exist.
+              h(
+                'span',
+                { style: { flex: 'none' } },
+                nodes.length >= PDSH_BOARD_LIMIT
+                  ? t('board.shownCap', { n: nodes.length })
+                  : t('board.shown', { n: nodes.length }),
+              ),
+              health
+                ? h('span', { style: { flex: 'none' } }, t('board.health') + ': ' + (health.stale ? t('board.healthBad') : t('board.healthOk')))
+                : null,
               data && data.auto && (data.auto.queued || data.auto.fired || data.auto.skipped)
                 ? h(
                     'span',
-                    { title: data.auto.lastReason ? t('board.auto') + ': ' + data.auto.lastReason : undefined },
+                    {
+                      title: data.auto.lastReason ? t('board.auto') + ': ' + data.auto.lastReason : undefined,
+                      style: { minWidth: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                    },
                     t('board.autoStats', {
                       queued: data.auto.queued || 0,
                       fired: data.auto.fired || 0,
@@ -1548,12 +2118,14 @@ window.__ModuleLoader__.load({
                   )
                 : null,
               data && data.compact && data.compact.available === false
-                ? h('span', { title: data.compact.unavailableReason || '', style: { color: '#c0392b' } }, t('board.compactOff'))
+                ? h('span', { title: data.compact.unavailableReason || '', style: { flex: 'none', color: '#c0392b' } }, t('board.compactOff'))
                 : null,
               data && data.compact && data.compact.available !== false && data.compact.self === true && data.compact.platform === false
-                ? h('span', { title: data.compact.unavailableReason || '', style: { color: C.sub } }, t('board.compactSelf'))
+                ? h('span', { title: data.compact.unavailableReason || '', style: { flex: 'none', color: C.sub } }, t('board.compactSelf'))
                 : null,
-              notice ? h('span', { style: { color: C.accent } }, notice) : null,
+              notice
+                ? h('span', { style: { color: C.accent, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, notice)
+                : null,
             ),
             h(
               'div',
@@ -2169,6 +2741,526 @@ window.__ModuleLoader__.load({
           )
         }
 
+        /**
+         * 会议室（只读）：会议列表 + 一场的发言时间线、决议、行动项。
+         *
+         * 第一期面板只读——开会与收敛都在工具面（pdsh_meeting），面板让它可读、可回看，
+         * 而不是再造一条写路径。
+         */
+        function MeetingView(props) {
+          var sessionId = props && props.sessionId
+          var rootState = React.useState('')
+          var root = rootState[0]
+          var setRoot = rootState[1]
+          var meetingsState = React.useState([])
+          var meetings = meetingsState[0]
+          var setMeetings = meetingsState[1]
+          var idState = React.useState('')
+          var meetingId = idState[0]
+          var setMeetingId = idState[1]
+          var detailState = React.useState(null)
+          var detail = detailState[0]
+          var setDetail = detailState[1]
+          var errorState = React.useState('')
+          var error = errorState[0]
+          var setError = errorState[1]
+          var busyState = React.useState(false)
+          var busy = busyState[0]
+          var setBusy = busyState[1]
+
+          function openOne(activeRoot, which) {
+            if (!activeRoot || !which) return
+            apiGet('meeting.get', { root: activeRoot, id: which }).then(
+              function (payload) {
+                if (payload && payload.ok) setDetail(payload.meeting)
+              },
+              function (failure) {
+                setError(String((failure && failure.message) || failure))
+              },
+            )
+          }
+
+          function refresh() {
+            setBusy(true)
+            setError('')
+            apiGet('state', { session: sessionId })
+              .then(function (payload) {
+                var activeRoot = (payload && payload.status && payload.status.root) || ''
+                setRoot(activeRoot)
+                if (!activeRoot) return null
+                return apiGet('meeting.list', { root: activeRoot }).then(function (list) {
+                  var rows = (list && list.meetings) || []
+                  setMeetings(rows)
+                  var pick = rows.length ? rows[0].id : ''
+                  setMeetingId(pick)
+                  setDetail(null)
+                  if (pick) openOne(activeRoot, pick)
+                })
+              })
+              .then(
+                function () {
+                  setBusy(false)
+                },
+                function (failure) {
+                  setBusy(false)
+                  setError(String((failure && failure.message) || failure))
+                },
+              )
+          }
+
+          React.useEffect(function () {
+            refresh()
+          }, [sessionId])
+
+          function sectionTitle(text) {
+            return h('div', { style: { fontSize: 11, color: C.sub, marginTop: 10 } }, text)
+          }
+
+          function renderRow(row) {
+            var shape = pdshMeetingRow(row)
+            var chosen = shape.id === meetingId
+            return h(
+              'div',
+              {
+                key: shape.id,
+                onClick: function () {
+                  setMeetingId(shape.id)
+                  openOne(root, shape.id)
+                },
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '7px 9px',
+                  border: '1px solid ' + (chosen ? C.accent : C.line),
+                  borderRadius: 6,
+                  cursor: 'pointer',
+                  minWidth: 0,
+                },
+              },
+              h(
+                'span',
+                { style: { fontSize: 11, color: shape.status === 'closed' ? C.sub : C.accent, flex: 'none' } },
+                shape.status === 'closed' ? t('meeting.closed') : t('meeting.open'),
+              ),
+              h('span', { title: shape.topic, style: pdshWrapStyle({ flex: 1, fontSize: 12, color: C.text }) }, shape.topic),
+              h('span', { style: { fontSize: 10, color: C.sub, flex: 'none' } }, t('meeting.counts', { s: shape.statements, d: shape.decisions, a: shape.actions })),
+            )
+          }
+
+          function renderDetail(meeting) {
+            if (!meeting) return null
+            var statements = meeting.statements || []
+            var decisions = meeting.decisions || []
+            var actions = meeting.actions || []
+            var roster = meeting.roster || []
+            return h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 2, paddingTop: 6 } },
+              h('div', { style: pdshWrapStyle({ fontSize: 13, color: C.text }) }, meeting.topic || t('meeting.topic')),
+              meeting.agenda ? h('div', { style: pdshWrapStyle({ fontSize: 11, color: C.sub }) }, t('meeting.agenda') + '：' + meeting.agenda) : null,
+              sectionTitle(t('meeting.roles')),
+              h(
+                'div',
+                { style: { display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 4 } },
+                roster.map(function (role) {
+                  return h(
+                    'span',
+                    {
+                      key: role.role,
+                      style: { fontSize: 10, color: C.text, border: '1px solid ' + C.line, borderRadius: 10, padding: '1px 7px', flex: 'none' },
+                    },
+                    (role.label || role.role) + ' · ' + (role.mode === 'subagent' ? t('meeting.subagent') : t('meeting.selfplay')),
+                  )
+                }),
+              ),
+              sectionTitle(t('meeting.speeches')),
+              statements.length
+                ? statements.map(function (statement, index) {
+                    return h(
+                      'div',
+                      { key: index, style: { marginTop: 6, minWidth: 0 } },
+                      h('div', { style: { fontSize: 10, color: C.sub } }, '[' + statement.role + '] ' + (statement.label || statement.role) + ' · ' + String(statement.at || '').slice(5, 16)),
+                      h('div', { style: pdshWrapStyle({ fontSize: 11, color: C.text, lineHeight: 1.55 }) }, statement.text || ''),
+                    )
+                  })
+                : h('div', { style: { fontSize: 11, color: C.sub } }, t('meeting.nospeech')),
+              sectionTitle(t('meeting.decisions')),
+              decisions.length
+                ? decisions.map(function (decision, index) {
+                    return h('div', { key: index, style: pdshWrapStyle({ fontSize: 11, color: C.text }) }, '· ' + decision)
+                  })
+                : h('div', { style: { fontSize: 11, color: C.sub } }, t('meeting.nodecision')),
+              sectionTitle(t('meeting.actions')),
+              actions.length
+                ? actions.map(function (action, index) {
+                    return h(
+                      'div',
+                      { key: index, style: pdshWrapStyle({ fontSize: 11, color: C.text }) },
+                      '[' + (action.done ? 'x' : ' ') + '] ' + (action.owner || '—') + ' · ' + (action.text || '') + (action.priority ? ' · ' + action.priority : ''),
+                    )
+                  })
+                : h('div', { style: { fontSize: 11, color: C.sub } }, t('meeting.noaction')),
+              meeting.summary ? sectionTitle(t('meeting.summary')) : null,
+              meeting.summary ? h('div', { style: pdshWrapStyle({ fontSize: 11, color: C.text }) }, meeting.summary) : null,
+            )
+          }
+
+          return h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%' } },
+            h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '8px 12px',
+                  borderBottom: '1px solid ' + C.line,
+                  flexWrap: 'wrap',
+                  minWidth: 0,
+                },
+              },
+              h('span', { style: { fontSize: 12, color: C.text, flex: 'none' } }, t('meeting.title')),
+              h('span', { style: { fontSize: 11, color: C.sub, flex: 'none' } }, t('meeting.total', { n: meetings.length })),
+              h('span', { style: { flex: 1, minWidth: 0 } }),
+              button(t('meeting.refresh'), refresh, { title: t('meeting.refresh'), disabled: busy }),
+            ),
+            error ? h('div', { style: pdshWrapStyle({ fontSize: 11, color: '#c0392b', padding: '6px 12px' }) }, t('meeting.error') + '：' + error) : null,
+            h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  padding: '8px 12px',
+                  overflow: 'auto',
+                  flex: 1,
+                  minHeight: 0,
+                },
+              },
+              meetings.length
+                ? meetings.map(renderRow)
+                : h('div', { style: pdshWrapStyle({ fontSize: 11, color: C.sub }) }, t('meeting.empty')),
+              renderDetail(detail),
+            ),
+          )
+        }
+
+        /**
+         * 工单（只读）：五列看板 + 点卡展开详情。
+         *
+         * 与会议室同一个理由：派单与流转都在工具面（pdsh_ticket），面板只让它可读、
+         * 可回看，不造第二条写路径。列表接口一张请求就带回 board 与 tickets，所以
+         * 首屏只请求一次；点卡时再单独取这一张的详情。
+         */
+        function TicketView(props) {
+          var sessionId = props && props.sessionId
+          var rootState = React.useState('')
+          var root = rootState[0]
+          var setRoot = rootState[1]
+          var ticketsState = React.useState([])
+          var tickets = ticketsState[0]
+          var setTickets = ticketsState[1]
+          var boardState = React.useState([])
+          var board = boardState[0]
+          var setBoard = boardState[1]
+          var pickedState = React.useState('')
+          var picked = pickedState[0]
+          var setPicked = pickedState[1]
+          var detailState = React.useState(null)
+          var detail = detailState[0]
+          var setDetail = detailState[1]
+          var errorState = React.useState('')
+          var error = errorState[0]
+          var setError = errorState[1]
+          var busyState = React.useState(false)
+          var busy = busyState[0]
+          var setBusy = busyState[1]
+
+          function openOne(activeRoot, id) {
+            if (!activeRoot || !id) return
+            apiGet('ticket.get', { root: activeRoot, id: id }).then(
+              function (payload) {
+                if (payload && payload.ok) setDetail(payload.ticket)
+                else setError(String((payload && payload.error) || t('ticket.error')))
+              },
+              function (failure) {
+                setError(String((failure && failure.message) || failure))
+              },
+            )
+          }
+
+          function refresh() {
+            setBusy(true)
+            setError('')
+            apiGet('state', { session: sessionId })
+              .then(function (payload) {
+                var activeRoot = (payload && payload.status && payload.status.root) || ''
+                setRoot(activeRoot)
+                if (!activeRoot) {
+                  setTickets([])
+                  setBoard(pdshTicketBoard({}))
+                  setPicked('')
+                  setDetail(null)
+                  return null
+                }
+                return apiGet('ticket.list', { root: activeRoot }).then(function (list) {
+                  setTickets((list && list.tickets) || [])
+                  setBoard(pdshTicketBoard(list))
+                  setPicked('')
+                  setDetail(null)
+                })
+              })
+              .then(
+                function () {
+                  setBusy(false)
+                },
+                function (failure) {
+                  setBusy(false)
+                  setError(String((failure && failure.message) || failure))
+                },
+              )
+          }
+
+          React.useEffect(function () {
+            refresh()
+          }, [sessionId])
+
+          function renderCard(ticket) {
+            var card = pdshTicketCard(ticket)
+            var chosen = card.id === picked
+            return h(
+              'div',
+              {
+                key: card.id,
+                title: card.title,
+                onClick: function () {
+                  setPicked(card.id)
+                  openOne(root, card.id)
+                },
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  padding: '7px 8px',
+                  border: '1px solid ' + (chosen ? C.accent : C.line),
+                  borderRadius: 6,
+                  cursor: 'pointer',
+                  minWidth: 0,
+                },
+              },
+              h(
+                'div',
+                { title: card.title, style: pdshWrapStyle(Object.assign({ fontSize: 12, color: C.text }, pdshClampStyle(2))) },
+                '[' + card.priority + '] ' + card.title,
+              ),
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+                h('span', { style: { fontSize: 10, color: C.sub, flex: 'none' } }, t('ticket.owner') + '：' + (card.owner || '—')),
+                h('span', { style: { flex: 1, minWidth: 0 } }),
+                h('span', { style: { fontSize: 10, color: C.sub, flex: 'none' } }, String(card.updatedAt || '').slice(5, 16)),
+              ),
+            )
+          }
+
+          function renderColumn(column) {
+            return h(
+              'div',
+              {
+                key: column.status,
+                style: {
+                  width: '100%',
+                  minWidth: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  border: '1px solid ' + C.line,
+                  borderRadius: 6,
+                  padding: '7px 9px',
+                },
+              },
+              h(
+                'div',
+                {
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '2px 2px 4px',
+                    borderBottom: '1px solid ' + C.line,
+                    minWidth: 0,
+                  },
+                },
+                h('span', { style: { fontSize: 11, color: C.text, flex: 'none' } }, t(pdshTicketStatusKey(column.status))),
+                h('span', { style: { fontSize: 10, color: C.sub, flex: 'none' } }, String(column.tickets.length)),
+              ),
+              column.tickets.length
+                ? column.tickets.map(renderCard)
+                : h('div', { style: { fontSize: 10, color: C.sub } }, t('ticket.columnEmpty')),
+            )
+          }
+
+          function field(label, value) {
+            return h(
+              'div',
+              { style: { display: 'flex', gap: 8, minWidth: 0, fontSize: 11 } },
+              h('span', { style: { color: C.sub, flex: 'none', width: 64 } }, label),
+              h('span', { style: pdshWrapStyle({ color: C.text, flex: 1 }) }, value || '—'),
+            )
+          }
+
+          function renderDetail(ticket) {
+            if (!ticket) return null
+            var card = pdshTicketCard(ticket)
+            return h(
+              'div',
+              {
+                style: {
+                  border: '1px solid ' + C.line,
+                  borderRadius: 6,
+                  padding: '8px 9px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  minWidth: 0,
+                },
+              },
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+                h('span', { style: { fontSize: 12, color: C.accent, flex: 'none' } }, card.id || '—'),
+                h('span', { title: card.title, style: pdshWrapStyle({ flex: 1, fontSize: 12, color: C.text }) }, card.title),
+              ),
+              field(t('ticket.status'), t(pdshTicketStatusKey(card.status))),
+              field(t('ticket.owner'), card.owner),
+              field(t('ticket.priority'), card.priority),
+              field(t('ticket.source'), card.source),
+              field(t('ticket.createdAt'), card.createdAt),
+              field(t('ticket.updatedAt'), card.updatedAt),
+              h('div', { style: { fontSize: 11, color: C.sub, marginTop: 6 } }, t('ticket.notes')),
+              card.notes.length
+                ? card.notes.map(function (note, index) {
+                    return h(
+                      'div',
+                      { key: index, style: { minWidth: 0 } },
+                      h('div', { style: { fontSize: 10, color: C.sub } }, String(note.at || '').slice(0, 16)),
+                      h('div', { style: pdshWrapStyle({ fontSize: 11, color: C.text, lineHeight: 1.55 }) }, note.text),
+                    )
+                  })
+                : h('div', { style: { fontSize: 11, color: C.sub } }, t('ticket.noNotes')),
+            )
+          }
+
+          return h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%' } },
+            h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '8px 12px',
+                  borderBottom: '1px solid ' + C.line,
+                  flexWrap: 'wrap',
+                  minWidth: 0,
+                },
+              },
+              h('span', { style: { fontSize: 12, color: C.text, flex: 'none' } }, t('ticket.title')),
+              h('span', { style: { fontSize: 11, color: C.sub, flex: 'none' } }, t('ticket.total', { n: tickets.length })),
+              h('span', { style: { flex: 1, minWidth: 0 } }),
+              button(t('ticket.refresh'), refresh, { title: t('ticket.refresh'), disabled: busy }),
+            ),
+            error
+              ? h('div', { style: pdshWrapStyle({ fontSize: 11, color: '#c0392b', padding: '6px 12px' }) }, t('ticket.error') + '：' + error)
+              : null,
+            h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  padding: '8px 12px',
+                  overflow: 'auto',
+                  flex: 1,
+                  minHeight: 0,
+                },
+              },
+              tickets.length ? null : h('div', { style: pdshWrapStyle({ fontSize: 11, color: C.sub }) }, t('ticket.empty')),
+              h(
+                'div',
+                {
+                  style: {
+                    // 侧栏只有一两百像素宽：五列横排会立刻变成横向滚动，所以列是
+                    // 纵向堆叠的五段——一屏读完，不靠拖。
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    minWidth: 0,
+                  },
+                },
+                board.map(renderColumn),
+              ),
+              renderDetail(detail),
+            ),
+          )
+        }
+
+        /**
+         * 侧栏那个「PowerDSH」面板：看板、会议室与工单是同一页里的三个视图。
+         *
+         * 一个标签、多个视图，而不是多个标签：这几块看的是同一个项目的同一份产物
+         * （记忆节点、会议记录与工单），分开挂会让人在几页之间来回切换。
+         */
+
+        function PowerdshPanel(props) {
+          var paneState = React.useState('board')
+          var pane = paneState[0]
+          var setPane = paneState[1]
+          return h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%' } },
+            h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '8px 12px',
+                  borderBottom: '1px solid ' + C.line,
+                  flexWrap: 'wrap',
+                  minWidth: 0,
+                },
+              },
+              button(t('panel.board'), function () {
+                setPane('board')
+              }, { primary: pane === 'board', title: t('panel.board') }),
+              button(t('panel.meetings'), function () {
+                setPane('meetings')
+              }, { primary: pane === 'meetings', title: t('panel.meetings') }),
+              button(t('panel.tickets'), function () {
+                setPane('tickets')
+              }, { primary: pane === 'tickets', title: t('panel.tickets') }),
+            ),
+            h(
+              'div',
+              { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', minWidth: 0 } },
+              pane === 'tickets'
+                ? h(TicketView, { sessionId: props && props.sessionId })
+                : pane === 'meetings'
+                  ? h(MeetingView, { sessionId: props && props.sessionId })
+                  : h(MemoryBoard, props || {}),
+            ),
+          )
+        }
+
         // --------------------------------------------------------- registrations
         ctx.inject(['sidebarRightTabs'], function (child) {
           child.effect(function () {
@@ -2204,7 +3296,7 @@ window.__ModuleLoader__.load({
                 return { sessionId: sessionId }
               },
             },
-            MemoryBoard,
+            PowerdshPanel,
           )
         })
 

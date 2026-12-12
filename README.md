@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 17 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（20 个动作），客户端面给右侧栏看板（清单 / 关系图）、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 19 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（24 个动作），客户端面给右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -45,6 +45,8 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_memory_search {query}` / `pdsh_memory_get {id}` | BM25 检索（标题/摘要/标签）→ 取全文（默认 4000 字符） |
 | `pdsh_fanout {goal, slices[]}` | 拆片：给出每片可直接粘贴的提示词 |
 | `pdsh_fetch {url, save?}` / `pdsh_download {url, filename?}` | 用本机网络抓网页/接口取正文；下载到 `.pdsh/downloads/`（50MB 上限）。文件名里的 `..`、绝对路径和盘符会被剥掉，结果**锁在各自的基目录里**（`fetch` 存 `.pdsh/pages/`，下载存 `.pdsh/downloads/`），不会落到仓库根或覆盖源码 |
+| `pdsh_ticket {action, id?, meeting?, text?, owner?, priority?, to?, by?, note?, root?}` | 企业（第二期）：`dispatch` 把一场已结束会议的行动项派成工单（幂等，重复派不造重复单）、`create` 手开一张、`move` 走状态机（open→doing→review→done，可 blocked；done 是终点）、`assign` 只改负责人/优先级；工单走到 `done` 时把来源会议里那条行动项勾上（按文本匹配，对不上只回报不猜）。工单落在 `.pdsh/tickets/<id>.md` |
+| `pdsh_meeting {action, id?, topic?, agenda?, roles?, role?, text?, summary?, decisions?, actions?, root?}` | 会议室：`open` 开会并给出每位参与者的发言提示词与派发方式（架构/风险走真子智能体，产品/开发/测试由主线分饰）、`speak` 记发言、`close` 收敛成决议与行动项（第二期据此生成工单）、`status`/`list` 看进度。会议落在 `.pdsh/meetings/<日期>-<slug>.md` |
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
 | `pdsh_memory_merge {root?, apply?, pruneDays?}` | 记忆合并与遗忘：标题相同（忽略日期前缀）的节点合并成一个（保留最新正文，旧的正文/标签/摘要并进来）；`pruneDays` 顺带遗忘更老的节点。默认只报告，`apply=true` 才真的改 |
 | `pdsh_doctor {root?, rebuild?}` | 体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、本地与远端是否同步、续推队列落盘往返、配置残留键、记忆索引与节点数、`.pdsh` 可写；`rebuild=true` 时把漂掉的索引重建 |
@@ -93,7 +95,8 @@ note: 重启后复查
 
 ### 界面（面向人）
 
-- 右侧栏 **记忆看板**：检索、看节点、编辑保存、重建索引、索引健康检查；有多个已授权项目时，标题旁是**项目切换**（选择即换库，刷新保持当前选择）。
+- 右侧栏 **PowerDSH 面板**：一个标签、两个视图。上方「看板 / 会议室」切换；看板：检索、看节点、编辑保存、重建索引、索引健康检查，有多个已授权项目时标题旁是**项目切换**（选择即换库，刷新保持当前选择）。
+- 右侧栏 **会议室**（只读）：会议列表（进行中/已结束、发言/决议/行动项计数）+ 一场的参与者（标注「子智能体」/「自演」）、发言时间线、决议、行动项与结论。开会与收敛走 `pdsh_meeting` 工具，面板负责回看。
 - 右侧栏 **按任务分组**：清单视图里可切「按任务分组 / 平铺」，同一 `task` 的节点归一组，组头显示条数，点击折叠；手写记忆归「未分任务」并排在最后。
 - 右侧栏 **导出**：把整库记忆写成一份 markdown（`.pdsh/exports/<日期>-memory.md`，最多 500 条）并提交到 `PowerDSH` 分支——可分享、可 grep、可 diff。
 - 右侧栏 **关系图**：「清单 / 关系图」切换。边 = 同一任务或共享标签（同任务实线；共享标签虚线，越粗代表共享越多）；节点半径随度数增长、同任务同色；点节点进正文详情。布局用节点 id 播种，同样数据每次画出来是同一张图。
@@ -268,7 +271,7 @@ host/core.js       项目定位、git plumbing、注册表、配置/状态、工
 host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目状态
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
 host/surface.js    HTTP 路由（/pdsh/api）+ 17 个工具 + 系统提示词 + Cordis 接线
-client.js          看板 tab、输入框开关、状态条、设置页、工具卡片
+client.js          PowerDSH 面板（看板 / 会议室）、输入框开关、状态条、设置页、工具卡片
 test/              node:test 自测（helpers + core/project/memory/task-flow/surface
                    + continue/journal-turn/wiring/client-boot）
 docs/DETAIL.md     功能说明与设计取舍

@@ -110,6 +110,19 @@ export const DEFAULT_CONFIG = {
   // 到线压缩后落一条 checkpoint 记忆节点：压缩丢掉的那段上下文靠它「想起来」，
   // 而不是回头重复读文件。同一天同一任务重压会覆盖同一条，不堆垃圾。
   compactCheckpoint: true,
+  // 用户自定义提示词（.pdsh/prompt.md 与 ~/.dsh/powerdsh/prompt.md）注入开关。
+  customPrompt: true,
+  // 自定义指令每级允许的 token 预算（超了按行截断并标注）。
+  customPromptTokens: 800,
+  // 当前模式（.pdsh/modes/<name>.md）；空 = 没有模式。
+  mode: '',
+  // 模式角色定义的 token 预算。
+  modePromptTokens: 600,
+  // 会话模型参数（空串/0 = 不覆盖，交给宿主默认）。模式的同名参数优先。
+  modelTemperature: '',
+  modelTopP: '',
+  modelMaxTokens: 0,
+  modelReasoningEffort: '',
   // 峰谷口径只在显式打开时才用（默认关：省 token 是常态，不按档位做事）。
   peakCostMode: false,
   peakWeekendValley: true,

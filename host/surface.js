@@ -104,6 +104,20 @@ import {
   writeDesktop,
 } from './computer.js'
 import { slicePrompt } from './slices.js'
+import {
+  PROMPT_CAP_TOKENS,
+  MODE_CAP_TOKENS,
+  customSection,
+  deleteCustomPrompt,
+  listModes,
+  modeToolAllowed,
+  readCustomPrompts,
+  readMode,
+  resolveParams,
+  applyParamsToConfig,
+  saveCustomPrompt,
+  saveMode,
+} from './prompt.js'
 
 /**
  * Which build is actually running.
@@ -437,6 +451,44 @@ export function createHandler(ctx, hooks) {
         case 'projects': {
           return send(res, 200, { ok: true, projects: await readRegistry() })
         }
+        case 'prompt': {
+          // 自定义提示词与模式：面板编辑框的数据源。
+          const promptRoot = pick('root')
+          if (!promptRoot) return send(res, 200, { ok: false, reason: 'no project root could be resolved' })
+          const config = await loadConfig(promptRoot)
+          const prompts = await readCustomPrompts(promptRoot)
+          const modeName = String(config.mode ?? '').trim()
+          const mode = modeName ? await readMode(promptRoot, modeName) : null
+          const resolved = resolveParams({ config, mode })
+          await refreshPrompt(promptRoot)
+          return send(res, 200, {
+            ok: true,
+            prompt: {
+              project: prompts.projectText,
+              global: prompts.globalText,
+              projectPath: prompts.project.path,
+              globalPath: prompts.global.path,
+              mode: mode ? { id: mode.id, name: mode.name, tools: mode.tools, role: mode.role } : null,
+              modes: await listModes(promptRoot),
+              params: resolved.params,
+              source: resolved.source,
+              caps: {
+                customPromptTokens: Number(config.customPromptTokens ?? PROMPT_CAP_TOKENS),
+                modePromptTokens: Number(config.modePromptTokens ?? MODE_CAP_TOKENS),
+              },
+            },
+          })
+        }
+        case 'prompt.save': {
+          const promptRoot = pick('root')
+          if (!promptRoot) return send(res, 200, { ok: false, reason: 'no project root could be resolved' })
+          const saved = await saveCustomPrompt(promptRoot, {
+            scope: pick('scope') === 'global' ? 'global' : 'project',
+            text: String(body.text ?? ''),
+          })
+          await refreshPrompt(promptRoot)
+          return send(res, 200, { ok: true, ...saved })
+        }
         case 'computer': {
           // 桌面任务的预算与用量：面板和 agent 读同一份台账。
           const computerRoot = pick('root')
@@ -501,6 +553,7 @@ export function createHandler(ctx, hooks) {
           }
           // 状态轮询顺手把桌面段热身：面板一开就知道这段现在花不花 token。
           if (root) void refreshComputer(root)
+          if (root) void refreshPrompt(root)
           // fresh 说的是"这条指令还在正常投递窗口里"；接回来的陈旧指令即使刚把投递
           // 时钟拨回来，也仍然要人点头，所以按最初那次判定算，不按拨过的算。
           const liveFresh = Boolean(live) && queueVerdict === 'fresh'
@@ -550,6 +603,7 @@ export function createHandler(ctx, hooks) {
             stats: summarizeStats(await readStats()),
         retry: { ...retryController.snapshot(), config: await readRetryConfig() },
             computer: root ? await computerProjection(root, status?.config ?? {}) : null,
+            prompt: root ? await promptProjection(root, status?.config ?? {}) : null,
             pressure: mine,
             scope: {
               root: root ?? null,
@@ -2324,6 +2378,117 @@ export function createTools(ctx) {
       },
     },
     {
+      name: 'pdsh_prompt',
+      description:
+        '用户自定义提示词与模式（Kilo Code 风格，全部本地文件、不联网）：action=show 看当前生效的指令/模式/参数；save 写项目 .pdsh/prompt.md 或全局 ~/.dsh/powerdsh/prompt.md；clear 清空；mode 列出/切换/新建模式（.pdsh/modes/<name>.md，frontmatter 支持 temperature/topP/maxTokens/reasoningEffort/tools，模式的参数优先于项目配置）；params 改会话模型参数（空串/0 = 不覆盖，交给宿主默认）。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['show', 'save', 'clear', 'mode', 'params'], description: 'show | save | clear | mode | params' },
+          scope: { type: 'string', enum: ['project', 'global'], description: 'save/clear：项目级（默认）或全局' },
+          text: { type: 'string', description: 'save：指令正文；mode：模式文件正文（frontmatter + 角色定义）' },
+          name: { type: 'string', description: 'mode：要切换/新建的模式名' },
+          temperature: { type: 'number', description: 'params：0..2，空 = 不覆盖' },
+          topP: { type: 'number', description: 'params：0..1' },
+          maxTokens: { type: 'number', description: 'params：>=64' },
+          reasoningEffort: { type: 'string', description: 'params：推理档位（宿主认的档位名）' },
+          reset: { type: 'boolean', description: 'params：清空所有覆盖' },
+          root: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const action = String(args.action ?? 'show')
+        const config = await loadConfig(root)
+        if (action === 'save') {
+          if (typeof args.text !== 'string') return JSON.stringify({ ok: false, reason: 'text is required for save' })
+          const saved = await saveCustomPrompt(root, { scope: args.scope, text: args.text })
+          await refreshPrompt(root)
+          return JSON.stringify({ ok: true, ...saved, injectedChars: promptCache.get(keyOf(root))?.section?.length ?? 0 }, null, 2)
+        }
+        if (action === 'clear') {
+          const cleared = await deleteCustomPrompt(root, { scope: args.scope })
+          await refreshPrompt(root)
+          return JSON.stringify({ ok: true, ...cleared, injectedChars: promptCache.get(keyOf(root))?.section?.length ?? 0 }, null, 2)
+        }
+        if (action === 'mode') {
+          if (args.text) {
+            if (!args.name) return JSON.stringify({ ok: false, reason: 'name is required when saving a mode' })
+            const saved = await saveMode(root, { name: args.name, text: args.text })
+            if (!saved.ok) return JSON.stringify(saved)
+          }
+          if (args.name) {
+            const mode = await readMode(root, args.name)
+            if (!mode) {
+              return JSON.stringify({ ok: false, reason: `no mode ${args.name}`, modes: await listModes(root) }, null, 2)
+            }
+            await writeJson(configPath(root), { ...config, mode: mode.id, updatedAt: nowIso() })
+            await refreshPrompt(root)
+          }
+          const config2 = await loadConfig(root)
+          const current = String(config2.mode ?? '').trim()
+          const active = current ? await readMode(root, current) : null
+          const modes = await listModes(root)
+          const resolved = resolveParams({ config: config2, mode: active })
+          return JSON.stringify(
+            {
+              ok: true,
+              current: current || null,
+              modes,
+              params: resolved.params,
+              source: resolved.source,
+              role: active ? active.role.slice(0, 200) : null,
+              tools: active?.tools ?? [],
+            },
+            null,
+            2,
+          )
+        }
+        if (action === 'params') {
+          const patch = {}
+          if (args.reset === true) {
+            patch.modelTemperature = ''
+            patch.modelTopP = ''
+            patch.modelMaxTokens = 0
+            patch.modelReasoningEffort = ''
+          }
+          if (args.temperature !== undefined) patch.modelTemperature = Number(args.temperature)
+          if (args.topP !== undefined) patch.modelTopP = Number(args.topP)
+          if (args.maxTokens !== undefined) patch.modelMaxTokens = Number(args.maxTokens)
+          if (args.reasoningEffort !== undefined) patch.modelReasoningEffort = String(args.reasoningEffort ?? '')
+          if (!Object.keys(patch).length) return JSON.stringify({ ok: false, reason: 'nothing to change; pass temperature/topP/maxTokens/reasoningEffort or reset:true' })
+          await writeJson(configPath(root), { ...config, ...patch, updatedAt: nowIso() })
+          await refreshPrompt(root)
+          const cached = promptCache.get(keyOf(root))
+          return JSON.stringify({ ok: true, params: cached?.params ?? {}, source: cached?.source ?? 'none' }, null, 2)
+        }
+        await refreshPrompt(root)
+        const cached = promptCache.get(keyOf(root)) ?? {}
+        const prompts = await readCustomPrompts(root)
+        const modeName = String(config.mode ?? '').trim()
+        const mode = modeName ? await readMode(root, modeName) : null
+        const resolved = resolveParams({ config, mode })
+        return JSON.stringify(
+          {
+            ok: true,
+            section: { chars: (cached.section ?? '').length, tokens: estimateTokens(cached.section ?? '') },
+            project: { path: prompts.project.path, chars: prompts.project.chars, preview: prompts.projectText.slice(0, 120) },
+            global: { path: prompts.global.path, chars: prompts.global.chars },
+            mode: mode ? { id: mode.id, name: mode.name, tools: mode.tools } : null,
+            modes: (await listModes(root)).map((entry) => entry.id),
+            params: resolved.params,
+            source: resolved.source,
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
       name: 'pdsh_doctor',
       description: '体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、续推队列能否落盘往返、配置里的旧版残留键、记忆索引与节点数、.pdsh 可写。默认只报告；rebuild=true 时把漂掉的索引重建。',
       parameters: {
@@ -2404,6 +2569,55 @@ function computerDebug() {
     active: entries.filter((text) => Boolean(text)).length,
     chars,
     tokens: chars ? estimateTokens('x'.repeat(chars)) : 0,
+  }
+}
+
+/** 自定义指令 + 模式 + 参数：注入段与请求参数共用同一份解析结果。 */
+const promptCache = new Map()
+
+async function refreshPrompt(root) {
+  try {
+    const config = await loadConfig(root)
+    if (!config || config.enabled === false || config.customPrompt === false) {
+      promptCache.set(keyOf(root), { section: '', params: {}, source: 'none', mode: null })
+      return
+    }
+    const prompts = await readCustomPrompts(root)
+    const modeName = String(config.mode ?? '').trim()
+    const mode = modeName ? await readMode(root, modeName) : null
+    const resolved = resolveParams({ config, mode })
+    const section = customSection({
+      project: prompts.projectText,
+      global: prompts.globalText,
+      mode,
+      capTokens: Number(config.customPromptTokens ?? PROMPT_CAP_TOKENS),
+      modeCapTokens: Number(config.modePromptTokens ?? MODE_CAP_TOKENS),
+    })
+    promptCache.set(keyOf(root), {
+      section,
+      params: resolved.params,
+      source: resolved.source,
+      mode: mode ? { id: mode.id, name: mode.name, tools: mode.tools } : null,
+      projectChars: prompts.project.chars,
+      globalChars: prompts.global.chars,
+    })
+  } catch {
+    promptCache.set(keyOf(root), { section: '', params: {}, source: 'none', mode: null })
+  }
+}
+
+/** 面板/state 用的一行投影：注入段多大、当前模式、真正会下发的参数。 */
+async function promptProjection(root, config = {}) {
+  const cached = promptCache.get(keyOf(root)) ?? null
+  return {
+    chars: cached?.section?.length ?? 0,
+    tokens: cached ? estimateTokens(cached.section ?? '') : 0,
+    mode: cached?.mode ?? null,
+    modeName: String(config?.mode ?? '').trim() || null,
+    params: cached?.params ?? {},
+    source: cached?.source ?? 'none',
+    projectChars: cached?.projectChars ?? 0,
+    globalChars: cached?.globalChars ?? 0,
   }
 }
 
@@ -4422,6 +4636,32 @@ export function wire(ctx, config = {}) {
     })
   }
 
+  // 用户自定义指令 + 模式（Kilo Code 风格）：没有配置时这一段是空字符串。
+  if (config?.customPrompt !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:custom',
+          order: 18,
+          text: (context) => {
+            try {
+              const root = resolveRootSync(context)
+              if (!root) return ''
+              const cached = promptCache.get(keyOf(root))
+              if (cached === undefined) {
+                void refreshPrompt(root)
+                return ''
+              }
+              return cached.section
+            } catch {
+              return ''
+            }
+          },
+        }),
+      )
+    })
+  }
+
   // User-first working policy: obey explicit instructions, think, verify, search.
   if (config?.universalPrompt !== false) {
     ctx.inject(['systemPrompt'], (child) => {
@@ -4465,6 +4705,26 @@ export function wire(ctx, config = {}) {
       }),
     )
     child.effect(() => {
+      // 模式的工具白名单：没有模式或没写 tools 就全放开；命中白名单外才算拒绝。
+      // 失败一律放行（fail-open）——限制工具不该把整个会话卡死。
+      try {
+        if (typeof child.tools.guard === 'function') {
+          child.tools.guard((exec) => {
+            try {
+              const sid = exec?.agent?.session?.id ?? exec?.agent?.session?.header?.id
+              const root = sid ? agentRoots.get(sid) : null
+              if (!root) return false
+              const cached = promptCache.get(keyOf(root))
+              if (!cached?.mode || !Array.isArray(cached.mode.tools) || !cached.mode.tools.length) return false
+              return !modeToolAllowed(exec?.name, cached.mode)
+            } catch {
+              return false
+            }
+          })
+        }
+      } catch {
+        /* 宿主没有 guard（或在测试里的假 host）：只做提示层约束 */
+      }
       const disposers = createTools(child).map((definition) => child.tools.register(definition))
       return () => {
         for (const dispose of disposers) {
@@ -4495,6 +4755,39 @@ export function wire(ctx, config = {}) {
   )
 
   // 模型请求失败的兜底重试：永远先让内置重试跑完，只在它让出终态时接管。
+  // 模型参数（temperature / topP / maxTokens / reasoningEffort）：宿主的 `agent/request`
+  // 是瀑布，最外层在 next() 之后返回的 config 才不会被宿主自己的选择器覆盖。
+  ctx.effect(() =>
+    ctx.on(
+      'agent/request',
+      async (payload, next) => {
+        let config
+        try {
+          config = await next()
+        } catch (error) {
+          throw error
+        }
+        try {
+          const agent = payload?.agent
+          const sid = agent?.session?.id ?? agent?.session?.header?.id
+          const root = sid ? agentRoots.get(sid) : null
+          if (!root) return config
+          const cached = promptCache.get(keyOf(root))
+          if (cached === undefined) {
+            void refreshPrompt(root)
+            return config
+          }
+          const patch = cached?.params ?? {}
+          if (!Object.keys(patch).length) return config
+          return applyParamsToConfig(config, patch)
+        } catch {
+          return config
+        }
+      },
+      { prepend: true },
+    ),
+  )
+
   ctx.effect(() => ctx.on('agent/request-error', (payload, next) => retryController.handle(payload, next)))
 
   // Per-agent project cache.

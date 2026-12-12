@@ -726,6 +726,19 @@ window.__ModuleLoader__.load({
       'settings.computerHint': '装了 computer-use 插件时注入「先读文本后截图」的规则；最近有过桌面活动才展开成完整段，没有桌面任务时几乎不占 token。',
       'settings.computerBudget': '桌面截图预算',
       'settings.computerBudgetHint': '一段桌面任务允许的截图张数；超出先问人。',
+      'settings.customPrompt': '用户自定义提示词（Kilo Code 风格）',
+      'settings.customPromptHint': '写进系统提示的「用户自定义指令」段（项目 .pdsh/prompt.md；全局版在 ~/.dsh/powerdsh/prompt.md）。空 = 不注入。',
+      'settings.customPromptSave': '保存到项目',
+      'settings.customPromptSaved': '已保存（{n} 字）',
+      'settings.modelParams': '模型参数（空/0 = 不覆盖）',
+      'settings.temperature': 'temperature',
+      'settings.topP': 'topP',
+      'settings.maxTokens': 'maxTokens',
+      'settings.effort': '推理档位',
+      'settings.modelParamsHint': '真正下发给模型请求；模式（.pdsh/modes/<name>.md）里的同名参数优先。',
+      'settings.mode': '当前模式',
+      'settings.modeHint': '角色定义与工具白名单来自 .pdsh/modes/<name>.md。可用：{list}',
+      'settings.promptNone': '（无）',
       'settings.thinking': '简化思考',
       'settings.thinkingHint': '有结论就停、不重复论证、不空转；安全确认照常。',
       'settings.scope': '任务性质声明',
@@ -973,6 +986,19 @@ window.__ModuleLoader__.load({
       'settings.computerHint': 'When the computer-use plugin is installed, inject the text-first rule; the full section only appears while desktop work is recent.',
       'settings.computerBudget': 'Screenshot budget',
       'settings.computerBudgetHint': 'Shots allowed for one desktop run; over budget it asks first.',
+      'settings.customPrompt': 'Custom instructions (Kilo Code style)',
+      'settings.customPromptHint': 'Injected as user instructions (project .pdsh/prompt.md; global ~/.dsh/powerdsh/prompt.md). Empty = nothing injected.',
+      'settings.customPromptSave': 'Save to project',
+      'settings.customPromptSaved': 'Saved ({n} chars)',
+      'settings.modelParams': 'Model parameters (empty/0 = no override)',
+      'settings.temperature': 'temperature',
+      'settings.topP': 'topP',
+      'settings.maxTokens': 'maxTokens',
+      'settings.effort': 'reasoning effort',
+      'settings.modelParamsHint': 'Sent with the chat request; same-named fields in a mode file win.',
+      'settings.mode': 'Current mode',
+      'settings.modeHint': 'Role + tool allowlist from .pdsh/modes/<name>.md. Available: {list}',
+      'settings.promptNone': '(none)',
       'settings.thinking': 'Lean thinking',
       'settings.thinkingHint': 'Stop once you have the answer, no re-arguing, no spinning; safety checks stay.',
       'settings.scope': 'Scope declaration',
@@ -1206,6 +1232,33 @@ window.__ModuleLoader__.load({
           minWidth: 0,
           boxSizing: 'border-box',
           outline: 'none',
+        },
+      })
+    }
+
+    function textarea(value, onChange, options) {
+      var opts = options || {}
+      return h('textarea', {
+        value: value,
+        rows: opts.rows || 5,
+        placeholder: opts.placeholder,
+        onChange: function (event) {
+          onChange(event.target.value)
+        },
+        style: {
+          width: '100%',
+          minHeight: 84,
+          padding: '7px 9px',
+          borderRadius: 7,
+          border: '1px solid ' + C.line,
+          background: C.bg,
+          color: C.text,
+          fontSize: 12,
+          lineHeight: 1.5,
+          resize: 'vertical',
+          boxSizing: 'border-box',
+          outline: 'none',
+          fontFamily: 'inherit',
         },
       })
     }
@@ -2621,6 +2674,12 @@ window.__ModuleLoader__.load({
           var pickedState = React.useState({})
           var picked = pickedState[0]
           var setPicked = pickedState[1]
+          var promptTextState = React.useState('')
+          var promptText = promptTextState[0]
+          var setPromptText = promptTextState[1]
+          var promptModesState = React.useState([])
+          var promptModes = promptModesState[0]
+          var setPromptModes = promptModesState[1]
 
           var load = React.useCallback(function () {
             apiGet('state').then(function (payload) {
@@ -2629,6 +2688,12 @@ window.__ModuleLoader__.load({
               if (!activeRoot) return
               apiGet('backup.list', { root: activeRoot }).then(function (list) {
                 if (list && list.ok) setBackups(list.backups || [])
+              }, function () {})
+              apiGet('prompt', { root: activeRoot }).then(function (payload) {
+                var info = payload && payload.prompt
+                if (!info) return
+                setPromptText(info.project || '')
+                setPromptModes((info.modes || []).map(function (mode) { return mode.id }))
               }, function () {})
               apiGet('plugins.list', { root: activeRoot }).then(function (payload) {
                 var list = (payload && payload.plugins) || []
@@ -2696,6 +2761,25 @@ window.__ModuleLoader__.load({
                 setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
               })
           }
+          function savePromptText() {
+            if (!root) {
+              setNotice(t('settings.noRoot'))
+              return
+            }
+            apiPost('prompt.save', { root: root, text: promptText })
+              .then(function (result) {
+                if (result && result.ok === true) {
+                  setNotice(t('settings.customPromptSaved').replace('{n}', String(promptText.trim().length)))
+                  load()
+                  return
+                }
+                setNotice(t('settings.saveFailed') + ': ' + failureText(result))
+              })
+              .catch(function (error) {
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
+          }
+
           // 路由不存在 = 面板比主机新：新的 host 代码要重启 DSH 才加载。
           function failureText(result, fallback) {
             var raw = result && (result.error || result.reason)
@@ -2965,6 +3049,35 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ computerBudget: Math.floor(parsed) })
                   }, { width: 80 }), t('settings.computerBudgetHint')),
+                  h('div', { style: { marginTop: 14, paddingTop: 10, borderTop: '1px solid ' + C.line, fontSize: 11, fontWeight: 600, color: C.text } }, t('settings.customPrompt')),
+                  textarea(promptText, function (value) { setPromptText(value) }, { rows: 5, placeholder: t('settings.customPromptHint') }),
+                  h(
+                    'div',
+                    { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '6px 0 2px', flexWrap: 'wrap' } },
+                    button(t('settings.customPromptSave'), savePromptText),
+                    h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.customPromptHint')),
+                  ),
+                  h('div', { style: { marginTop: 10, fontSize: 11, fontWeight: 600, color: C.text } }, t('settings.modelParams')),
+                  row(t('settings.mode'), input(String(config.mode || ''), function (value) {
+                    saveConfig({ mode: String(value || '').trim() })
+                  }, { width: 160 }), t('settings.modeHint').replace('{list}', promptModes.length ? promptModes.join(' / ') : t('settings.promptNone'))),
+                  row(t('settings.temperature'), input(String(config.modelTemperature === '' ? '' : (config.modelTemperature ?? '')), function (value) {
+                    if (value === '') { saveConfig({ modelTemperature: '' }); return }
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed)) saveConfig({ modelTemperature: parsed })
+                  }, { width: 90 }), t('settings.modelParamsHint')),
+                  row(t('settings.topP'), input(String(config.modelTopP === '' ? '' : (config.modelTopP ?? '')), function (value) {
+                    if (value === '') { saveConfig({ modelTopP: '' }); return }
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed)) saveConfig({ modelTopP: parsed })
+                  }, { width: 90 })),
+                  row(t('settings.maxTokens'), input(String(config.modelMaxTokens || 0), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ modelMaxTokens: Math.floor(parsed) })
+                  }, { width: 100 })),
+                  row(t('settings.effort'), input(String(config.modelReasoningEffort || ''), function (value) {
+                    saveConfig({ modelReasoningEffort: String(value || '').trim() })
+                  }, { width: 120 })),
                   row(t('settings.thinking'), toggle(config.leanThinking !== false, function (value) {
                     saveConfig({ leanThinking: value })
                   }), t('settings.thinkingHint')),

@@ -1,5 +1,20 @@
 # 更新日志
 
+## v0.3.3 — 2026-12-12
+
+### 新增（Kilo Code 风格的自定义能力）
+
+- **用户自定义提示词（两级）**：项目 `.pdsh/prompt.md` + 全局 `~/.dsh/powerdsh/prompt.md` 合并注入 `powerdsh:custom` 段；预算 `customPromptTokens`（默认 800 tokens，按行截断并标注）；没有文件时该段是空字符串（零 token）。
+- **模式（modes）**：`.pdsh/modes/<name>.md`，frontmatter 支持 `name / description / temperature / topP / maxTokens / reasoningEffort / tools`，正文是角色定义；模式参数优先于项目参数；`tools` 白名单走 `ctx.tools.guard` 强制（`pdsh_*` 与 `ask_user_question` 永远放行，宿主无 guard 时退化为提示层）。
+- **模型参数真下发**：`modelTemperature` / `modelTopP` / `modelMaxTokens` / `modelReasoningEffort` 通过宿主 `agent/request` 瀑布并入请求 config（空串/0 = 不覆盖）。
+- **工具与路由**：`pdsh_prompt {show|save|clear|mode|params}`；`/pdsh/api?action=prompt` 与 `action=prompt.save` 供面板读写。
+- **面板**：设置页新增「用户自定义提示词」编辑框（保存到项目）、当前模式输入（显示可用模式）、temperature/topP/maxTokens/推理档位四个参数输入。
+- **致谢**：README 借鉴表新增 `Kilo Code`（https://github.com/Kilo-Org/kilocode）。
+
+### 变更
+
+- 工具 23 → 24；路由动作 33 → 35；新增配置键 `customPrompt` / `customPromptTokens` / `mode` / `modePromptTokens` / `modelTemperature` / `modelTopP` / `modelMaxTokens` / `modelReasoningEffort`。
+
 ## v0.3.2 — 2026-12-12
 
 ### 新增 / 变更（都围绕「少付一倍钱」）

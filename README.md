@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 23 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（33 个动作），客户端面给右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 24 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（35 个动作），客户端面给右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -57,6 +57,7 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_code_map {root?, delta?, maxChars?, maxFiles?}` | 仓库地图（离线）：路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件（未变的复用快照、不读盘） |
 | `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
 | `pdsh_computer {action, goal?, kind?, screenshots?, width?, height?, budget?, hasUia?, hasOcr?, note?, root?}` | 桌面/computer use 的省 token 护栏（离线，不驱动桌面）：`status` 看这台机器装没装桌面插件、这段会话的截图预算用掉多少；`plan` 给一段桌面任务立预算并返回便宜阶梯（先 UIA/OCR 文本，再截图）与两档估算；`note` 记一次截图/UIA/动作（没先 plan 也会隐式开一段，漏记的截图不会漏出预算）；`budget` 改预算、`reset` 清空。台账落 `.pdsh/computer.json`，截图按像素估 token（1920×1080 ≈ 2765/张） |
+| `pdsh_prompt {action, scope?, text?, name?, temperature?, topP?, maxTokens?, reasoningEffort?, reset?, root?}` | 用户自定义提示词与模式（Kilo Code 风格，全部本地文件）：`show` 看当前生效的指令/模式/参数；`save` 写项目 `.pdsh/prompt.md` 或全局 `~/.dsh/powerdsh/prompt.md`；`clear` 清空；`mode` 列出/切换/新建模式（`.pdsh/modes/<name>.md`，frontmatter 支持 temperature/topP/maxTokens/reasoningEffort/tools，模式参数优先于项目参数）；`params` 改会话模型参数（空串/0 = 不覆盖，真正通过 `agent/request` 下发） |
 | `pdsh_sms {action, name?, qid?, op?, body?, query?, timeoutMs?, python?, description?, keywords?, ops?, kind?, version?, force?, home?}` | SMS 兼容层（离线，不起 SMS）：`list` 扫 `$SMS_HOME` 下 program_files 的实体清单、`route` 按 name/keywords/description/ops 确定性打分选服务、`invoke` 按 spawn 协议真调一次（`python -B <entry>` + stdin 一行 JSONL 信封 `{op,body}`，读 stdout 最后一行 JSON；错误码 4001/4002/4100/4022）、`create` 生成可安装实体包（info.json + flow/flow.json + flow/nodes/<op>-in|-out.json + node/<op>.md + scripts/main.py 的 JSONL 循环 + 每个 op 的占位脚本 + README）、`status` 看 home 与实体数。**QID 只认显式传入**——本机没有 SMS 的 qid.py，没传就写 `QID-B-PENDING-<name>` 并在 README 标「待 SMS 生成」 |
 | `pdsh_skill {action, target?, to?, name?, description?, body?, dir?, toDir?, meta?}` | 技能层（离线，不起任何服务）：`list`/`get`/`save`/`convert`（换格式：正文原样搬，frontmatter 按目标格式重写，源文件不动，丢掉的键如实报告）。三种格式——**codex**（`~/.codex/skills/<name>/SKILL.md`，frontmatter 认 argument-hint / user-invocable / allowed-tools）、**dsh**（`~/.dsh/skills`，宿主下个会话才扫到）、**sms**（`$SMS_HOME/skills/<name>/`，一次生成 SMS 技能包标准目录 17 个文件：README/agent 四格式/asset/branch/scripts/dependence/references/resistance/planned_tasks/update/CHANGELOG/LICENSE，交给 SMS 的 `convert_skills.py` 转原子服务；实体 info.json 与 QID 由 SMS 自己生成）。覆盖前把旧文件备份成 `SKILL.md.bak-<时间戳>` |
 | `pdsh_push {root?, action?, attempts?}` | 同步状态与推送：`status` 只看 ahead/behind，`push` 推当前分支并在失败时按 1×/2× 退避重试（最多 5 次），`install-guard` 装 pre-push 钩子阻止记忆分支外推；返回推前/推后状态 |
@@ -149,6 +150,14 @@ note: 重启后复查
 | `codingMode` | `true` | 编程省 token：注入「先定位再切片、只写最小 patch」的硬规则，并启用 `pdsh_code_map` / `pdsh_code_slice` 的用量记账；纯离线 |
 | `computerMode` | `true` | 桌面/computer use 护栏：装了桌面插件才注入约 100 tokens 的短规则，最近 45 分钟有桌面活动才展开成完整段；没有桌面任务时一个 token 都不花 |
 | `computerBudget` | `40` | 一段桌面任务允许的截图张数；超出先问人，不自动续 |
+| `customPrompt` | `true` | 用户自定义提示词注入开关：项目 `.pdsh/prompt.md` + 全局 `~/.dsh/powerdsh/prompt.md` 合并成 `powerdsh:custom` 段；没有文件时空字符串 |
+| `customPromptTokens` | `800` | 自定义指令每级的 token 预算；超了按行截断并标注 |
+| `mode` | `（空）` | 当前模式名，对应 `.pdsh/modes/<name>.md`（frontmatter 的角色定义 + 参数 + 工具白名单） |
+| `modePromptTokens` | `600` | 模式角色定义的 token 预算 |
+| `modelTemperature` | `（空）` | 会话 temperature（0..2）；空 = 不覆盖。模式里的同名参数优先 |
+| `modelTopP` | `（空）` | 会话 topP（0..1）；空 = 不覆盖 |
+| `modelMaxTokens` | `0` | 会话 maxTokens（>=64）；0 = 不覆盖 |
+| `modelReasoningEffort` | `（空）` | 推理档位（宿主认的档位名）；空 = 不覆盖 |
 | `codeMapMaxChars` | `6000` | 仓库地图单次返回上限（字符）；超出截断并提示用 slice 看具体文件 |
 | `codeSliceMaxChars` | `4000` | 符号切片单次返回上限（字符） |
 | `peakCostMode` | `false` | 可选：按 DeepSeek 峰谷档位细分省流（北京时间工作日 09:00–12:00 / 14:00–18:00 高峰 ×2）；默认关，省 token 是常态 |
@@ -197,6 +206,17 @@ note: 重启后复查
 - **面板看得见**：底栏在有桌面运行时显示「桌面 3/12 截图 ≈ 8.3k tok」，超预算变红；设置页有「桌面省 token」开关与「桌面截图预算」（落项目配置 `computerMode` / `computerBudget`）。
 - **审批口径的坑**：桌面插件的 `automationMode=standard` 在「审批策略 = never」（`danger-full-access` 预设就是）下**会拒绝执行**而不是弹卡——全权访问不等于审批。要么在它的设置里显式选 `autonomous`（高风险仍会问，并在 `$DSH_HOME/data/computer-use/policy.jsonl` 记 `escalated:"full-access"`），要么换带审批的策略。这是它 `cordis.patch.yml` 里写明的行为，不是 PowerDSH 的开关。
 
+## 自定义提示词与模式（Kilo Code 风格，默认开）
+
+用户自己的指令与「模式」直接写进系统提示，模型参数真正下发生效（全部本地文件，不联网）：
+
+- **自定义指令（两级）**：项目 `.pdsh/prompt.md` + 全局 `~/.dsh/powerdsh/prompt.md`，合并注入 `powerdsh:custom` 段；每级预算 `customPromptTokens`（默认 800 tokens），超了按行截断并标注。没有文件时这一段是空字符串。
+- **模式（modes）**：`.pdsh/modes/<name>.md`，frontmatter 支持 `name / description / temperature / topP / maxTokens / reasoningEffort / tools`，正文是角色定义；项目配置 `mode` 指向当前模式，模式里的参数**优先于**项目参数（Kilo Code 的 custom modes 就是这个形状）。
+- **模型参数**：`modelTemperature` / `modelTopP` / `modelMaxTokens` / `modelReasoningEffort`（空串或 0 = 不覆盖）。它们通过宿主的 `agent/request` 瀑布并入请求 config——是真正下发，不是在提示里假装。
+- **工具限制**：模式写了 `tools` 就是白名单，走 `ctx.tools.guard` 强制；`pdsh_*` 与 `ask_user_question` 永远放行；宿主没有 guard 时退化为提示层约束，注入段里写明同一份清单。
+- **面板**：设置页有「用户自定义提示词」编辑框（保存到项目）+ 当前模式 + 四个参数输入框（改完即写项目配置）。
+- **工具**：`pdsh_prompt {action: show|save|clear|mode|params}`——agent 也能读/写同一份文件与参数；`/pdsh/api?action=prompt` 是面板的数据源。
+
 ## 借鉴与致谢（含仓库地址，逐版本累积）
 
 省 token 与工作流的这些做法不是凭空来的。下表登记我们**读过、学过、并在实现里注明出处**的插件；**以后的版本继续在这里加新条目，不删旧条目**（代码里对应位置也保留原名）。
@@ -207,6 +227,7 @@ note: 重启后复查
 | `dsh-union-search` | https://github.com/drscrewdriver/dsh-union-search | 少花 token 的搜索策略：URL 5 分钟缓存 + 五条搜索纪律（`pdsh_fetch`） |
 | `billion-context` | https://github.com/ranxianglei/billion-context | 压缩口径：事实优先、超预算从尾截断、先排版再压缩（语义压缩要调模型，只吸收口径） |
 | `dsh-codex-style-computer-use` | https://github.com/ltmroberthk915/dsh-computer-use | 桌面能力本身；PowerDSH 只做省 token 护栏与预算台账（`host/computer.js`），不驱动桌面 |
+| `Kilo Code` | https://github.com/Kilo-Org/kilocode | 「自定义模式 + 自定义指令 + 模式级模型参数」的形状（实现成 `.pdsh/prompt.md` 与 `.pdsh/modes/<name>.md`，参数走 `agent/request` 真下发） |
 | `code-impact-search`（SMS 实体） | 随 SMS 套件分发（本地实体，无公开仓库） | `pdsh_sms` 的 spawn 协议：`python -B` + stdin 一行 JSONL 信封 + stdout 最后一行 JSON |
 
 边界：**借鉴的是思路、口径与协议，不是复制代码**；同名实现都以「我们自己的纯离线版本」重写，并在文件头注释里写明来源。

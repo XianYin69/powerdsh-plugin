@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 22 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（32 个动作），客户端面给右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 23 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（33 个动作），客户端面给右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -43,19 +43,20 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_task_start {goal, worktree?}` | 开任务：切 `PowerDSH-task-NNN` worktree，写 journal |
 | `pdsh_task_done {summary, nodes[]}` | 收尾：蒸馏节点 → 删 journal → 合并任务分支 → 打 `pdsh/task/<id>` 标签 |
 | `pdsh_memory_search {query}` / `pdsh_memory_get {id}` | BM25 检索（标题/摘要/标签）→ 取全文（默认 4000 字符） |
-| `pdsh_fanout {goal, slices[]}` | 拆片：给出每片可直接粘贴的提示词 |
+| `pdsh_fanout {goal, slices[], acceptance?, compact?}` | 拆片：给出每片可直接粘贴的提示词；默认 `compact` 压成「3 行目标 + 文件清单 + 验收命令」，只带这一片要用的信息（`compact:false` 回旧版长提示） |
 | `pdsh_fetch {url, save?}` / `pdsh_download {url, filename?}` | 用本机网络抓网页/接口取正文；下载到 `.pdsh/downloads/`（50MB 上限）。文件名里的 `..`、绝对路径和盘符会被剥掉，结果**锁在各自的基目录里**（`fetch` 存 `.pdsh/pages/`，下载存 `.pdsh/downloads/`），不会落到仓库根或覆盖源码 |
-| `pdsh_ticket {action, id?, meeting?, text?, owner?, priority?, to?, by?, note?, root?}` | 企业（第二期）：`dispatch` 把一场已结束会议的行动项派成工单（幂等，重复派不造重复单）、`create` 手开一张、`move` 走状态机（open→doing→review→done，可 blocked；done 是终点）、`assign` 只改负责人/优先级；工单走到 `done` 时把来源会议里那条行动项勾上（按文本匹配，对不上只回报不猜）。工单落在 `.pdsh/tickets/<id>.md` |
-| `pdsh_meeting {action, id?, topic?, agenda?, roles?, role?, text?, summary?, decisions?, actions?, root?}` | 会议室：`open` 开会并给出每位参与者的发言提示词与派发方式（架构/风险走真子智能体，产品/开发/测试由主线分饰）、`speak` 记发言、`close` 收敛成决议与行动项（第二期据此生成工单）、`status`/`list` 看进度。会议落在 `.pdsh/meetings/<日期>-<slug>.md` |
+| `pdsh_ticket {action, id?, meeting?, text?, owner?, priority?, to?, by?, note?, view?, limit?, root?}` | 企业（第二期）：`dispatch` 把一场已结束会议的行动项派成工单（幂等，重复派不造重复单）、`create` 手开一张、`move` 走状态机（open→doing→review→done，可 blocked；done 是终点）、`assign` 只改负责人/优先级；工单走到 `done` 时把来源会议里那条行动项勾上（按文本匹配，对不上只回报不猜）。工单落在 `.pdsh/tickets/<id>.md` |
+| `pdsh_meeting {action, id?, topic?, agenda?, roles?, role?, text?, summary?, decisions?, actions?, view?, limit?, root?}` | 会议室：`open` 开会并给出每位参与者的发言提示词与派发方式（架构/风险走真子智能体，产品/开发/测试由主线分饰）、`speak` 记发言、`close` 收敛成决议与行动项（第二期据此生成工单）、`status`/`list` 看进度。会议落在 `.pdsh/meetings/<日期>-<slug>.md` |
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
 | `pdsh_memory_merge {root?, apply?, pruneDays?}` | 记忆合并与遗忘：标题相同（忽略日期前缀）的节点合并成一个（保留最新正文，旧的正文/标签/摘要并进来）；`pruneDays` 顺带遗忘更老的节点。默认只报告，`apply=true` 才真的改 |
 | `pdsh_memory_verify {root?, mark?, limit?}` | 记忆漂移体检：把节点正文里的文件路径与 `npm run X` 逐个核对，报出已经不存在的引用；默认只报告，`mark=true` 才给失效节点打 `stale`（正文一字不改，检索降权） |
-| `pdsh_backup {action, file?, includePlugins?, includePluginCode?, apply?, mode?, note?}` | 备份与恢复：`export` 把 `.pdsh` 的记忆与任务数据打成 gzip JSON（`includePlugins` 附带插件清单，`includePluginCode` 另打一个插件本体 tar.gz，`pluginNames` 只打包勾选的那几个；`dir` 指定存放文件夹，省略则用项目配置 `backupDir`，默认 `.pdsh/backups`）、`plugins` 把插件本体解到暂存目录、`prune` 清理旧版分体残留、`list` 列备份、`restore` 默认只报告，`apply=true` 才写盘（自动先存一份 pre-restore）；插件只记录不代装，报告里给 `dsh plugin add` 命令 |
+| `pdsh_backup {action, file?, includePlugins?, includePluginCode?, apply?, mode?, note?, view?, limit?}` | 备份与恢复：`export` 把 `.pdsh` 的记忆与任务数据打成 gzip JSON（`includePlugins` 附带插件清单，`includePluginCode` 另打一个插件本体 tar.gz，`pluginNames` 只打包勾选的那几个；`dir` 指定存放文件夹，省略则用项目配置 `backupDir`，默认 `.pdsh/backups`）、`plugins` 把插件本体解到暂存目录、`prune` 清理旧版分体残留、`list` 列备份、`restore` 默认只报告，`apply=true` 才写盘（自动先存一份 pre-restore）；插件只记录不代装，报告里给 `dsh plugin add` 命令 |
 | `pdsh_retry {action, enabled?, maxAttempts?, ...}` | 模型请求自动重试：`status`/`set`/`reset`，落 `~/.dsh/powerdsh/retry.json`；`maxAttempts=0` 即无限次（受 `maxTotalMs` 封顶）。死路（key 失效/订阅过期/欠费/401-403）不重试 |
 | `pdsh_doctor {root?, rebuild?}` | 体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、本地与远端是否同步、续推队列落盘往返、配置残留键、记忆索引与节点数、`.pdsh` 可写；`rebuild=true` 时把漂掉的索引重建 |
 | `pdsh_hot_reload {action}` | 本地热刷新开关（status / enable / disable）：把本插件目录加进 profile 的 `dsh.hmr.root`（写入前备份 profile 的 `package.json`），之后 `host/` 改动可能由宿主热刷新；不支持时仍回退重启 |
 | `pdsh_code_map {root?, delta?, maxChars?, maxFiles?}` | 仓库地图（离线）：路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件（未变的复用快照、不读盘） |
 | `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
+| `pdsh_computer {action, goal?, kind?, screenshots?, width?, height?, budget?, hasUia?, hasOcr?, note?, root?}` | 桌面/computer use 的省 token 护栏（离线，不驱动桌面）：`status` 看这台机器装没装桌面插件、这段会话的截图预算用掉多少；`plan` 给一段桌面任务立预算并返回便宜阶梯（先 UIA/OCR 文本，再截图）与两档估算；`note` 记一次截图/UIA/动作（没先 plan 也会隐式开一段，漏记的截图不会漏出预算）；`budget` 改预算、`reset` 清空。台账落 `.pdsh/computer.json`，截图按像素估 token（1920×1080 ≈ 2765/张） |
 | `pdsh_sms {action, name?, qid?, op?, body?, query?, timeoutMs?, python?, description?, keywords?, ops?, kind?, version?, force?, home?}` | SMS 兼容层（离线，不起 SMS）：`list` 扫 `$SMS_HOME` 下 program_files 的实体清单、`route` 按 name/keywords/description/ops 确定性打分选服务、`invoke` 按 spawn 协议真调一次（`python -B <entry>` + stdin 一行 JSONL 信封 `{op,body}`，读 stdout 最后一行 JSON；错误码 4001/4002/4100/4022）、`create` 生成可安装实体包（info.json + flow/flow.json + flow/nodes/<op>-in|-out.json + node/<op>.md + scripts/main.py 的 JSONL 循环 + 每个 op 的占位脚本 + README）、`status` 看 home 与实体数。**QID 只认显式传入**——本机没有 SMS 的 qid.py，没传就写 `QID-B-PENDING-<name>` 并在 README 标「待 SMS 生成」 |
 | `pdsh_skill {action, target?, to?, name?, description?, body?, dir?, toDir?, meta?}` | 技能层（离线，不起任何服务）：`list`/`get`/`save`/`convert`（换格式：正文原样搬，frontmatter 按目标格式重写，源文件不动，丢掉的键如实报告）。三种格式——**codex**（`~/.codex/skills/<name>/SKILL.md`，frontmatter 认 argument-hint / user-invocable / allowed-tools）、**dsh**（`~/.dsh/skills`，宿主下个会话才扫到）、**sms**（`$SMS_HOME/skills/<name>/`，一次生成 SMS 技能包标准目录 17 个文件：README/agent 四格式/asset/branch/scripts/dependence/references/resistance/planned_tasks/update/CHANGELOG/LICENSE，交给 SMS 的 `convert_skills.py` 转原子服务；实体 info.json 与 QID 由 SMS 自己生成）。覆盖前把旧文件备份成 `SKILL.md.bak-<时间戳>` |
 | `pdsh_push {root?, action?, attempts?}` | 同步状态与推送：`status` 只看 ahead/behind，`push` 推当前分支并在失败时按 1×/2× 退避重试（最多 5 次），`install-guard` 装 pre-push 钩子阻止记忆分支外推；返回推前/推后状态 |
@@ -114,9 +115,12 @@ note: 重启后复查
 |---|---|---|
 | `injectEnabled` | `true` | 把记忆目录注入系统上下文 |
 | `injectTokenCap` | `2400` | 注入预算（低于 200 会被忽略） |
-| `injectCompact` | `true` | 注入段极致压缩：目录只留 id + 标题 + 截断摘要，前言压成两行；细节仍可 `pdsh_memory_search` 检索 |
+| `injectCompact` | `true` | 注入段极致压缩：目录只留 id + 标题 + 截断摘要，前言压成两行；**id 已由标题生成时不再重复标题**（实测目录从 4001 → 3235 字符，省 19%）；细节仍可 `pdsh_memory_search` 检索 |
 | `injectSlim` | `true` | 目录瘦身：同标题（忽略日期前缀）只留最新一条，再按上限截断。只跟节点集合有关，不跟提问有关，所以前缀不会每轮漂 |
 | `injectMaxEntries` | `40` | 目录最多列多少条（去重后再截断） |
+| `injectSummaryChars` | `32` | 目录里每条摘要截断到多少字符；越短越省，正文始终能用 `pdsh_memory_get` 取回（48→32 实测再省 14.6%） |
+| `continueDedupeMs` | `60000` | 续推去重窗口：同一 `taskId` 刚投递过就不重复排队（重复投递 = 重复跑一轮 = 重复付钱） |
+| `compactCheckpoint` | `true` | 到线压缩后把摘要落成一条 checkpoint 记忆节点：折叠掉的上下文靠检索想起来，不用回头重读。同一天同一任务重压覆盖同一条 |
 | `smsHome` | `（空）` | SMS 家目录：技能包写到 `<smsHome>/skills`。留空则读 `env SMS_HOME`，再退到 `%LOCALAPPDATA%/SMS`（Windows）或 `~/.sms` |
 | `dedupeReads` | `true` | 去重读护栏：同一轮里重复读同一文件/同一网页直接回上次结果（轮次结束清空，不会跨轮给陈旧内容） |
 | `memoryBranchLocalOnly` | `true` | 记忆分支只在本机：授权时自动装 pre-push 钩子，`pdsh_push` 拒推记忆分支；手敲 `git push` 推记忆分支也会被拦 |
@@ -143,6 +147,8 @@ note: 重启后复查
 | `leanThinking` | `true` | 简化思考：注入「有结论就停、不重复论证、不空转」的段（纯提示，不调模型） |
 | `leanOutput` | `true` | 全天省流：每一轮都注入精简输出段（去寒暄、技术内容原样、安全确认不压），并在本地台账计量省下的 token 与人民币（不联网、不调模型） |
 | `codingMode` | `true` | 编程省 token：注入「先定位再切片、只写最小 patch」的硬规则，并启用 `pdsh_code_map` / `pdsh_code_slice` 的用量记账；纯离线 |
+| `computerMode` | `true` | 桌面/computer use 护栏：装了桌面插件才注入约 100 tokens 的短规则，最近 45 分钟有桌面活动才展开成完整段；没有桌面任务时一个 token 都不花 |
+| `computerBudget` | `40` | 一段桌面任务允许的截图张数；超出先问人，不自动续 |
 | `codeMapMaxChars` | `6000` | 仓库地图单次返回上限（字符）；超出截断并提示用 slice 看具体文件 |
 | `codeSliceMaxChars` | `4000` | 符号切片单次返回上限（字符） |
 | `peakCostMode` | `false` | 可选：按 DeepSeek 峰谷档位细分省流（北京时间工作日 09:00–12:00 / 14:00–18:00 高峰 ×2）；默认关，省 token 是常态 |
@@ -179,6 +185,31 @@ note: 重启后复查
 - **搜索省 token**（学自 `dsh-union-search`）：同一 URL 5 分钟内不重复抓取（`pdsh_fetch` 自带 LRU，命中时返回带 `cached: true`）；提示里固定五条纪律——缓存优先、只要片段、单条摘录 ≤300 字符、不支持翻页就直说、同一段指导一轮只写一次。
 - **压缩仍用我们自己的机械摘要**（`billion-context` 的语义压缩要模型调用，与"不依赖远端模型"冲突，所以只吸收它的口径：事实优先、超预算从尾截断、先排版再压缩）。
 - **跑的是哪版**：`/pdsh/api?action=state` 返回 `boot: { startedAt, pid, commit, branch, root }`——`host/` 不热重载，这一项直接回答「现在的进程是不是我刚改的那版」，不用再去比进程启动时间和提交时间。
+
+## 计算机使用（computer use，默认开）
+
+桌面自动化能力由 `dsh-codex-style-computer-use` 提供（`computer_*` 工具 + `computer-use` 技能）。PowerDSH 不重造驱动，只补**省 token 与安全闸门**（`host/computer.js`，纯离线、不驱动桌面）：
+
+- **便宜阶梯**：`pdsh_computer {action:"plan", goal:"…"}` 给一段桌面任务开预算，返回从「不花钱的文本」到「花钱的像素」的顺序——UIA/控件树 → OCR → 一次规划 → 单张截图 → 连续动作 → 文本回读验证；`hasUia:false` / `hasOcr:false` 会把对应步骤去掉。
+- **像素计价**：截图按 `像素 / 750` 估算 token（`1920×1080 ≈ 2765`，`3840×2160 ≈ 11060`），结果一律标 `estimated`——不同 provider 折算不同，不当账单用。`plan` 同时给「计划 3 张」与「最坏满预算」两档。
+- **预算台账**：`.pdsh/computer.json` 记每次运行的张数、token 与状态（`pdsh_computer {action:"note"}`，`kind` 取 `uia|ocr|action|screenshot|done|abort`）。**没先 `plan` 的截图也会隐式开一段**，免得预算外漏；超预算先问人。
+- **注入按需**：系统提示新增 `powerdsh:computer` 段——profile 里装了桌面插件才注入约 100 tokens 的短规则；最近 45 分钟内有过桌面活动，才展开成带「本次截图 n/40」的完整段；**没有桌面任务时这一段是空字符串**。
+- **面板看得见**：底栏在有桌面运行时显示「桌面 3/12 截图 ≈ 8.3k tok」，超预算变红；设置页有「桌面省 token」开关与「桌面截图预算」（落项目配置 `computerMode` / `computerBudget`）。
+- **审批口径的坑**：桌面插件的 `automationMode=standard` 在「审批策略 = never」（`danger-full-access` 预设就是）下**会拒绝执行**而不是弹卡——全权访问不等于审批。要么在它的设置里显式选 `autonomous`（高风险仍会问，并在 `$DSH_HOME/data/computer-use/policy.jsonl` 记 `escalated:"full-access"`），要么换带审批的策略。这是它 `cordis.patch.yml` 里写明的行为，不是 PowerDSH 的开关。
+
+## 借鉴与致谢（含仓库地址，逐版本累积）
+
+省 token 与工作流的这些做法不是凭空来的。下表登记我们**读过、学过、并在实现里注明出处**的插件；**以后的版本继续在这里加新条目，不删旧条目**（代码里对应位置也保留原名）。
+
+| 借鉴的插件 | 仓库地址 | 我们拿走了什么 |
+|---|---|---|
+| `dsh-peak-cost-mode` | https://github.com/moon09300731/dsh-peak-cost-mode | 峰谷档位判定 + 反事实省钱口径（`host/cost.js`、`peakPromptSection`） |
+| `dsh-union-search` | https://github.com/drscrewdriver/dsh-union-search | 少花 token 的搜索策略：URL 5 分钟缓存 + 五条搜索纪律（`pdsh_fetch`） |
+| `billion-context` | https://github.com/ranxianglei/billion-context | 压缩口径：事实优先、超预算从尾截断、先排版再压缩（语义压缩要调模型，只吸收口径） |
+| `dsh-codex-style-computer-use` | https://github.com/ltmroberthk915/dsh-computer-use | 桌面能力本身；PowerDSH 只做省 token 护栏与预算台账（`host/computer.js`），不驱动桌面 |
+| `code-impact-search`（SMS 实体） | 随 SMS 套件分发（本地实体，无公开仓库） | `pdsh_sms` 的 spawn 协议：`python -B` + stdin 一行 JSONL 信封 + stdout 最后一行 JSON |
+
+边界：**借鉴的是思路、口径与协议，不是复制代码**；同名实现都以「我们自己的纯离线版本」重写，并在文件头注释里写明来源。
 
 ## SMS 兼容层（部分实现软总线：发现 / 决策 / 调用 / 创建）
 
@@ -235,6 +266,8 @@ program_files/services/<name>/
 两处最容易被重复付费的地方：
 
 - **重复读**：同一轮里把同一个文件或同一个网页读两遍，第二次的正文仍然是全额输入。现在 `pdsh_fetch` 与 `pdsh_code_slice` 会在同一轮内命中缓存直接回上次结果；`save: true` 这类带写入副作用的读**不缓存**。轮次一结束就清空，所以不会拿到过期内容。命中数在 `/state` 的 `dedupe` 段可见。
+- **目录行不重复标题**：节点的 id 形如 `<日期>-<标题 slug>`，对自动生成的 id 来说**标题已经写在 id 里**。压缩模式渲染目录时会重算 slug，一致就省掉标题（自定 id 对不上 slug 的节点照旧保留标题）。同一批 37 个节点实测 4001 → 3235 字符（−19%），每轮都省。
+- **摘要长度可配**：`injectSummaryChars`（默认 32）控制目录里每条摘要的截断长度。同一批 37 个节点实测：48 → 3234 字符，32 → 2762（−14.6%），24 → 2479（−23.3%）；正文永远在 `pdsh_memory_get` 里，不靠目录记。
 - **目录膨胀**：历史节点越攒越多，目录里同标题的条目（例如每天一条「反思」）会重复占预算。注入前按「忽略日期前缀的标题」去重，只留最新那条，再按 `injectMaxEntries` 截断，被省掉的条数在目录末尾如实写明（检索仍覆盖全部）。
 
 两处都是**确定性**的：同一批节点永远给同样的目录，前缀不会因为你的提问而每轮变化——否则省下的目录 token 还不够赔前缀缓存失效的代价。

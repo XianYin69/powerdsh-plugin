@@ -1,5 +1,37 @@
 # 更新日志
 
+## v0.3.2 — 2026-12-12
+
+### 新增 / 变更（都围绕「少付一倍钱」）
+
+- **注入摘要可配**：新增 `injectSummaryChars`（默认 32），目录摘要再压一档；本仓库 37 节点实测 3235 → 2762 字符（−14.6%，对比 48 字符）。配合 v0.3.1 的标题去重，目录从 4001 → 2762（**−31%**）。
+- **列表 summary 视图**：`pdsh_meeting` / `pdsh_ticket` / `pdsh_backup` 的 `list` 支持 `view:"summary"` 与 `limit`，只回一行投影（id/状态/负责人/大小），正文仍按单条读取。
+- **续推 60s 去重**：`continueDedupeMs`（默认 60000）内同一 `taskId` 刚投递过就不再排队，命中记 `auto.deduped`——重复投递就是重复跑一轮。
+- **子智能体分片提示压缩**：新增 `host/slices.js`，`pdsh_fanout` 默认把每片压成「3 行目标 + 文件清单 + 验收命令」（`compact:false` 回旧版），并支持每片 `acceptance`。
+- **压缩检查点节点**：到线压缩成功后把摘要落成 1 条 `压缩检查点` 记忆节点（`compactCheckpoint`，默认开；同一天同一任务覆盖），压缩后靠检索想起来而不是重读文件。
+- **桌面成本拆解**：`/state.computer` 增加 `kinds/textOps/kindsText`（如 `文 2 · 图 1`），底栏与 `pdsh_computer` 建议同一口径——看得见钱花在读文本还是截图上。
+
+## v0.3.1 — 2026-12-12
+
+### 变更
+
+- **注入目录不再重复标题（省 token，默认生效）**：节点 id 形如 `<日期>-<标题 slug>`，压缩模式下重算 slug 一致时省掉标题行；自定 id 保留标题。本仓库 37 个节点实测 **4001 → 3235 字符（−19%，约 400 tokens/轮）**。
+- `/state.inject.computer` 自证桌面段成本（`roots/active/chars/tokens`），并在开新会话与状态轮询时热身，避免第一轮空一次（v0.3.0 的补充，已在 `a490214` 发布）。
+
+## v0.3.0 — 2026-12-12
+
+### 新增
+
+- **computer use 集成（省 token 方向）**：新增 `pdsh_computer`（status / plan / note / budget / reset）、系统提示段 `powerdsh:computer`、台账 `.pdsh/computer.json`、只读路由 `/pdsh/api?action=computer` 与底栏桌面用量。桌面能力由 `dsh-codex-style-computer-use` 提供，PowerDSH 只做护栏：便宜阶梯（UIA/OCR 文本优先）、像素计价（1920×1080 ≈ 2765 tokens/张）、按任务截图预算（默认 40 张）、超预算先问人。**没先 plan 的截图也会隐式开一段**，预算不会外漏。
+- **注入按需（省 token）**：没装桌面插件时该段是空字符串；装了但最近 45 分钟没有桌面活动时只注入约 100 tokens 的短规则；有桌面活动才展开成带「本次截图 n/40」的完整段。
+- **README「借鉴与致谢」（逐版本累积）**：登记 `dsh-peak-cost-mode`、`dsh-union-search`、`billion-context`、`dsh-codex-style-computer-use`、`code-impact-search` 的名称与仓库地址，并写明后续版本继续加、不删旧条目。
+- **docs/OPTIMIZATION.md**：把「使用体验与省钱还能往哪优化」写成按收益/代价排序的可执行清单，含负向清单与验收口径。
+
+### 变更
+
+- 工具 22 → 23，路由动作 32 → 33；设置页新增「桌面省 token」开关与「桌面截图预算」（配置 `computerMode` / `computerBudget`）。
+- 底栏在桌面运行中显示「桌面 3/12 截图 ≈ 8.3k tok」，超预算变红。
+
 ## v0.2.4 — 2026-12-09
 
 ### 修复

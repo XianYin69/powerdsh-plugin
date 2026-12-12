@@ -72,6 +72,15 @@ describe('formatDirectoryEntry', () => {
     assert.equal(formatDirectoryEntry(entry), `- [2026-12-10-x] 标题 带 多余空白 — ${summary} (a, b)`)
   })
 
+  test('an empty title leaves a single line, not a double space', () => {
+    // The id already carries the title for generated ids; dropping the title must
+    // not leave "- [id]  — summary".
+    assert.equal(
+      formatDirectoryEntry({ id: '2026-12-12-x', title: '', summary: '摘要' }, { compact: true, summaryChars: 20 }),
+      '- [2026-12-12-x] — 摘要',
+    )
+  })
+
   test('compact form drops tags and truncates the summary', () => {
     const line = formatDirectoryEntry(entry, { compact: true, summaryChars: 20 })
     assert.match(line, /^- \[2026-12-10-x\] 标题 带 多余空白 — /)

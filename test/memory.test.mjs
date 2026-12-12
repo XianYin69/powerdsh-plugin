@@ -190,6 +190,13 @@ describe('retrieval', () => {
     assert.ok(!compact.includes('(a)'), 'compact drops tags')
     assert.match(compact, /目录（近期在前）/)
     assert.ok(compact.includes(`[${first.id}]`), 'id survives compaction')
+    // The generated id IS the title ("<date>-<slug(title)>"): repeating both pays
+    // for the same words twice on every turn.
+    assert.ok(compact.includes(`[${first.id}] —`), 'the title is not repeated when the id already is it')
+    assert.ok(!compact.includes(`[${first.id}] 第一条记忆`))
+    const custom = await writeNode(root, { id: 'custom-id-1', title: '自定义标题', summary: '自定义摘要' }, 'task-001')
+    const withCustom = await injectText(root, 2400, { compact: true })
+    assert.ok(withCustom.includes(`[${custom.id}] 自定义标题`), 'a hand-written id keeps its title')
   })
 
   test('injectText caps the directory and says how many were hidden', async () => {

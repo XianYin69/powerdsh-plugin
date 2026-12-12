@@ -98,6 +98,18 @@ export const DEFAULT_CONFIG = {
   codingMode: true,
   codeMapMaxChars: 6000,
   codeSliceMaxChars: 4000,
+  // 桌面/computer use 护栏（默认开）：装了桌面插件时注入「先读文本后截图」的短规则，
+  // 并给一段桌面任务记截图预算。没装插件、或最近没有桌面活动时，注入只有一行/零行。
+  computerMode: true,
+  // 一段桌面任务允许的截图张数上限（超出先问人，不自动续）。
+  computerBudget: 40,
+  // 注入目录里每条摘要的截断长度（字符）。越短越省；正文始终能 pdsh_memory_get 取回。
+  injectSummaryChars: 32,
+  // 续推去重：同一 taskId 刚投递过就不重复排队（重复投递 = 重复跑一轮 = 重复付钱）。
+  continueDedupeMs: 60000,
+  // 到线压缩后落一条 checkpoint 记忆节点：压缩丢掉的那段上下文靠它「想起来」，
+  // 而不是回头重复读文件。同一天同一任务重压会覆盖同一条，不堆垃圾。
+  compactCheckpoint: true,
   // 峰谷口径只在显式打开时才用（默认关：省 token 是常态，不按档位做事）。
   peakCostMode: false,
   peakWeekendValley: true,

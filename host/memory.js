@@ -290,7 +290,7 @@ export async function injectText(root, capTokens, options = {}) {
   let used = estimateTokens(lines.join('\n'))
   let shown = 0
   for (const entry of entries) {
-    const line = formatDirectoryEntry(entry, entryOptions)
+    const line = formatDirectoryEntry(compact ? withoutDuplicateTitle(entry) : entry, entryOptions)
     const cost = estimateTokens(line) + 1
     if (used + cost > capTokens) break
     lines.push(line)
@@ -303,6 +303,18 @@ export async function injectText(root, capTokens, options = {}) {
     lines.push(`（另有 ${hidden} 条未列出，检索可覆盖全部。）`)
   }
   return lines.join('\n')
+}
+
+/**
+ * 目录行的 id 形如 <date>-<slug(title, 32)>，所以对大多数节点来说 **id 本身就是标题**：
+ * 每轮把两者都注入，等于为同一句话付两遍钱。这里只在 id 确实由标题生成时省掉标题，
+ * 自定 id（对不上 slug）的节点照旧保留标题——省的是重复，不是信息。
+ */
+function withoutDuplicateTitle(entry) {
+  const title = oneLine(entry?.title)
+  const stamp = String(entry?.created ?? '').slice(0, 10)
+  if (!title || !stamp) return entry
+  return entry.id === `${stamp}-${slug(title, 32)}` ? { ...entry, title: '' } : entry
 }
 
 /**

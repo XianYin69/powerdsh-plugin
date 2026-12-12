@@ -87,6 +87,23 @@ import {
 import { readRegistry } from './core.js'
 import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
 import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange } from './compaction.js'
+import {
+  COMPUTER_PLUGIN,
+  COMPUTER_REPO,
+  DEFAULT_DESKTOP_BUDGET,
+  applyEvent,
+  cheapLadder,
+  computerCapabilitySection,
+  computerPath,
+  desktopAdvice,
+  desktopPlan,
+  desktopSummary,
+  detectComputerPlugin,
+  emptyLedger,
+  readDesktop,
+  writeDesktop,
+} from './computer.js'
+import { slicePrompt } from './slices.js'
 
 /**
  * Which build is actually running.
@@ -420,6 +437,15 @@ export function createHandler(ctx, hooks) {
         case 'projects': {
           return send(res, 200, { ok: true, projects: await readRegistry() })
         }
+        case 'computer': {
+          // 桌面任务的预算与用量：面板和 agent 读同一份台账。
+          const computerRoot = pick('root')
+          if (!computerRoot) return send(res, 200, { ok: false, reason: 'no project root could be resolved' })
+          const config = await loadConfig(computerRoot)
+          const projection = await computerProjection(computerRoot, config)
+          void refreshComputer(computerRoot)
+          return send(res, 200, { ok: true, computer: projection })
+        }
         case 'state': {
           // 第一次问状态就等落盘队列读完，免得指令还在恢复路上就报"没有待投递"。
           await ensureQueue()
@@ -473,6 +499,8 @@ export function createHandler(ctx, hooks) {
               live = undefined
             }
           }
+          // 状态轮询顺手把桌面段热身：面板一开就知道这段现在花不花 token。
+          if (root) void refreshComputer(root)
           // fresh 说的是"这条指令还在正常投递窗口里"；接回来的陈旧指令即使刚把投递
           // 时钟拨回来，也仍然要人点头，所以按最初那次判定算，不按拨过的算。
           const liveFresh = Boolean(live) && queueVerdict === 'fresh'
@@ -484,7 +512,7 @@ export function createHandler(ctx, hooks) {
               ? { id: sessionId, enabled: isSessionActive(sessionId), continueMode: continueModeOf(sessionId) }
               : null,
             boot: await readBootInfo(),
-            inject: { ...injectDebug, cacheKeys: [...memoryCache.keys()] },
+            inject: { ...injectDebug, cacheKeys: [...memoryCache.keys()], computer: computerDebug() },
             journal: { ...journalDebug },
             compact: {
               ...compactDebug,
@@ -521,6 +549,7 @@ export function createHandler(ctx, hooks) {
       dedupe: { ...readCacheDebug, entries: readCache.size() },
             stats: summarizeStats(await readStats()),
         retry: { ...retryController.snapshot(), config: await readRetryConfig() },
+            computer: root ? await computerProjection(root, status?.config ?? {}) : null,
             pressure: mine,
             scope: {
               root: root ?? null,
@@ -559,8 +588,14 @@ export function createHandler(ctx, hooks) {
         case 'continue.ack': {
           const sessionId = pick('session')
           if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          const deliveredEntry = continueQueue.get(sessionId)
           const had = dequeueContinue(sessionId)
           if (had) {
+            lastDelivered.set(sessionId, {
+              taskId: deliveredEntry?.taskId ?? null,
+              kind: deliveredEntry?.kind ?? 'continue',
+              at: Date.now(),
+            })
             autoDebug.fired += 1
             // The directive was delivered: the coming turn is the autonomous one.
             autonomousPending.add(sessionId)
@@ -1300,10 +1335,13 @@ export function createTools(ctx) {
                 label: { type: 'string', description: 'Short name, e.g. "reader port" or "tests".' },
                 scope: { type: 'string', description: 'What this slice must produce, in one or two sentences.' },
                 files: { type: 'string', description: 'Optional: files or directories this slice may touch.' },
+                acceptance: { type: 'string', description: 'Optional: the command or check that proves this slice done.' },
               },
               required: ['label', 'scope'],
             },
           },
+          acceptance: { type: 'string', description: 'Optional: default acceptance command for every slice.' },
+          compact: { type: 'boolean', description: 'Trim each slice prompt to goal/files/acceptance (default true).' },
           root: { type: 'string' },
         },
         required: ['goal', 'slices'],
@@ -1316,22 +1354,20 @@ export function createTools(ctx) {
         if (slices.length < 2) return JSON.stringify({ ok: false, reason: 'fanout needs at least two independent slices; do the work inline instead' })
         const state = await loadState(root)
         const taskId = state.activeTask?.id ?? 'ad-hoc'
-        const prompts = slices.map((slice, index) => {
-          const files = slice.files ? `\n- 允许改动的范围：${slice.files}` : ''
-          return {
-            label: String(slice.label ?? `slice-${index + 1}`),
-            prompt: [
-              `你是 PowerDSH 的子智能体（${taskId} / 第 ${index + 1} 片），只负责这一片，不参与整体编排。`,
-              `项目根目录：${root}`,
-              `总目标：${String(args.goal ?? '')}`,
-              `你这一片：${String(slice.scope ?? '')}${files}`,
-              '硬约束：',
-              '- 只改这一片需要的文件；不要 git commit、不要调用 pdsh_task_done，主线负责提交与蒸馏。',
-              '- 不要复述整个仓库结构，不要贴完整文件内容。',
-              '- 结束时只回 5 行以内：做了什么 / 改了哪些文件 / 怎么验证的 / 风险 / 需要主线决定的事。',
-            ].join('\n'),
-          }
-        })
+        const compactPrompt = args.compact !== false
+        const prompts = slices.map((slice, index) => ({
+          label: String(slice.label ?? `slice-${index + 1}`),
+          prompt: slicePrompt({
+            goal: args.goal,
+            scope: slice.scope,
+            files: slice.files,
+            acceptance: slice.acceptance ?? args.acceptance,
+            root,
+            taskId,
+            index: index + 1,
+            compact: compactPrompt,
+          }),
+        }))
         const estimated = prompts.reduce((sum, item) => sum + estimateTokens(item.prompt), 0)
         return JSON.stringify(
           {
@@ -1371,6 +1407,8 @@ export function createTools(ctx) {
           },
           role: { type: 'string', description: 'speak：发言人角色（必须在名单里）' },
           text: { type: 'string', description: 'speak：发言正文' },
+          view: { type: 'string', enum: ['full', 'summary'], description: 'list：full（默认）| summary（一行一场会）' },
+          limit: { type: 'number', description: 'list：最多返回几条' },
           summary: { type: 'string', description: 'close：结论' },
           decisions: { type: 'array', items: { type: 'string' }, description: 'close：决议，至少一条，重复的会合并' },
           actions: {
@@ -1426,7 +1464,17 @@ export function createTools(ctx) {
           }
           if (action === 'list') {
             const meetings = await listMeetings(root)
-            return JSON.stringify({ ok: true, count: meetings.length, meetings }, null, 2)
+            const limit = Number(args.limit) > 0 ? Math.min(200, Math.floor(Number(args.limit))) : 0
+            const listed = limit ? meetings.slice(0, limit) : meetings
+            // summary：一行一场会，先把「有几场、都是什么状态」看清楚，再决定读哪一场。
+            if (args.view === 'summary') {
+              return JSON.stringify(
+                { ok: true, count: meetings.length, meetings: listed.map((m) => `${m.id} · ${m.status} · ${m.topic || '(无议题)'}`) },
+                null,
+                2,
+              )
+            }
+            return JSON.stringify({ ok: true, count: meetings.length, meetings: listed }, null, 2)
           }
           const id = await currentId()
           if (!id) return JSON.stringify({ ok: false, reason: 'no open meeting; call action=open first' })
@@ -1500,6 +1548,8 @@ export function createTools(ctx) {
           to: { type: 'string', enum: ['open', 'doing', 'review', 'done', 'blocked'], description: 'move：目标状态' },
           by: { type: 'string', description: 'move：谁在迁（doing 时若无 owner 会成为负责人）' },
           note: { type: 'string', description: 'move：写进工单备注的一句说明' },
+          view: { type: 'string', enum: ['full', 'summary'], description: 'list：full（默认）| summary（一张单一行的看板投影）' },
+          limit: { type: 'number', description: 'list：最多返回几条' },
           root: { type: 'string' },
         },
         required: ['action'],
@@ -1512,7 +1562,21 @@ export function createTools(ctx) {
         try {
           if (action === 'list') {
             const tickets = await listTickets(root)
-            return JSON.stringify({ ok: true, count: tickets.length, board: ticketBoard(tickets) }, null, 2)
+            const limit = Number(args.limit) > 0 ? Math.min(200, Math.floor(Number(args.limit))) : 0
+            const listed = limit ? tickets.slice(0, limit) : tickets
+            // summary：一张单一行的看板投影，正文与评论留在 ticket.get 里取。
+            if (args.view === 'summary') {
+              return JSON.stringify(
+                {
+                  ok: true,
+                  count: tickets.length,
+                  tickets: listed.map((t) => `${t.id} · ${t.status || 'open'} · ${t.priority || '-'} · ${t.owner || '-'} · ${String(t.title || t.text || '').slice(0, 60)}`),
+                },
+                null,
+                2,
+              )
+            }
+            return JSON.stringify({ ok: true, count: tickets.length, board: ticketBoard(listed) }, null, 2)
           }
           if (action === 'dispatch') {
             const meetings = await listMeetings(root)
@@ -2087,6 +2151,8 @@ export function createTools(ctx) {
           note: { type: 'string', description: 'export：一句备注，方便日后认领' },
           apply: { type: 'boolean', description: 'restore：真的写盘（默认 false = 只报告）' },
           mode: { type: 'string', description: 'restore：merge（默认，只写备份里的文件）| replace（备份里没有的也删掉）' },
+          view: { type: 'string', enum: ['full', 'summary'], description: 'list：full（默认）| summary（只回文件名/时间/大小）' },
+          limit: { type: 'number', description: 'list：最多返回几条' },
           root: { type: 'string' },
         },
         required: [],
@@ -2120,7 +2186,26 @@ export function createTools(ctx) {
           const result = args.apply === true ? await restoreBackup(root, target, { mode }) : await restoreReport(root, target, { mode })
           return JSON.stringify({ ...result, applied: args.apply === true }, null, 2)
         }
-        return JSON.stringify({ ok: true, root, dir: resolveBackupDir(root, (await loadConfig(root)).backupDir), backups: await listBackups(root, (await loadConfig(root)).backupDir) }, null, 2)
+        {
+          const setting = (await loadConfig(root)).backupDir
+          const backups = await listBackups(root, setting)
+          const limit = Number(args.limit) > 0 ? Math.min(200, Math.floor(Number(args.limit))) : 0
+          const listed = limit ? backups.slice(0, limit) : backups
+          if (args.view === 'summary') {
+            return JSON.stringify(
+              {
+                ok: true,
+                root,
+                dir: resolveBackupDir(root, setting),
+                count: backups.length,
+                backups: listed.map((b) => ({ relative: b.relative, createdAt: b.createdAt, bytes: b.bytes, format: b.format, broken: b.broken })),
+              },
+              null,
+              2,
+            )
+          }
+          return JSON.stringify({ ok: true, root, dir: resolveBackupDir(root, setting), count: backups.length, backups: listed }, null, 2)
+        }
       },
     },
     {
@@ -2161,6 +2246,84 @@ export function createTools(ctx) {
       },
     },
     {
+      name: 'pdsh_computer',
+      description:
+        '桌面/computer use 的省 token 护栏（全部离线，不驱动桌面）：action=status 看这台机器装没装桌面插件、这段会话的截图预算用掉多少；action=plan 给一段桌面任务立预算并给出便宜阶梯（先 UIA/OCR 文本，再截图），把这次运行记进 .pdsh/computer.json；action=note 记一次截图/UIA/动作；action=budget 改预算；action=reset 清空台账。截图按像素估算 token，超预算先问人。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'status | plan | note | budget | reset' },
+          goal: { type: 'string', description: 'plan：这段桌面任务要达成什么' },
+          kind: { type: 'string', description: 'note：uia | ocr | action | screenshot | done | abort' },
+          screenshots: { type: 'number', description: 'note：这次记几张截图（默认 1）' },
+          width: { type: 'number', description: '屏幕/目标窗口宽（默认 1920）' },
+          height: { type: 'number', description: '屏幕/目标窗口高（默认 1080）' },
+          budget: { type: 'number', description: 'plan/budget：允许的截图张数' },
+          hasUia: { type: 'boolean', description: 'plan：能读控件树吗（默认 true）' },
+          hasOcr: { type: 'boolean', description: 'plan：有 OCR 吗（默认 true）' },
+          note: { type: 'string', description: 'note：一句说明' },
+          root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const config = await loadConfig(root)
+        const configuredBudget = Number(config?.computerBudget ?? DEFAULT_DESKTOP_BUDGET)
+        const action = String(args.action ?? 'status')
+        const screen = { width: args.width, height: args.height }
+        let ledger = await readDesktop(root, { budget: configuredBudget })
+        let plan = null
+        if (action === 'reset') {
+          ledger = emptyLedger({ budget: configuredBudget })
+          await writeDesktop(root, ledger)
+        } else if (action === 'budget') {
+          ledger = { ...ledger, budget: Math.max(1, Math.floor(Number(args.budget) || configuredBudget)) }
+          await writeDesktop(root, ledger)
+        } else if (action === 'plan') {
+          plan = desktopPlan({
+            goal: args.goal,
+            budget: args.budget ?? configuredBudget,
+            screen,
+            hasUia: args.hasUia !== false,
+            hasOcr: args.hasOcr !== false,
+          })
+          ledger = applyEvent(ledger, { kind: 'plan', goal: args.goal, budget: plan.budget })
+          await writeDesktop(root, ledger)
+        } else if (action === 'note') {
+          ledger = applyEvent(ledger, { kind: args.kind ?? 'action', screenshots: args.screenshots, screen, note: args.note })
+          await writeDesktop(root, ledger)
+        }
+        void refreshComputer(root)
+        const plugin = await detectComputerPlugin()
+        const summary = desktopSummary(ledger)
+        return JSON.stringify(
+          {
+            ok: true,
+            action,
+            plugin,
+            budget: summary.budget,
+            used: summary.used,
+            remaining: summary.remaining,
+            tokens: summary.tokens,
+            perShot: summary.perShot,
+            recent: summary.recent,
+            run: summary.run,
+            ladder: plan ? plan.ladder : cheapLadder({ screen }).map((step) => step.step),
+            estimatedTokens: plan ? { planned: plan.plannedTokens, worst: plan.worstTokens } : undefined,
+            rules: plan ? plan.rules : undefined,
+            advice: desktopAdvice(summary, plugin),
+            ledger: computerPath(root),
+          },
+          null,
+          2,
+        )
+      },
+    },
+    {
       name: 'pdsh_doctor',
       description: '体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、续推队列能否落盘往返、配置里的旧版残留键、记忆索引与节点数、.pdsh 可写。默认只报告；rebuild=true 时把漂掉的索引重建。',
       parameters: {
@@ -2186,6 +2349,8 @@ export function createTools(ctx) {
 // -------------------------------------------------------------- memory cache
 
 const memoryCache = new Map()
+/** 桌面注入段：最近有过桌面活动才非空（没有桌面任务就一个 token 都不花）。 */
+const computerCache = new Map()
 let hooksRefresh = async () => {}
 
 async function refreshMemory(root) {
@@ -2202,6 +2367,7 @@ async function refreshMemory(root) {
       compact: config.injectCompact !== false,
       slim: config.injectSlim !== false,
       maxEntries: Number(config.injectMaxEntries ?? 40),
+      summaryChars: Number(config.injectSummaryChars ?? 32),
     })
     // 确定性收尾压缩：幂等 + 同输入同输出，所以同一批节点不会让注入前缀漂移。
     const { text, stats } = compressText(raw)
@@ -2211,6 +2377,42 @@ async function refreshMemory(root) {
   } catch {
     memoryCache.set(keyOf(root), '')
   }
+}
+
+/** 桌面台账 → 注入段。装了插件给短规则，最近有桌面活动才展开成完整段。 */
+async function refreshComputer(root) {
+  try {
+    const config = await loadConfig(root)
+    if (!config || config.enabled === false || config.computerMode === false) {
+      computerCache.set(keyOf(root), '')
+      return
+    }
+    const plugin = await detectComputerPlugin()
+    const ledger = await readDesktop(root, { budget: config.computerBudget })
+    computerCache.set(keyOf(root), computerCapabilitySection(plugin, ledger))
+  } catch {
+    computerCache.set(keyOf(root), '')
+  }
+}
+
+/** 注入段的自证：这段到底是空字符串（没桌面任务，不花钱）还是真在花 token。 */
+function computerDebug() {
+  const entries = [...computerCache.values()]
+  const chars = entries.reduce((sum, text) => sum + (text ? text.length : 0), 0)
+  return {
+    roots: entries.length,
+    active: entries.filter((text) => Boolean(text)).length,
+    chars,
+    tokens: chars ? estimateTokens('x'.repeat(chars)) : 0,
+  }
+}
+
+/** 面板/state 用的一行投影：预算、用量、插件版本与下一步建议。 */
+async function computerProjection(root, config = {}) {
+  const ledger = await readDesktop(root, { budget: config?.computerBudget })
+  const plugin = await detectComputerPlugin()
+  const summary = desktopSummary(ledger)
+  return { ...summary, plugin, advice: desktopAdvice(summary, plugin), ledger: computerPath(root) }
 }
 
 /** Last loaded project's policy; projects rarely differ on this switch. */
@@ -2435,6 +2637,8 @@ const autoDecision = new Map() // sessionId -> { kind, taskId, rounds, maxRounds
 const autonomousPending = new Set()
 
 const continueQueue = new Map() // sessionId -> { text, taskId, round, at, kind }
+// 刚投递过的续推：同一 taskId 在窗口内不再排队（重复投递 = 重复跑一轮 = 重复付钱）。
+const lastDelivered = new Map() // sessionId -> { taskId, kind, at }
 
 /**
  * Sessions whose task we already asked to close (sessionId -> taskId).
@@ -2503,8 +2707,17 @@ function persistContinueQueue() {
   return writeContinueQueue(continueQueueSnapshot()).catch(() => {})
 }
 
-function enqueueContinue(sessionId, entry) {
+function enqueueContinue(sessionId, entry, { dedupeMs = 0 } = {}) {
   if (!sessionId || !entry || typeof entry !== 'object') return entry
+  if (dedupeMs > 0) {
+    const last = lastDelivered.get(sessionId)
+    const kind = entry.kind ?? 'continue'
+    if (last && last.taskId === entry.taskId && last.kind === kind && Date.now() - last.at < dedupeMs) {
+      autoDebug.deduped = Number(autoDebug.deduped ?? 0) + 1
+      autoDebug.lastReason = `deduped-${Math.round(dedupeMs / 1000)}s`
+      return { ...entry, deduped: true }
+    }
+  }
   continueQueue.set(sessionId, entry)
   void persistContinueQueue()
   return entry
@@ -2958,6 +3171,7 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
     const context = agent?.session?.requestContext?.()
     const aux = auxRoute(config)
     const llm = appCtx?.get?.('llm') ?? hostCtx?.get?.('llm')
+    let lastSummary = ''
     const summarize = async ({ provider, model, system, prompt, signal }) => {
       if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
       let text = ''
@@ -2977,12 +3191,16 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
           throw new Error(`summariser stopped: ${chunk.reason.kind} (${detail})`)
         }
       }
+      lastSummary = text
       return text
     }
     // 到线压缩默认不调模型：用确定性摘要折叠（事实抽取 + 区间首尾原文）。
     // 关掉 compactMechanicalFirst 才回到模型摘要；模型失败时仍回落同一份摘要。
-    const mechanical = ({ text }) =>
-      mechanicalCompactionSummary(text, { maxChars: Number(config?.summaryMaxTokens ?? 2000) })
+    const mechanical = ({ text }) => {
+      const summary = mechanicalCompactionSummary(text, { maxChars: Number(config?.summaryMaxTokens ?? 2000) })
+      lastSummary = summary
+      return summary
+    }
     try {
       const result = await performCompaction({
         session: agent.session,
@@ -3011,6 +3229,30 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
               ? 'self-compacted (mechanical summary after a failed model call)'
               : 'self-compacted'
         if (result.summaryError) compactDebug.lastError = `summariser: ${result.summaryError}`
+        // 压缩把一段上下文折叠掉了：把摘要落成一条 checkpoint 节点，之后靠检索
+        // 「想起来」，而不是回头重读文件。同一天同一任务重压会覆盖同一条。
+        if (config?.compactCheckpoint !== false) {
+          try {
+            const snapshot = await loadState(root)
+            const checkpointTask = snapshot?.activeTask?.id ?? 'ad-hoc'
+            const stamp = nowIso()
+            const id = `${stamp.slice(0, 10)}-压缩检查点-${checkpointTask}`
+            await writeNode(
+              root,
+              {
+                id,
+                title: `压缩检查点 ${checkpointTask}`,
+                summary: `折叠 ${result.shadowedSeqs?.length ?? 0} 条事件（约 ${result.shadowedTokenCount ?? 0} tokens），摘要方式 ${result.summaryKind}`,
+                tags: ['压缩检查点'],
+                body: lastSummary ? `摘要方式：${result.summaryKind}\n\n${lastSummary}` : '（这次没有捕获到摘要文本）',
+              },
+              checkpointTask,
+            )
+            compactDebug.checkpoint = id
+          } catch (error) {
+            compactDebug.checkpointError = String(error?.message ?? error)
+          }
+        }
       } else {
         compactDebug.skipped += 1
         compactDebug.lastReason = `self-compaction ${result.reason}`
@@ -3391,14 +3633,24 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
         // to say yes. With continueConsent off the old behaviour returns — the
         // page delivers it right away.
         const needConsent = proposalConsent({ config, kind: 'continue' })
-        enqueueContinue(sessionId, {
-          text: directive,
-          taskId,
-          round: budget.round,
-          ...stampContinue({}),
-          kind: 'continue',
-          needConsent,
-        })
+        const dedupeMs = Number(config?.continueDedupeMs ?? 60000)
+        const queued = enqueueContinue(
+          sessionId,
+          {
+            text: directive,
+            taskId,
+            round: budget.round,
+            ...stampContinue({}),
+            kind: 'continue',
+            needConsent,
+          },
+          { dedupeMs },
+        )
+        if (queued?.deduped) {
+          autoDebug.skipped += 1
+          autoDebug.lastReason = `deduped-${Math.round(dedupeMs / 1000)}s`
+          return
+        }
         autoDebug.queued += 1
         autoDebug.lastReason = `round-${budget.round} queued`
         lastSkipped.delete(sessionId)
@@ -4154,6 +4406,33 @@ export function wire(ctx, config = {}) {
     })
   }
 
+  // 桌面/computer use 省 token：装了桌面插件才注入短规则，最近有桌面活动才展开。
+  // 没有桌面任务时这一段是空字符串——省 token 的第一条就是「不该花的不花」。
+  if (config?.computerMode !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:computer',
+          order: 17,
+          text: (context) => {
+            try {
+              const root = resolveRootSync(context)
+              if (!root) return ''
+              const cached = computerCache.get(keyOf(root))
+              if (cached === undefined) {
+                void refreshComputer(root)
+                return ''
+              }
+              return cached
+            } catch {
+              return ''
+            }
+          },
+        }),
+      )
+    })
+  }
+
   // User-first working policy: obey explicit instructions, think, verify, search.
   if (config?.universalPrompt !== false) {
     ctx.inject(['systemPrompt'], (child) => {
@@ -4236,7 +4515,16 @@ export function wire(ctx, config = {}) {
     // fold it now instead of making the user send a message to trigger it. Delayed
     // once because the session's directory may not be settled yet.
     const openCheck = () => void maybeCompactBeforeTurn({ agent, step: 1, turn: null, atOpen: true })
-    setTimeout(openCheck, 400)
+    // 新会话第一轮就带上桌面段（否则要等到第一次 state/工具调用才热身）。
+    const openComputer = () => {
+      const sid = agent?.session?.id ?? agent?.session?.header?.id
+      const root = sid ? agentRoots.get(sid) : null
+      if (root) void refreshComputer(root)
+    }
+    setTimeout(() => {
+      openCheck()
+      openComputer()
+    }, 400)
   })
 
   // Timers must not outlive the plugin.

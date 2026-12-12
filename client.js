@@ -722,6 +722,10 @@ window.__ModuleLoader__.load({
       'settings.costTools': '工具调用',
       'settings.coding': '编程省 token',
       'settings.codingHint': '先用 pdsh_code_map / pdsh_code_slice 定位，只写最小 patch；关掉则回到普通提示。',
+      'settings.computer': '桌面省 token',
+      'settings.computerHint': '装了 computer-use 插件时注入「先读文本后截图」的规则；最近有过桌面活动才展开成完整段，没有桌面任务时几乎不占 token。',
+      'settings.computerBudget': '桌面截图预算',
+      'settings.computerBudgetHint': '一段桌面任务允许的截图张数；超出先问人。',
       'settings.thinking': '简化思考',
       'settings.thinkingHint': '有结论就停、不重复论证、不空转；安全确认照常。',
       'settings.scope': '任务性质声明',
@@ -760,6 +764,7 @@ window.__ModuleLoader__.load({
  'settings.backupPruneConfirm': '删除这些旧版插件附属包与坏包？新格式单包里没有它们，删掉不影响恢复。',
  'settings.backupPruneHint': '旧版分体的 pdsh-plugins-*.tar.gz 与读不出来的坏包只占地方；先扫再决定删。',
  'settings.backupPruneDone': '已删除文件',
+ 'settings.restartNeeded': '主机还跑着旧代码（路由不存在），重启 DSH 后再试',
  'settings.backupPickNone': '全不选',
  'settings.backupPluginCount': '含插件',
  'settings.backupPluginsShort': '个插件',
@@ -823,6 +828,7 @@ window.__ModuleLoader__.load({
       'dock.notLoaded': '会话未载入',
       'dock.compactFailed': '压缩失败',
       'dock.injectSaved': '省了 {n} 字（{p}%）',
+      'dock.computer': '桌面 {n}/{b} 截图 ≈ {t} tok',
       'dock.injectDrift': '前缀漂移',
       'dock.injectStable': '前缀稳定',
       'dock.injectDriftTitle': '记忆段字节与上一轮不同：上游缓存会从这里断开',
@@ -963,6 +969,10 @@ window.__ModuleLoader__.load({
       'settings.costTools': 'tool calls',
       'settings.coding': 'Coding token saver',
       'settings.codingHint': 'Locate with pdsh_code_map / pdsh_code_slice first, then patch minimally; off restores plain prompting.',
+      'settings.computer': 'Desktop token saver',
+      'settings.computerHint': 'When the computer-use plugin is installed, inject the text-first rule; the full section only appears while desktop work is recent.',
+      'settings.computerBudget': 'Screenshot budget',
+      'settings.computerBudgetHint': 'Shots allowed for one desktop run; over budget it asks first.',
       'settings.thinking': 'Lean thinking',
       'settings.thinkingHint': 'Stop once you have the answer, no re-arguing, no spinning; safety checks stay.',
       'settings.scope': 'Scope declaration',
@@ -1001,6 +1011,7 @@ window.__ModuleLoader__.load({
  'settings.backupPruneConfirm': 'Delete the old split plugin archives and unreadable files? The new single-pack format does not need them.',
  'settings.backupPruneHint': 'Old pdsh-plugins-*.tar.gz sidecars and broken files only take space; scan first, then decide.',
  'settings.backupPruneDone': 'Files deleted',
+ 'settings.restartNeeded': 'The host is still running older code (unknown route) — restart DSH and retry',
  'settings.backupPickNone': 'Clear all',
  'settings.backupPluginCount': 'with plugins',
  'settings.backupPluginsShort': 'plugins',
@@ -1064,6 +1075,7 @@ window.__ModuleLoader__.load({
       'dock.notLoaded': 'conversation not loaded',
       'dock.compactFailed': 'compaction failed',
       'dock.injectSaved': 'saved {n} chars ({p}%)',
+      'dock.computer': 'desktop {n}/{b} shots ≈ {t} tok',
       'dock.injectDrift': 'prefix drifted',
       'dock.injectStable': 'prefix stable',
       'dock.injectDriftTitle': 'the memory section differs from the last assembly: the provider cache breaks here',
@@ -2285,6 +2297,7 @@ window.__ModuleLoader__.load({
           var dirty = (git.dirty || []).length
           var pressure = data && data.pressure
           var injectView = pdshInjectView(data && data.inject)
+          var comp = data && data.computer
           var cont = pdshContinueState({ auto: data && data.auto, continue: data && data.continue, activeTask: active })
           var labelSpec = pdshContinueLabel(cont)
           var contLabel = t(labelSpec.key, labelSpec.params)
@@ -2348,6 +2361,16 @@ window.__ModuleLoader__.load({
               : null,
             // No live agent means no measured pressure: say so instead of drawing 0%.
             verdict === 'unknown' ? h('span', { title: (data && data.scope && data.scope.source) || '' }, '· ' + t('dock.notLoaded')) : null,
+            comp && comp.run
+              ? h(
+                  'span',
+                  {
+                    title: (comp.run.goal || '') + (comp.kindsText ? ' · ' + comp.kindsText : '') + (comp.advice ? ' · ' + comp.advice : ''),
+                    style: comp.remaining === 0 ? { color: '#c0392b' } : null,
+                  },
+                  '· ' + t('dock.computer', { n: comp.used, b: comp.budget, t: comp.tokens }),
+                )
+              : null,
             h('span', { style: { flex: 1 } }),
             button(t('dock.open'), function () {
               openBoard(sessionId)
@@ -2667,12 +2690,20 @@ window.__ModuleLoader__.load({
                   return
                 }
                 // A dead project root used to look like "the switch does nothing".
-                setNotice(t('settings.saveFailed') + ': ' + ((result && (result.error || result.reason)) || '?'))
+                setNotice(t('settings.saveFailed') + ': ' + failureText(result))
               })
               .catch(function (error) {
                 setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
               })
           }
+          // 路由不存在 = 面板比主机新：新的 host 代码要重启 DSH 才加载。
+          function failureText(result, fallback) {
+            var raw = result && (result.error || result.reason)
+            if (!raw) return fallback || '?'
+            if (/unknown action/i.test(String(raw))) return t('settings.restartNeeded')
+            return String(raw)
+          }
+
           // 重试配置是全局的（~/.dsh/powerdsh/retry.json），不走 config.save。
           function saveRetry(patch) {
             apiPost('retry.save', patch)
@@ -2682,7 +2713,7 @@ window.__ModuleLoader__.load({
                   load()
                   return
                 }
-                setNotice(t('settings.saveFailed') + ': ' + ((result && (result.error || result.reason)) || '?'))
+                setNotice(t('settings.saveFailed') + ': ' + failureText(result))
               })
               .catch(function (error) {
                 setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
@@ -2701,7 +2732,7 @@ window.__ModuleLoader__.load({
             apiPost('backup.prune', { root: root, apply: Boolean(apply) })
               .then(function (report) {
                 if (!report || report.ok !== true) {
-                  setNotice(t('settings.saveFailed') + ': ' + ((report && (report.error || report.reason)) || '?'))
+                  setNotice(t('settings.saveFailed') + ': ' + failureText(report))
                   return
                 }
                 var mb = Math.round(((report.bytes || 0) / 1048576) * 10) / 10
@@ -2736,7 +2767,7 @@ window.__ModuleLoader__.load({
             })
               .then(function (result) {
                 if (!result || result.ok !== true) {
-                  setNotice(t('settings.saveFailed') + ': ' + ((result && (result.error || result.reason)) || '?'))
+                  setNotice(t('settings.saveFailed') + ': ' + failureText(result))
                   return
                 }
                 var codeCount = (result.pluginCode || []).length
@@ -2753,7 +2784,7 @@ window.__ModuleLoader__.load({
             apiPost('backup.restore', { root: root, file: file, mode: 'merge', apply: Boolean(apply) })
               .then(function (report) {
                 if (!report || report.ok !== true) {
-                  setNotice(t('settings.saveFailed') + ': ' + ((report && (report.error || report.reason)) || '?'))
+                  setNotice(t('settings.saveFailed') + ': ' + failureText(report))
                   return
                 }
                 if (!apply) {
@@ -2927,6 +2958,13 @@ window.__ModuleLoader__.load({
                   row(t('settings.coding'), toggle(config.codingMode !== false, function (value) {
                     saveConfig({ codingMode: value })
                   }), t('settings.codingHint')),
+                  row(t('settings.computer'), toggle(config.computerMode !== false, function (value) {
+                    saveConfig({ computerMode: value })
+                  }), t('settings.computerHint')),
+                  row(t('settings.computerBudget'), input(String(config.computerBudget || 40), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ computerBudget: Math.floor(parsed) })
+                  }, { width: 80 }), t('settings.computerBudgetHint')),
                   row(t('settings.thinking'), toggle(config.leanThinking !== false, function (value) {
                     saveConfig({ leanThinking: value })
                   }), t('settings.thinkingHint')),

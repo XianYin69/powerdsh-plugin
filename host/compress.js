@@ -139,8 +139,8 @@ export function formatDirectoryEntry(entry, options = {}) {
   const title = String(entry?.title ?? '').replace(/\s+/g, ' ').trim()
   const summary = String(entry?.summary ?? '').replace(/\s+/g, ' ').trim()
   const tags = Array.isArray(entry?.tags) ? entry.tags.filter(Boolean).map((t) => String(t).trim()) : []
-  if (!options.compact) return `- [${id}] ${title} — ${summary}${tags.length ? ` (${tags.join(', ')})` : ''}`
+  if (!options.compact) return `- [${id}]${title ? ` ${title}` : ''} — ${summary}${tags.length ? ` (${tags.join(', ')})` : ''}`
   const max = Number.isFinite(options.summaryChars) ? Math.max(8, options.summaryChars) : 48
   const short = summary.length > max ? `${summary.slice(0, max - 1)}…` : summary
-  return `- [${id}] ${title}${short ? ` — ${short}` : ''}`
+  return `- [${id}]${title ? ` ${title}` : ''}${short ? ` — ${short}` : ''}`
 }

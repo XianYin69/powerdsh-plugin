@@ -33,6 +33,9 @@ import { runDoctor } from './doctor.js'
 import { applyQuality, qualityDirective, runQuality, shouldRunQuality } from './quality.js'
 import { readStats, recordStats, summarizeStats } from './stats.js'
 import { describePlan, runMerge } from './merge.js'
+import { describeDrift, markDrift, scanDrift } from './drift.js'
+import { createBackup, listBackups, restoreBackup, restoreReport } from './backup.js'
+import { createRetryController, readRetryConfig, writeRetryConfig } from './retry.js'
 import { buildCodeMap, loadCodeMap, saveCodeMap, sliceFile } from './codemap.js'
 import { estimateUsage, extractUsage } from './tokens.js'
 import { thinkingPromptSection } from './thinking.js'
@@ -94,6 +97,8 @@ import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompact
  */
 // 省调用账本的上次读数：每轮结束取差值落进当天的桶，重启不清零。
 let statsSnapshot = null
+/** 请求级重试器：进程内单例（计数与事故状态都挂在它身上）。 */
+export const retryController = createRetryController()
 
 // 机器判据的现场证据：最近一次项目自检的结论（/state 的 reflect.quality 就是它）。
 const qualityDebug = { ranAt: '', ok: null, command: '', exitCode: null, durationMs: 0, tail: '', lastError: '', skipped: 0 }
@@ -497,6 +502,7 @@ export function createHandler(ctx, hooks) {
             cost: { ...summarizeCost(await readCostLedger(), Date.now(), { weekendValley: (status?.config?.peakWeekendValley ?? true) !== false }), debug: { ...costDebug } },
       dedupe: { ...readCacheDebug, entries: readCache.size() },
             stats: summarizeStats(await readStats()),
+        retry: { ...retryController.snapshot(), config: await readRetryConfig() },
             pressure: mine,
             scope: {
               root: root ?? null,
@@ -813,6 +819,46 @@ export function createHandler(ctx, hooks) {
           })
           if (report.applied) await hooks?.onProjectChanged?.(root).catch(() => {})
           return send(res, 200, { ok: true, ...report, summary: describePlan(report) })
+        }
+        case 'memory.verify': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const report = await scanDrift(root, { limit: Number(pick('limit')) || 500 })
+          const marking = await markDrift(root, report.nodes, { apply: pick('mark') === true || pick('mark') === '1' })
+          if (marking.marked) await hooks?.onProjectChanged?.(root).catch(() => {})
+          return send(res, 200, { ok: true, ...report, marked: marking.marked, summary: describeDrift(report) })
+        }
+        case 'retry.save': {
+          const patch = {}
+          for (const key of ['enabled', 'maxAttempts', 'initialDelayMs', 'maxDelayMs', 'backoffFactor', 'jitterRatio', 'maxTotalMs', 'respectRetryAfter']) {
+            if (body[key] !== undefined) patch[key] = body[key]
+          }
+          return send(res, 200, { ok: true, config: await writeRetryConfig(patch) })
+        }
+        case 'backup.list': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          return send(res, 200, { ok: true, root, backups: await listBackups(root) })
+        }
+        case 'backup.export': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const result = await createBackup(root, {
+            includePlugins: pick('includePlugins') === true || pick('includePlugins') === '1',
+            note: pick('note') ?? '',
+          })
+          return send(res, 200, result)
+        }
+        case 'backup.restore': {
+          const root = pick('root')
+          const file = pick('file')
+          if (!root || !file) return send(res, 400, { ok: false, error: 'root and file are required' })
+          const mode = pick('mode') === 'replace' ? 'replace' : 'merge'
+          const apply = pick('apply') === true || pick('apply') === '1'
+          const target = path.isAbsolute(file) ? file : path.join(root, file)
+          const report = apply ? await restoreBackup(root, target, { mode }) : await restoreReport(root, target, { mode })
+          if (apply) await hooks?.onProjectChanged?.(root).catch(() => {})
+          return send(res, 200, { ...report, applied: apply })
         }
         case 'task.start': {
           const root = pick('root')
@@ -1957,6 +2003,101 @@ export function createTools(ctx) {
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
         const result = await runMerge(root, { apply: args.apply === true, pruneDays: Number(args.pruneDays) || 0 })
         return JSON.stringify({ ok: true, ...result, summary: describePlan(result) }, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_memory_verify',
+      description: '记忆漂移体检：把节点正文里写下的文件路径与 `npm run X` 脚本逐个核对，报出已经不存在的引用。默认只报告；mark=true 才给失效节点打 stale 标记（检索降权，正文不动）。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
+          mark: { type: 'boolean', description: 'Mark drifted nodes stale so retrieval ranks them lower. Default false = report only.' },
+          limit: { type: 'number', description: 'How many nodes to scan (default 500).' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const report = await scanDrift(root, { limit: Number(args.limit ?? 500) })
+        const marking = await markDrift(root, report.nodes, { apply: args.mark === true })
+        return JSON.stringify({ ...report, marked: marking.marked, summary: describeDrift(report) }, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_backup',
+      description: '备份与恢复（本地，不联网）：export 把 .pdsh 里的记忆与任务数据打成 gzip JSON（includePlugins 时附带 DSH 插件清单），list 列已有备份，restore 默认只出报告、apply=true 才动手（动手前自动存一份 pre-restore）。插件只记录不代装，恢复报告给出 dsh plugin add 命令。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'export | list | restore（默认 list）' },
+          file: { type: 'string', description: 'restore：备份文件（相对项目根或绝对路径）' },
+          includePlugins: { type: 'boolean', description: 'export：把 profile 的插件依赖与 bundle 清单一起记进备份' },
+          note: { type: 'string', description: 'export：一句备注，方便日后认领' },
+          apply: { type: 'boolean', description: 'restore：真的写盘（默认 false = 只报告）' },
+          mode: { type: 'string', description: 'restore：merge（默认，只写备份里的文件）| replace（备份里没有的也删掉）' },
+          root: { type: 'string' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const action = String(args.action ?? 'list')
+        if (action === 'export') {
+          const result = await createBackup(root, { includePlugins: args.includePlugins === true, note: args.note ?? '' })
+          return JSON.stringify(result, null, 2)
+        }
+        if (action === 'restore') {
+          if (!args.file) return JSON.stringify({ ok: false, reason: 'file is required for restore' })
+          const target = path.isAbsolute(args.file) ? args.file : path.join(root, args.file)
+          const mode = args.mode === 'replace' ? 'replace' : 'merge'
+          const result = args.apply === true ? await restoreBackup(root, target, { mode }) : await restoreReport(root, target, { mode })
+          return JSON.stringify({ ...result, applied: args.apply === true }, null, 2)
+        }
+        return JSON.stringify({ ok: true, root, backups: await listBackups(root) }, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_retry',
+      description: '大模型请求的自动重试（全局，落 ~/.dsh/powerdsh/retry.json）：status 看预算与计数；set 改 enabled / maxAttempts（0 = 无限次，受 maxTotalMs 封顶）/ initialDelayMs / maxDelayMs / backoffFactor / maxTotalMs 等；reset 清计数。死路（key 失效、订阅过期、欠费、401/403）永远不重试。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'status | set | reset（默认 status）' },
+          enabled: { type: 'boolean' },
+          maxAttempts: { type: 'number', description: '0 = 无限次' },
+          initialDelayMs: { type: 'number' },
+          maxDelayMs: { type: 'number' },
+          backoffFactor: { type: 'number' },
+          jitterRatio: { type: 'number' },
+          maxTotalMs: { type: 'number', description: '一场事故最多试多久（默认 2 小时）' },
+          respectRetryAfter: { type: 'boolean', description: '听 provider 的 Retry-After' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args) => {
+        const action = String(args.action ?? 'status')
+        if (action === 'set') {
+          const patch = {}
+          for (const key of ['enabled', 'maxAttempts', 'initialDelayMs', 'maxDelayMs', 'backoffFactor', 'jitterRatio', 'maxTotalMs', 'respectRetryAfter']) {
+            if (args[key] !== undefined && args[key] !== null) patch[key] = args[key]
+          }
+          const config = await writeRetryConfig(patch)
+          return JSON.stringify({ ok: true, config, debug: retryController.snapshot(), path: '~/.dsh/powerdsh/retry.json' }, null, 2)
+        }
+        if (action === 'reset') {
+          retryController.reset()
+          return JSON.stringify({ ok: true, debug: retryController.snapshot() }, null, 2)
+        }
+        return JSON.stringify({ ok: true, config: await readRetryConfig(), debug: retryController.snapshot() }, null, 2)
       },
     },
     {
@@ -4024,6 +4165,9 @@ export function wire(ctx, config = {}) {
       ),
     ),
   )
+
+  // 模型请求失败的兜底重试：永远先让内置重试跑完，只在它让出终态时接管。
+  ctx.effect(() => ctx.on('agent/request-error', (payload, next) => retryController.handle(payload, next)))
 
   // Per-agent project cache.
   ctx.on('agent/created', ({ agent }) => {

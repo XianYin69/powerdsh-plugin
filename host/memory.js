@@ -127,6 +127,7 @@ export async function writeNode(root, node, taskId) {
   const file = path.join(nodesDir(root), `${id}.md`)
   await writeText(file, body)
   const entry = { id, title, summary, tags, task: taskId, created, file: `.pdsh/nodes/${id}.md`, hash: sha1(body) }
+  if (node.stale) entry.stale = String(node.stale)
   await writeJson(path.join(indexDir(root), 'nodes', `${id}.json`), entry)
   return entry
 }
@@ -171,6 +172,8 @@ export async function buildIndex(root, { force = false } = {}) {
       tags: meta.tags ? meta.tags.split(',').map((t) => t.trim()).filter(Boolean) : [],
       task: meta.task ?? '',
       created: meta.created ?? '',
+      // 漂移标记也要进索引：检索降权靠它，不能只存在 markdown 里。
+      stale: meta.stale ?? '',
       file: `.pdsh/nodes/${name}`,
       hash,
     })
@@ -196,6 +199,9 @@ export async function buildIndex(root, { force = false } = {}) {
 }
 
 // ----------------------------------------------------------------- retrieval
+
+/** 漂移过的节点降权系数：还能召回，但不该压过体检通过的节点。 */
+const STALE_WEIGHT = 0.35
 
 function tokenize(text) {
   const s = String(text ?? '').toLowerCase()
@@ -235,7 +241,11 @@ export async function search(root, query, limit = 10) {
       const idf = Math.log(1 + (docs.length - df + 0.5) / (df + 0.5))
       score += (idf * raw * (k1 + 1)) / (raw + k1 * (1 - b + (b * doc.length) / avg))
     }
-    if (score > 0) scored.push({ ...doc.entry, score })
+    if (score > 0) {
+      // 正文引用漂移过的节点仍可召回，但排在后面（标记由 pdsh_memory_verify 写）。
+      const stale = Boolean(String(doc.entry.stale ?? '').trim())
+      scored.push({ ...doc.entry, score: stale ? score * STALE_WEIGHT : score, stale })
+    }
   }
   scored.sort((x, y) => y.score - x.score || String(y.created).localeCompare(String(x.created)))
   return scored.slice(0, Math.max(1, Math.min(limit, 50)))

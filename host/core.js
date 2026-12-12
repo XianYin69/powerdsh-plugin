@@ -400,7 +400,9 @@ export async function commitPathsToBranch(root, branch, paths, message) {
   try {
     const read = await run('git', ['read-tree', tip], { cwd: root, env })
     if (!read.ok) return { ok: false, reason: `read-tree: ${read.stderr.trim()}` }
-    const add = await run('git', ['add', '-A', '-f', '--', ...paths], { cwd: root, env })
+    // 备份不是记忆：`.pdsh/backups` 里的 gzip 快照不进记忆分支，否则每次快照都翻倍。
+    const excludes = paths.filter((item) => item === '.pdsh' || item.startsWith('.pdsh/')).map((item) => ':(exclude)' + item.replace(/\/$/, '') + '/backups')
+    const add = await run('git', ['add', '-A', '-f', '--', ...paths, ...excludes], { cwd: root, env })
     if (!add.ok) return { ok: false, reason: `add: ${add.stderr.trim()}` }
     const written = await run('git', ['write-tree'], { cwd: root, env })
     if (!written.ok) return { ok: false, reason: `write-tree: ${written.stderr.trim()}` }

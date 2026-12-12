@@ -730,6 +730,35 @@ window.__ModuleLoader__.load({
  'settings.costRecent': '最近几轮',
  'settings.costRecentLine': '平均 入 {in} / 出 {out} · 缓存命中 {hit} · 最贵一轮 出 {top}',
  'settings.costRecentNone': '还没有轮次流水（这一版跑起来后才有）',
+ 'settings.retryTitle': '大模型请求自动重试（全局，写 ~/.dsh/powerdsh/retry.json）',
+ 'settings.retryEnabled': '断连自动重试',
+ 'settings.retryEnabledHint': '只接管断连类故障：先让内置重试跑完，只有它让出终态且不是死路时才追加退避重试。',
+ 'settings.retryAttempts': '最多重试次数',
+ 'settings.retryAttemptsHint': '填 0 = 一直试到成功（由下面的单场上限封顶）；死路（key 失效、订阅过期、欠费、401/403）永远不重试。',
+ 'settings.retryInitial': '首次退避 (ms)',
+ 'settings.retryDelayHint': '指数退避：每次乘倍数并带抖动，封顶到下一行的最大值；provider 给了 Retry-After 就听它的。',
+ 'settings.retryMax': '最大退避 (ms)',
+ 'settings.retryBudget': '单场事故上限 (分钟)',
+ 'settings.retryBudgetHint': '无限次模式靠这个封顶，避免一直撞同一个端点；0 = 不封顶。',
+ 'settings.retryStats': '本进程计数',
+ 'settings.retryTakeovers': '次接管',
+ 'settings.retryDeadEnds': '次死路跳过',
+ 'settings.retryExhausted': '次次数用完',
+ 'settings.backupTitle': '备份与恢复（记忆 + 任务）',
+ 'settings.backupNow': '立即备份',
+ 'settings.backupExport': '导出',
+ 'settings.backupHint': '把 .pdsh 里的记忆与任务数据打成 gzip 快照，落在 .pdsh/backups/ 且不进 git；同时记录 DSH 插件清单。',
+ 'settings.backupCheck': '检查',
+ 'settings.backupRestore': '恢复',
+ 'settings.backupConfirm': '确认用这份快照覆盖当前的记忆与任务数据？写盘前会自动再存一份 pre-restore 备份。',
+ 'settings.backupDryRun': '恢复预检',
+ 'settings.backupWrite': '将写入',
+ 'settings.backupDelete': '将删除',
+ 'settings.backupRestored': '已恢复文件',
+ 'settings.backupDone': '备份完成',
+ 'settings.backupWorking': '正在备份…',
+ 'settings.backupEmpty': '还没有备份',
+ 'settings.backupNodes': '节点',
  'settings.dedupe': '去重读',
  'settings.dedupeLine': '命中 {hits} 次 · 省下约 {chars} 字符',
       'settings.qualityTaskOnlyHint': '没有活动任务（纯问答）就不跑，省下每轮十几秒；关掉则每轮都跑。',
@@ -926,6 +955,35 @@ window.__ModuleLoader__.load({
  'settings.costRecent': 'Recent turns',
  'settings.costRecentLine': 'avg in {in} / out {out} · cache hit {hit} · costliest turn out {top}',
  'settings.costRecentNone': 'No per-turn samples yet (available after this version runs)',
+ 'settings.retryTitle': 'Model request auto-retry (global, ~/.dsh/powerdsh/retry.json)',
+ 'settings.retryEnabled': 'Retry dropped connections',
+ 'settings.retryEnabledHint': 'Only takes over disconnect-class failures: the built-in retry runs first, and this escalates only once that chain gives up on something that is not a dead end.',
+ 'settings.retryAttempts': 'Max retries',
+ 'settings.retryAttemptsHint': '0 = keep trying until success (bounded by the incident budget below); dead ends (bad key, expired subscription, no balance, 401/403) are never retried.',
+ 'settings.retryInitial': 'First backoff (ms)',
+ 'settings.retryDelayHint': 'Exponential with jitter, capped by the next row; a provider Retry-After wins over the window.',
+ 'settings.retryMax': 'Max backoff (ms)',
+ 'settings.retryBudget': 'Incident budget (minutes)',
+ 'settings.retryBudgetHint': 'Caps infinite mode so one dead endpoint is not hammered forever; 0 = no cap.',
+ 'settings.retryStats': 'This process',
+ 'settings.retryTakeovers': 'takeovers',
+ 'settings.retryDeadEnds': 'dead ends',
+ 'settings.retryExhausted': 'budget spent',
+ 'settings.backupTitle': 'Backup & restore (memory + tasks)',
+ 'settings.backupNow': 'Back up now',
+ 'settings.backupExport': 'Export',
+ 'settings.backupHint': 'Packs memory and task data under .pdsh into a gzip snapshot in .pdsh/backups/ (never committed); the DSH plugin inventory is recorded too.',
+ 'settings.backupCheck': 'Check',
+ 'settings.backupRestore': 'Restore',
+ 'settings.backupConfirm': 'Overwrite the current memory and task data with this snapshot? A pre-restore backup is written first.',
+ 'settings.backupDryRun': 'Restore dry run',
+ 'settings.backupWrite': 'would write',
+ 'settings.backupDelete': 'would delete',
+ 'settings.backupRestored': 'Files restored',
+ 'settings.backupDone': 'Backup written',
+ 'settings.backupWorking': 'Backing up…',
+ 'settings.backupEmpty': 'No backups yet',
+ 'settings.backupNodes': 'nodes',
  'settings.dedupe': 'Repeat reads',
  'settings.dedupeLine': '{hits} hits · about {chars} chars saved',
       'settings.qualityTaskOnlyHint': 'Skip when there is no active task (plain Q&A), saving the seconds per turn; turn off to run every turn.',
@@ -2499,8 +2557,19 @@ window.__ModuleLoader__.load({
           var doctorBusy = doctorBusyState[0]
           var setDoctorBusy = doctorBusyState[1]
 
+          var backupsState = React.useState([])
+          var backups = backupsState[0]
+          var setBackups = backupsState[1]
+
           var load = React.useCallback(function () {
-            apiGet('state').then(setData)
+            apiGet('state').then(function (payload) {
+              setData(payload)
+              var activeRoot = payload && payload.status && payload.status.root
+              if (!activeRoot) return
+              apiGet('backup.list', { root: activeRoot }).then(function (list) {
+                if (list && list.ok) setBackups(list.backups || [])
+              }, function () {})
+            })
           }, [])
           React.useEffect(function () {
             load()
@@ -2512,6 +2581,8 @@ window.__ModuleLoader__.load({
           var root = status.root
           var stats = data && data.stats
   var cost = data && data.cost
+          var retryInfo = (data && data.retry) || {}
+          var retryCfg = retryInfo.config || {}
 
           function runDoctorSelfCheck() {
             if (!root || doctorBusy) return
@@ -2542,6 +2613,61 @@ window.__ModuleLoader__.load({
                 }
                 // A dead project root used to look like "the switch does nothing".
                 setNotice(t('settings.saveFailed') + ': ' + ((result && (result.error || result.reason)) || '?'))
+              })
+              .catch(function (error) {
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
+          }
+          // 重试配置是全局的（~/.dsh/powerdsh/retry.json），不走 config.save。
+          function saveRetry(patch) {
+            apiPost('retry.save', patch)
+              .then(function (result) {
+                if (result && result.ok === true) {
+                  setNotice('')
+                  load()
+                  return
+                }
+                setNotice(t('settings.saveFailed') + ': ' + ((result && (result.error || result.reason)) || '?'))
+              })
+              .catch(function (error) {
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
+          }
+
+          function exportBackupNow() {
+            if (!root) {
+              setNotice(t('settings.noRoot'))
+              return
+            }
+            setNotice(t('settings.backupWorking'))
+            apiPost('backup.export', { root: root, includePlugins: true })
+              .then(function (result) {
+                if (!result || result.ok !== true) {
+                  setNotice(t('settings.saveFailed') + ': ' + ((result && (result.error || result.reason)) || '?'))
+                  return
+                }
+                setNotice(t('settings.backupDone') + ': ' + result.relative)
+                load()
+              })
+              .catch(function (error) {
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
+          }
+
+          function restoreFromBackup(file, apply) {
+            if (!root || !file) return
+            apiPost('backup.restore', { root: root, file: file, mode: 'merge', apply: Boolean(apply) })
+              .then(function (report) {
+                if (!report || report.ok !== true) {
+                  setNotice(t('settings.saveFailed') + ': ' + ((report && (report.error || report.reason)) || '?'))
+                  return
+                }
+                if (!apply) {
+                  setNotice(t('settings.backupDryRun') + ' · ' + t('settings.backupWrite') + ' ' + (report.writeCount || 0) + ' · ' + t('settings.backupDelete') + ' ' + (report.deleteCount || 0))
+                  return
+                }
+                setNotice(t('settings.backupRestored') + ': ' + (report.restored || 0))
+                load()
               })
               .catch(function (error) {
                 setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
@@ -2735,6 +2861,48 @@ window.__ModuleLoader__.load({
                   row(t('settings.auxModel'), input(String(config.auxModel || ''), function (value) {
                     saveConfig({ auxModel: String(value || '').trim() })
                   }, { width: 160 }), t('settings.auxHint')),
+                  h('div', { style: { marginTop: 14, paddingTop: 10, borderTop: '1px solid ' + C.line, fontSize: 11, color: C.sub } }, t('settings.retryTitle')),
+                  row(t('settings.retryEnabled'), toggle(retryCfg.enabled !== false, function (value) {
+                    saveRetry({ enabled: value })
+                  }), t('settings.retryEnabledHint')),
+                  row(t('settings.retryAttempts'), input(String(retryCfg.maxAttempts === undefined ? 3 : retryCfg.maxAttempts), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 0) saveRetry({ maxAttempts: parsed })
+                  }, { width: 80 }), t('settings.retryAttemptsHint')),
+                  row(t('settings.retryInitial'), input(String(retryCfg.initialDelayMs === undefined ? 3000 : retryCfg.initialDelayMs), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 0) saveRetry({ initialDelayMs: parsed })
+                  }, { width: 90 }), t('settings.retryDelayHint')),
+                  row(t('settings.retryMax'), input(String(retryCfg.maxDelayMs === undefined ? 60000 : retryCfg.maxDelayMs), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 0) saveRetry({ maxDelayMs: parsed })
+                  }, { width: 90 })),
+                  row(t('settings.retryBudget'), input(String(Math.round((retryCfg.maxTotalMs === undefined ? 7200000 : retryCfg.maxTotalMs) / 60000)), function (value) {
+                    var minutes = Number(value)
+                    if (Number.isFinite(minutes) && minutes >= 0) saveRetry({ maxTotalMs: Math.round(minutes * 60000) })
+                  }, { width: 80 }), t('settings.retryBudgetHint')),
+                  row(
+                    t('settings.retryStats'),
+                    h('span', { style: { fontSize: 11, color: C.sub } },
+                      (retryInfo.takeovers || 0) + ' ' + t('settings.retryTakeovers') + ' · ' +
+                      (retryInfo.deadEnds || 0) + ' ' + t('settings.retryDeadEnds') + ' · ' +
+                      (retryInfo.exhausted || 0) + ' ' + t('settings.retryExhausted')),
+                  ),
+                  h('div', { style: { marginTop: 14, paddingTop: 10, borderTop: '1px solid ' + C.line, fontSize: 11, color: C.sub } }, t('settings.backupTitle')),
+                  row(t('settings.backupNow'), button(t('settings.backupExport'), exportBackupNow), t('settings.backupHint')),
+                  backups.length
+                    ? h('div', null, backups.slice(0, 5).map(function (item) {
+                        return row(
+                          item.createdAt ? new Date(item.createdAt).toLocaleString() : item.relative,
+                          h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                            button(t('settings.backupCheck'), function () { restoreFromBackup(item.file, false) }),
+                            button(t('settings.backupRestore'), function () {
+                              if (window.confirm(t('settings.backupConfirm'))) restoreFromBackup(item.file, true)
+                            }, { danger: true })),
+                          (item.counts ? (item.counts.nodes || 0) + ' ' + t('settings.backupNodes') + ' · ' : '') + Math.max(1, Math.round((item.bytes || 0) / 1024)) + 'KB',
+                        )
+                      }))
+                    : row(t('settings.backupEmpty'), null, null),
                 )
               : null,
             notice ? h('div', { style: { fontSize: 12, color: C.sub, marginTop: 10 } }, notice) : null,

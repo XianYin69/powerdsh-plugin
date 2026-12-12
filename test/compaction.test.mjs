@@ -6,11 +6,41 @@
 import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange, rangeText } from '../host/compaction.js'
+import { checkpointNode, eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange, rangeText } from '../host/compaction.js'
 import { distillTargetOf } from '../host/surface.js'
 import { cleanupAll } from './helpers.mjs'
 
 after(cleanupAll)
+
+describe('checkpointNode（压缩后落一条记忆节点）', () => {
+  const now = new Date('2026-12-12T05:00:00.000Z')
+  const result = { summaryKind: 'mechanical', shadowedSeqs: [1, 2, 3], shadowedTokenCount: 4200 }
+
+  test('id is date-prefixed and tagged, so retrieval can find it', () => {
+    const node = checkpointNode({ taskId: 'task-007', result, summary: '机械摘要：改了 a.js', now })
+    assert.equal(node.id, '2026-12-12-压缩检查点-task-007')
+    assert.equal(node.title, '压缩检查点 task-007')
+    assert.deepEqual(node.tags, ['压缩检查点'])
+    assert.match(node.summary, /折叠 3 条事件（约 4200 tokens）/)
+    assert.match(node.body, /机械摘要：改了 a\.js/)
+  })
+
+  test('the same task on the same day maps to the same id (re-compaction overwrites)', () => {
+    const first = checkpointNode({ taskId: 'task-007', result, summary: 'x', now })
+    const second = checkpointNode({ taskId: 'task-007', result, summary: 'y', now: new Date('2026-12-12T09:30:00.000Z') })
+    assert.equal(first.id, second.id, 'same day + same task = same node')
+    const otherTask = checkpointNode({ taskId: 'task-008', result, now })
+    const otherDay = checkpointNode({ taskId: 'task-007', result, now: new Date('2026-12-13T00:00:00.000Z') })
+    assert.notEqual(first.id, otherTask.id)
+    assert.notEqual(first.id, otherDay.id)
+  })
+
+  test('without a captured summary the node says so instead of pretending', () => {
+    const node = checkpointNode({ taskId: 'ad-hoc', result: { summaryKind: 'llm' }, now })
+    assert.match(node.summary, /0 条事件/)
+    assert.match(node.body, /没有捕获到摘要文本/)
+  })
+})
 
 const assistantWithTools = (n) => ({
   type: 'assistant/message',

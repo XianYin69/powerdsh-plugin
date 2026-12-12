@@ -86,7 +86,7 @@ import {
 } from './memory.js'
 import { readRegistry } from './core.js'
 import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
-import { eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange } from './compaction.js'
+import { checkpointNode, eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange } from './compaction.js'
 import {
   COMPUTER_PLUGIN,
   COMPUTER_REPO,
@@ -3235,20 +3235,9 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
           try {
             const snapshot = await loadState(root)
             const checkpointTask = snapshot?.activeTask?.id ?? 'ad-hoc'
-            const stamp = nowIso()
-            const id = `${stamp.slice(0, 10)}-压缩检查点-${checkpointTask}`
-            await writeNode(
-              root,
-              {
-                id,
-                title: `压缩检查点 ${checkpointTask}`,
-                summary: `折叠 ${result.shadowedSeqs?.length ?? 0} 条事件（约 ${result.shadowedTokenCount ?? 0} tokens），摘要方式 ${result.summaryKind}`,
-                tags: ['压缩检查点'],
-                body: lastSummary ? `摘要方式：${result.summaryKind}\n\n${lastSummary}` : '（这次没有捕获到摘要文本）',
-              },
-              checkpointTask,
-            )
-            compactDebug.checkpoint = id
+            const node = checkpointNode({ taskId: checkpointTask, result, summary: lastSummary, now: new Date() })
+            await writeNode(root, node, checkpointTask)
+            compactDebug.checkpoint = node.id
           } catch (error) {
             compactDebug.checkpointError = String(error?.message ?? error)
           }

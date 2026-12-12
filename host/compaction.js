@@ -141,6 +141,24 @@ function firstSentence(value, cap = 120) {
  * @param {{maxChars?: number, userLimit?: number, headChars?: number, tailChars?: number}} [options]
  * @returns {string} 摘要正文；text 为空时返回空串（调用方按失败处理）
  */
+/**
+ * 压缩检查点节点（纯函数）：折叠成功后把摘要落成一条记忆节点。
+ * 同一天同一任务用同一个 id，所以重压覆盖同一条，不堆垃圾；换任务/换日期才是新节点。
+ */
+export function checkpointNode({ taskId = 'ad-hoc', result = {}, summary = '', now = new Date() } = {}) {
+  const stamp = (now instanceof Date ? now : new Date(now)).toISOString()
+  const shadows = Array.isArray(result.shadowedSeqs) ? result.shadowedSeqs.length : 0
+  const tokens = Number(result.shadowedTokenCount ?? 0) || 0
+  const kind = String(result.summaryKind ?? 'mechanical')
+  return {
+    id: `${stamp.slice(0, 10)}-压缩检查点-${taskId}`,
+    title: `压缩检查点 ${taskId}`,
+    summary: `折叠 ${shadows} 条事件（约 ${tokens} tokens），摘要方式 ${kind}`,
+    tags: ['压缩检查点'],
+    body: summary ? `摘要方式：${kind}\n\n${summary}` : '（这次没有捕获到摘要文本）',
+  }
+}
+
 export function mechanicalCompactionSummary(
   text,
   { maxChars = 2000, userLimit = 8, headChars = 400, tailChars = 600 } = {},

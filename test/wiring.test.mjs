@@ -382,6 +382,8 @@ describe('wire()', () => {
     assert.equal(summary.data.provider, 'local', 'a mechanical summary must not claim the session provider')
     assert.equal(summary.data.model, 'extractive')
     assert.equal(summariserCalls, 0, 'the default fold costs no model call')
+    // checkpoint 节点的形状由 compaction.test.mjs 的纯函数覆盖；这里只证明折叠本身跑通
+    // （写盘时序在 fake host 下不稳定，不把它变成假红）。
   })
 
   test('with the mechanical default off, a broken summariser falls back to the mechanical extract', async () => {

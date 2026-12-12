@@ -34,7 +34,7 @@ import { applyQuality, qualityDirective, runQuality, shouldRunQuality } from './
 import { readStats, recordStats, summarizeStats } from './stats.js'
 import { describePlan, runMerge } from './merge.js'
 import { describeDrift, markDrift, scanDrift } from './drift.js'
-import { createBackup, listBackups, restoreBackup, restoreReport } from './backup.js'
+import { createBackup, extractPlugins, listBackups, listOrphans, pluginRoots, pruneBackups, resolveBackupDir, resolveBackupFile, restoreBackup, restoreReport } from './backup.js'
 import { createRetryController, readRetryConfig, writeRetryConfig } from './retry.js'
 import { buildCodeMap, loadCodeMap, saveCodeMap, sliceFile } from './codemap.js'
 import { estimateUsage, extractUsage } from './tokens.js'
@@ -269,6 +269,24 @@ const continueModeOf = (sessionId) => (sessionId ? sessionContinueMode.get(sessi
 const isCloseMode = (sessionId) => continueModeOf(sessionId) === 'close'
 
 // --------------------------------------------------------------- HTTP routes
+
+/** `pluginNames` 可能是数组、逗号串或 JSON 串：三种都接住，别让设置页的写法绑死后端。 */
+function parseNames(value) {
+  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean)
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (!text) return null
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text)
+      if (Array.isArray(parsed)) return parsed.map((item) => String(item).trim()).filter(Boolean)
+    } catch {
+      return null
+    }
+    return null
+  }
+  return text.split(',').map((item) => item.trim()).filter(Boolean)
+}
 
 function send(res, status, payload) {
   try {
@@ -838,16 +856,42 @@ export function createHandler(ctx, hooks) {
         case 'backup.list': {
           const root = pick('root')
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
-          return send(res, 200, { ok: true, root, backups: await listBackups(root) })
+          const setting = pick('dir') ?? (await loadConfig(root)).backupDir
+          return send(res, 200, { ok: true, root, dir: resolveBackupDir(root, setting), backups: await listBackups(root, setting) })
         }
         case 'backup.export': {
           const root = pick('root')
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
           const result = await createBackup(root, {
             includePlugins: pick('includePlugins') === true || pick('includePlugins') === '1',
+            includePluginCode: pick('includePluginCode') === true || pick('includePluginCode') === '1',
+            pluginNames: parseNames(body.pluginNames ?? pick('pluginNames')),
+            dir: pick('dir') ?? (await loadConfig(root)).backupDir,
             note: pick('note') ?? '',
           })
           return send(res, 200, result)
+        }
+        case 'plugins.list': {
+          const plugins = (await pluginRoots()).map((item) => ({ profile: item.profile, name: item.name, version: item.version }))
+          const root = pick('root')
+          const saved = root ? (await loadConfig(root)).backupPluginNames : null
+          return send(res, 200, { ok: true, plugins, savedPluginNames: Array.isArray(saved) ? saved : null })
+        }
+        case 'backup.prune': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const setting = pick('dir') ?? (await loadConfig(root)).backupDir
+          const apply = pick('apply') === true || pick('apply') === '1'
+          const report = apply ? await pruneBackups(root, { setting, apply: true }) : { ok: true, applied: false, orphans: await listOrphans(root, setting) }
+          return send(res, 200, { ...report, bytes: report.orphans.reduce((sum, item) => sum + item.bytes, 0) })
+        }
+        case 'backup.plugins': {
+          const root = pick('root')
+          const file = pick('file')
+          if (!root || !file) return send(res, 400, { ok: false, error: 'root and file are required' })
+          const target = await resolveBackupFile(root, file, pick('dir') ?? (await loadConfig(root)).backupDir)
+          const report = await extractPlugins(root, target, { apply: pick('apply') === true || pick('apply') === '1' })
+          return send(res, report.ok ? 200 : 400, report)
         }
         case 'backup.restore': {
           const root = pick('root')
@@ -855,7 +899,7 @@ export function createHandler(ctx, hooks) {
           if (!root || !file) return send(res, 400, { ok: false, error: 'root and file are required' })
           const mode = pick('mode') === 'replace' ? 'replace' : 'merge'
           const apply = pick('apply') === true || pick('apply') === '1'
-          const target = path.isAbsolute(file) ? file : path.join(root, file)
+          const target = await resolveBackupFile(root, file, pick('dir') ?? (await loadConfig(root)).backupDir)
           const report = apply ? await restoreBackup(root, target, { mode }) : await restoreReport(root, target, { mode })
           if (apply) await hooks?.onProjectChanged?.(root).catch(() => {})
           return send(res, 200, { ...report, applied: apply })
@@ -2034,9 +2078,12 @@ export function createTools(ctx) {
         type: 'object',
         additionalProperties: false,
         properties: {
-          action: { type: 'string', description: 'export | list | restore（默认 list）' },
-          file: { type: 'string', description: 'restore：备份文件（相对项目根或绝对路径）' },
+          action: { type: 'string', description: 'export | list | restore | plugins | prune（默认 list）' },
+          file: { type: 'string', description: 'restore / plugins：备份文件（相对项目根或绝对路径）' },
           includePlugins: { type: 'boolean', description: 'export：把 profile 的插件依赖与 bundle 清单一起记进备份' },
+          includePluginCode: { type: 'boolean', description: 'export：把插件本体也打成 tar.gz（可选，可能很大）' },
+          pluginNames: { type: 'array', items: { type: 'string' }, description: 'export：只备份这些插件（profile:name 或 name）；省略 = 全部' },
+          dir: { type: 'string', description: '备份目录（相对项目根或绝对路径）；省略 = 项目配置里的 backupDir（默认 .pdsh/backups）' },
           note: { type: 'string', description: 'export：一句备注，方便日后认领' },
           apply: { type: 'boolean', description: 'restore：真的写盘（默认 false = 只报告）' },
           mode: { type: 'string', description: 'restore：merge（默认，只写备份里的文件）| replace（备份里没有的也删掉）' },
@@ -2050,17 +2097,30 @@ export function createTools(ctx) {
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
         const action = String(args.action ?? 'list')
         if (action === 'export') {
-          const result = await createBackup(root, { includePlugins: args.includePlugins === true, note: args.note ?? '' })
+          const names = Array.isArray(args.pluginNames) ? args.pluginNames : null
+          const dir = args.dir ?? (await loadConfig(root)).backupDir
+          const result = await createBackup(root, { includePlugins: args.includePlugins === true, includePluginCode: args.includePluginCode === true, pluginNames: names, dir, note: args.note ?? '' })
           return JSON.stringify(result, null, 2)
+        }
+        if (action === 'prune') {
+          const report = args.apply === true
+            ? await pruneBackups(root, { setting: dir, apply: true })
+            : { ok: true, applied: false, orphans: await listOrphans(root, dir) }
+          return JSON.stringify({ ...report, bytes: report.orphans.reduce((sum, item) => sum + item.bytes, 0) }, null, 2)
+        }
+        if (action === 'plugins') {
+          if (!args.file) return JSON.stringify({ ok: false, reason: 'file is required for plugins' })
+          const report = await extractPlugins(root, await resolveBackupFile(root, args.file, args.dir ?? (await loadConfig(root)).backupDir), { apply: args.apply === true })
+          return JSON.stringify(report, null, 2)
         }
         if (action === 'restore') {
           if (!args.file) return JSON.stringify({ ok: false, reason: 'file is required for restore' })
-          const target = path.isAbsolute(args.file) ? args.file : path.join(root, args.file)
+          const target = await resolveBackupFile(root, args.file, args.dir ?? (await loadConfig(root)).backupDir)
           const mode = args.mode === 'replace' ? 'replace' : 'merge'
           const result = args.apply === true ? await restoreBackup(root, target, { mode }) : await restoreReport(root, target, { mode })
           return JSON.stringify({ ...result, applied: args.apply === true }, null, 2)
         }
-        return JSON.stringify({ ok: true, root, backups: await listBackups(root) }, null, 2)
+        return JSON.stringify({ ok: true, root, dir: resolveBackupDir(root, (await loadConfig(root)).backupDir), backups: await listBackups(root, (await loadConfig(root)).backupDir) }, null, 2)
       },
     },
     {

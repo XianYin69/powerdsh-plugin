@@ -16,6 +16,10 @@ export const PDSH_DIR = '.pdsh'
 export const MEMORY_BRANCH = 'PowerDSH'
 export const DEFAULT_CONFIG = {
   enabled: true,
+  /** 备份落点：相对项目根或绝对路径；默认 .pdsh/backups（不进 git）。 */
+  backupDir: '.pdsh/backups',
+  /** 上次在设置页勾选的插件（profile:name），下次打开面板沿用。 */
+  backupPluginNames: [],
   injectEnabled: true,
   injectTokenCap: 2400,
   // 注入极致压缩：目录只留 id + 标题 + 截断摘要，前言压成两行。

@@ -747,6 +747,22 @@ window.__ModuleLoader__.load({
  'settings.backupTitle': '备份与恢复（记忆 + 任务）',
  'settings.backupNow': '立即备份',
  'settings.backupExport': '导出',
+ 'settings.backupExportWithPlugins': '导出（含插件本体）',
+ 'settings.backupPlugins': '要备份的插件',
+ 'settings.backupDir': '备份存放文件夹',
+ 'settings.backupDirHint': '相对项目根或绝对路径都行（例如 D:/backups/pdsh）；默认 .pdsh/backups，落在 .pdsh 里时不会进 git，也不会被打进快照自身。',
+ 'settings.backupPluginsHint': '勾选才进归档：没勾的插件不进 tar.gz，只留在清单里（恢复时仍会提示按版本装回）。',
+ 'settings.backupPickPlugin': '先勾选至少一个插件再导出本体',
+ 'settings.backupPickAll': '全选',
+ 'settings.backupPrune': '清理旧格式残留',
+ 'settings.backupPruneScan': '扫一下',
+ 'settings.backupPruneApply': '删除',
+ 'settings.backupPruneConfirm': '删除这些旧版插件附属包与坏包？新格式单包里没有它们，删掉不影响恢复。',
+ 'settings.backupPruneHint': '旧版分体的 pdsh-plugins-*.tar.gz 与读不出来的坏包只占地方；先扫再决定删。',
+ 'settings.backupPruneDone': '已删除文件',
+ 'settings.backupPickNone': '全不选',
+ 'settings.backupPluginCount': '含插件',
+ 'settings.backupPluginsShort': '个插件',
  'settings.backupHint': '把 .pdsh 里的记忆与任务数据打成 gzip 快照，落在 .pdsh/backups/ 且不进 git；同时记录 DSH 插件清单。',
  'settings.backupCheck': '检查',
  'settings.backupRestore': '恢复',
@@ -972,6 +988,22 @@ window.__ModuleLoader__.load({
  'settings.backupTitle': 'Backup & restore (memory + tasks)',
  'settings.backupNow': 'Back up now',
  'settings.backupExport': 'Export',
+ 'settings.backupExportWithPlugins': 'Export (+ plugin code)',
+ 'settings.backupPlugins': 'Plugins to back up',
+ 'settings.backupDir': 'Backup folder',
+ 'settings.backupDirHint': 'Project-relative or absolute (e.g. D:/backups/pdsh); defaults to .pdsh/backups — kept out of git and never packed into its own snapshot.',
+ 'settings.backupPluginsHint': 'Only checked plugins are packed into the tar.gz; the rest stay in the inventory (restore still lists them by version).',
+ 'settings.backupPickPlugin': 'Pick at least one plugin before exporting code',
+ 'settings.backupPickAll': 'Select all',
+ 'settings.backupPrune': 'Clean legacy leftovers',
+ 'settings.backupPruneScan': 'Scan',
+ 'settings.backupPruneApply': 'Delete',
+ 'settings.backupPruneConfirm': 'Delete the old split plugin archives and unreadable files? The new single-pack format does not need them.',
+ 'settings.backupPruneHint': 'Old pdsh-plugins-*.tar.gz sidecars and broken files only take space; scan first, then decide.',
+ 'settings.backupPruneDone': 'Files deleted',
+ 'settings.backupPickNone': 'Clear all',
+ 'settings.backupPluginCount': 'with plugins',
+ 'settings.backupPluginsShort': 'plugins',
  'settings.backupHint': 'Packs memory and task data under .pdsh into a gzip snapshot in .pdsh/backups/ (never committed); the DSH plugin inventory is recorded too.',
  'settings.backupCheck': 'Check',
  'settings.backupRestore': 'Restore',
@@ -2560,6 +2592,12 @@ window.__ModuleLoader__.load({
           var backupsState = React.useState([])
           var backups = backupsState[0]
           var setBackups = backupsState[1]
+          var pluginState = React.useState([])
+          var pluginList = pluginState[0]
+          var setPluginList = pluginState[1]
+          var pickedState = React.useState({})
+          var picked = pickedState[0]
+          var setPicked = pickedState[1]
 
           var load = React.useCallback(function () {
             apiGet('state').then(function (payload) {
@@ -2568,6 +2606,23 @@ window.__ModuleLoader__.load({
               if (!activeRoot) return
               apiGet('backup.list', { root: activeRoot }).then(function (list) {
                 if (list && list.ok) setBackups(list.backups || [])
+              }, function () {})
+              apiGet('plugins.list', { root: activeRoot }).then(function (payload) {
+                var list = (payload && payload.plugins) || []
+                var saved = payload && payload.savedPluginNames
+                setPluginList(list)
+                setPicked(function (prev) {
+                  var next = Object.assign({}, prev)
+                  list.forEach(function (item) {
+                    var key = item.profile + ':' + item.name
+                    if (next[key] !== undefined) return
+                    // 有保存过的选择就沿用，没有才默认全选。
+                    next[key] = Array.isArray(saved)
+                      ? saved.indexOf(key) >= 0 || saved.indexOf(item.name) >= 0
+                      : true
+                  })
+                  return next
+                })
               }, function () {})
             })
           }, [])
@@ -2634,19 +2689,58 @@ window.__ModuleLoader__.load({
               })
           }
 
-          function exportBackupNow() {
+          // 勾选状态要能跨刷新/重启：直接写项目配置，不走 saveConfig（那会整页重载）。
+          function persistPicked(map) {
+            if (!root) return
+            var names = Object.keys(map).filter(function (key) { return map[key] })
+            apiPost('config.save', { root: root, backupPluginNames: names }).catch(function () {})
+          }
+
+          function pruneOrphans(apply) {
+            if (!root) return
+            apiPost('backup.prune', { root: root, apply: Boolean(apply) })
+              .then(function (report) {
+                if (!report || report.ok !== true) {
+                  setNotice(t('settings.saveFailed') + ': ' + ((report && (report.error || report.reason)) || '?'))
+                  return
+                }
+                var mb = Math.round(((report.bytes || 0) / 1048576) * 10) / 10
+                if (!apply) {
+                  setNotice(t('settings.backupPruneScan') + ': ' + ((report.orphans || []).length) + ' · ' + mb + 'MB')
+                  return
+                }
+                setNotice(t('settings.backupPruneDone') + ': ' + (report.removed || 0) + ' · ' + mb + 'MB')
+                load()
+              })
+              .catch(function (error) {
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
+          }
+
+          function exportBackupNow(withPluginCode) {
             if (!root) {
               setNotice(t('settings.noRoot'))
               return
             }
+            var selectedNames = Object.keys(picked).filter(function (key) { return picked[key] })
+            if (withPluginCode && !selectedNames.length) {
+              setNotice(t('settings.backupPickPlugin'))
+              return
+            }
             setNotice(t('settings.backupWorking'))
-            apiPost('backup.export', { root: root, includePlugins: true })
+            apiPost('backup.export', {
+              root: root,
+              includePlugins: true,
+              includePluginCode: Boolean(withPluginCode),
+              pluginNames: withPluginCode ? selectedNames : undefined,
+            })
               .then(function (result) {
                 if (!result || result.ok !== true) {
                   setNotice(t('settings.saveFailed') + ': ' + ((result && (result.error || result.reason)) || '?'))
                   return
                 }
-                setNotice(t('settings.backupDone') + ': ' + result.relative)
+                var codeCount = (result.pluginCode || []).length
+                setNotice(t('settings.backupDone') + ': ' + result.relative + (codeCount ? ' · ' + t('settings.backupPluginCount') + ' ' + codeCount : ''))
                 load()
               })
               .catch(function (error) {
@@ -2889,7 +2983,55 @@ window.__ModuleLoader__.load({
                       (retryInfo.exhausted || 0) + ' ' + t('settings.retryExhausted')),
                   ),
                   h('div', { style: { marginTop: 14, paddingTop: 10, borderTop: '1px solid ' + C.line, fontSize: 11, color: C.sub } }, t('settings.backupTitle')),
-                  row(t('settings.backupNow'), button(t('settings.backupExport'), exportBackupNow), t('settings.backupHint')),
+                  row(t('settings.backupDir'), input(String(config.backupDir || '.pdsh/backups'), function (value) {
+                    saveConfig({ backupDir: String(value || '').trim() || '.pdsh/backups' })
+                  }, { width: 260, placeholder: '.pdsh/backups 或 D:/backups/pdsh' }), t('settings.backupDirHint')),
+                  row(t('settings.backupNow'), h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    button(t('settings.backupExport'), function () { exportBackupNow(false) }),
+                    button(t('settings.backupExportWithPlugins'), function () { exportBackupNow(true) })), t('settings.backupHint')),
+                  row(t('settings.backupPrune'), h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    button(t('settings.backupPruneScan'), function () { pruneOrphans(false) }),
+                    button(t('settings.backupPruneApply'), function () {
+                      if (window.confirm(t('settings.backupPruneConfirm'))) pruneOrphans(true)
+                    }, { danger: true })), t('settings.backupPruneHint')),
+                  pluginList.length
+                    ? row(
+                        t('settings.backupPlugins'),
+                        h('div', { style: { maxHeight: 170, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 3, minWidth: 280 } },
+                          h('div', { style: { display: 'flex', gap: 6, marginBottom: 2 } },
+                            button(t('settings.backupPickAll'), function () {
+                              var next = {}
+                              pluginList.forEach(function (item) { next[item.profile + ':' + item.name] = true })
+                              setPicked(next)
+                              persistPicked(next)
+                            }),
+                            button(t('settings.backupPickNone'), function () {
+                              var next = {}
+                              pluginList.forEach(function (item) { next[item.profile + ':' + item.name] = false })
+                              setPicked(next)
+                              persistPicked(next)
+                            })),
+                          pluginList.map(function (item) {
+                            var key = item.profile + ':' + item.name
+                            return h('label', { key: key, style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 11, color: C.text } },
+                              h('input', {
+                                type: 'checkbox',
+                                checked: picked[key] !== false,
+                                onChange: function (event) {
+                                  var value = event.target.checked
+                                  setPicked(function (prev) {
+                                    var next = Object.assign({}, prev)
+                                    next[key] = value
+                                    persistPicked(next)
+                                    return next
+                                  })
+                                },
+                              }),
+                              item.name + '@' + item.version)
+                          })),
+                        t('settings.backupPluginsHint'),
+                      )
+                    : null,
                   backups.length
                     ? h('div', null, backups.slice(0, 5).map(function (item) {
                         return row(
@@ -2899,7 +3041,7 @@ window.__ModuleLoader__.load({
                             button(t('settings.backupRestore'), function () {
                               if (window.confirm(t('settings.backupConfirm'))) restoreFromBackup(item.file, true)
                             }, { danger: true })),
-                          (item.counts ? (item.counts.nodes || 0) + ' ' + t('settings.backupNodes') + ' · ' : '') + Math.max(1, Math.round((item.bytes || 0) / 1024)) + 'KB',
+                          (item.counts ? (item.counts.nodes || 0) + ' ' + t('settings.backupNodes') + ' · ' : '') + Math.max(1, Math.round((item.bytes || 0) / 1024)) + 'KB' + (item.pluginCode ? ' · +' + item.pluginCode + ' ' + t('settings.backupPluginsShort') : ''),
                         )
                       }))
                     : row(t('settings.backupEmpty'), null, null),

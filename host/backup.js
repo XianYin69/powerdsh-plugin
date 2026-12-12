@@ -1,41 +1,66 @@
 /**
- * 备份与恢复：把 .pdsh 里的记忆与任务数据打成一个 gzip 的 JSON，恢复前先出报告。
+ * 备份与恢复：把「记忆 + 任务数据 + 可选插件本体」打成**一个** tar.gz 包。
  *
- * 口径（故意的）：
- *   - 备份是「文本快照」：.pdsh 下除 backups/downloads/pages 之外的文件原样收进去，
- *     索引这类可重建的东西也在，但恢复后仍会重建一次。
- *   - 恢复默认只出报告（dry-run），apply 之前自动再存一份 pre-restore 备份。
- *   - 插件清单只记录、不替你装：恢复时给出一条条 `dsh plugin add` 命令，你自己决定执行。
+ * 为什么是包而不是 JSON：插件本体是代码与资源，塞不进 JSON 索引；用户要的是能整包
+ * 带走的完整备份，所以统一成 `pdsh-pack/2`：
+ *
+ *   manifest.json            —— 时间、计数、插件清单（人可读）
+ *   pdsh/...                 —— .pdsh 的文本快照（记忆节点、任务、会议、工单、配置）
+ *   plugins/<profile>/<name> —— 勾选的插件本体（可选，整目录）
+ *
+ * 旧版 `pdsh-backup/1`（单个 .json.gz）仍然能读、能恢复，只是不再新生成。
+ * 恢复默认只出报告，apply 前自动再存一份 pre-restore 包；插件只解到暂存目录，
+ * 绝不直接覆盖 node_modules。
  */
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { promisify } from 'node:util'
 
-import { dshHome, nowIso, pdshDir, readJson, writeJson } from './core.js'
+import { dshHome, nowIso, pdshDir, readJson, run, writeJson } from './core.js'
 
-const gzip = promisify(zlib.gzip)
 const gunzip = promisify(zlib.gunzip)
 
-export const BACKUP_FORMAT = 'pdsh-backup/1'
+export const PACK_FORMAT = 'pdsh-pack/2'
+export const LEGACY_FORMAT = 'pdsh-backup/1'
 export const BACKUP_DIR = 'backups'
-/** 不进备份的子目录：备份自己，以及随手可再取的缓存。 */
+export const DEFAULT_BACKUP_SETTING = '.pdsh/' + BACKUP_DIR
+/** 不进包的子目录：备份自己，以及随手可再取的缓存。 */
 const SKIP_DIRS = new Set([BACKUP_DIR, 'downloads', 'pages'])
 const TEXT_EXT = new Set(['md', 'json', 'jsonl', 'yml', 'yaml', 'txt', 'csv'])
-/** 单文件上限：超过就跳过并记一条，不让备份变成塞仓库的二进制。 */
 const MAX_FILE_BYTES = 4 * 1024 * 1024
 
-export const backupDir = (root) => path.join(pdshDir(root), BACKUP_DIR)
+export function resolveBackupDir(root, setting) {
+  const raw = String(setting ?? '').trim() || DEFAULT_BACKUP_SETTING
+  return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(root, raw)
+}
 
-/** 递归取相对 .pdsh 的文件列表。 */
-async function walk(dir, rel = '', out = []) {
+export const backupDir = (root, setting) => resolveBackupDir(root, setting)
+
+/** 相对文件名先按备份目录解析，找不到再按项目根——两种写法都有人用。 */
+export async function resolveBackupFile(root, file, setting) {
+  const raw = String(file ?? '').trim()
+  if (!raw) return raw
+  if (path.isAbsolute(raw)) return raw
+  const dir = resolveBackupDir(root, setting)
+  const inDir = path.join(dir, raw)
+  const exists = await fs.stat(inDir).then(() => true, () => false)
+  return exists ? inDir : path.resolve(root, raw)
+}
+
+/** 报告里的路径统一用正斜杠。 */
+const posix = (value) => String(value).split(path.sep).join('/')
+
+async function walk(dir, rel = '', out = [], skipAbs = null) {
   const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
   for (const entry of entries) {
     const childRel = rel ? rel + '/' + entry.name : entry.name
     const abs = path.join(dir, entry.name)
     if (entry.isDirectory()) {
       if (!rel && SKIP_DIRS.has(entry.name)) continue
-      await walk(abs, childRel, out)
+      if (skipAbs && path.resolve(abs) === skipAbs) continue
+      await walk(abs, childRel, out, skipAbs)
     } else if (entry.isFile()) {
       out.push({ abs, rel: childRel })
     }
@@ -43,7 +68,7 @@ async function walk(dir, rel = '', out = []) {
   return out
 }
 
-/** 插件清单：只记 profile 里声明了什么，不复制插件本体。 */
+/** 插件清单：只记 profile 里声明了什么（不代表拷了本体）。 */
 export async function pluginInventory() {
   const dir = path.join(dshHome(), 'profiles')
   const profiles = []
@@ -60,12 +85,38 @@ export async function pluginInventory() {
   return profiles
 }
 
-/** 收集 .pdsh 文本文件；非文本、超大、以及 SKIP_DIRS 的都记进 skipped。 */
-export async function collectFiles(root) {
+/** 已装插件的目录（只到 profile 的 dependencies，不递归它们的依赖）。 */
+export async function pluginRoots({ names = null } = {}) {
+  const base = path.join(dshHome(), 'profiles')
+  const out = []
+  for (const profile of await fs.readdir(base).catch(() => [])) {
+    const profileDir = path.join(base, profile)
+    const pkg = await readJson(path.join(profileDir, 'package.json'), null)
+    if (!pkg) continue
+    for (const [name, version] of Object.entries(pkg.dependencies ?? {})) {
+      const dir = path.join(profileDir, 'node_modules', ...String(name).split('/'))
+      const stat = await fs.stat(dir).catch(() => null)
+      if (!stat || !stat.isDirectory()) continue
+      out.push({ profile, name: String(name), version: String(version), dir, profileDir })
+    }
+  }
+  out.sort((a, b) => a.profile.localeCompare(b.profile) || a.name.localeCompare(b.name))
+  if (Array.isArray(names) && names.length) {
+    const wanted = new Set(names.map((item) => String(item).trim()).filter(Boolean))
+    return out.filter((item) => wanted.has(item.name) || wanted.has(item.profile + ':' + item.name))
+  }
+  return out
+}
+
+const pickPlugin = (item) => ({ profile: item.profile, name: item.name, version: item.version })
+
+/** .pdsh 的文本快照；非文本/超大/备份目录自身跳过。 */
+async function collectFiles(root, { skipDir = null } = {}) {
   const base = pdshDir(root)
   const files = []
   const skipped = []
-  for (const item of await walk(base)) {
+  const skipAbs = skipDir ? path.resolve(skipDir) : null
+  for (const item of await walk(base, '', [], skipAbs)) {
     const ext = item.rel.split('.').pop()?.toLowerCase() ?? ''
     const stat = await fs.stat(item.abs).catch(() => null)
     if (!stat) continue
@@ -83,95 +134,165 @@ export async function collectFiles(root) {
   return { files, skipped }
 }
 
-/** 写一份备份，返回文件路径与统计。 */
-export async function createBackup(root, { includePlugins = false, note = '' } = {}) {
-  const createdAt = nowIso()
-  const { files, skipped } = await collectFiles(root)
-  const payload = {
-    format: BACKUP_FORMAT,
-    createdAt,
-    root,
-    note: String(note ?? ''),
-    counts: {
-      files: files.length,
-      nodes: files.filter((file) => file.path.startsWith('nodes/') && file.path.endsWith('.md')).length,
-      tasks: files.filter((file) => file.path.startsWith('tasks/')).length,
-      meetings: files.filter((file) => file.path.startsWith('meetings/')).length,
-      tickets: files.filter((file) => file.path.startsWith('tickets/')).length,
-    },
-    plugins: includePlugins ? await pluginInventory() : null,
-    skipped,
-    files,
-  }
-  const dir = backupDir(root)
-  await fs.mkdir(dir, { recursive: true })
-  // 名字必须唯一：恢复前的安全备份常在同一秒内创建，撞名会把刚读的那份覆盖掉。
-  const stamp = createdAt.replace(/[:.]/g, '-')
-  let file = path.join(dir, 'pdsh-backup-' + stamp + '.json.gz')
+/** 造一个唯一的包文件名，避免同一秒内覆盖。 */
+async function uniqueFile(dir, base, ext) {
+  let file = path.join(dir, base + ext)
   for (let suffix = 1; ; suffix += 1) {
     const exists = await fs.stat(file).then(() => true, () => false)
-    if (!exists) break
-    file = path.join(dir, 'pdsh-backup-' + stamp + '-' + suffix + '.json.gz')
+    if (!exists) return file
+    file = path.join(dir, base + '-' + suffix + ext)
   }
-  const packed = await gzip(Buffer.from(JSON.stringify(payload), 'utf8'), { level: 9 })
-  await fs.writeFile(file, packed)
-  return { ok: true, file, relative: posix(path.relative(root, file)), bytes: packed.length, createdAt, counts: payload.counts, skipped: skipped.length, plugins: payload.plugins ? payload.plugins.length : 0 }
 }
 
-export async function readBackup(file) {
+async function copyTree(from, to) {
+  await fs.mkdir(to, { recursive: true })
+  await fs.cp(from, to, { recursive: true, force: true })
+}
+
+/**
+ * 打一个完整的包。
+ *
+ * @param {string} root 项目根
+ * @param {{includePlugins?: boolean, includePluginCode?: boolean, pluginNames?: string[]|null, dir?: string|null, note?: string}} options
+ */
+export async function createBackup(root, { includePlugins = false, includePluginCode = false, pluginNames = null, dir = null, note = '' } = {}) {
+  const createdAt = nowIso()
+  const target = resolveBackupDir(root, dir)
+  await fs.mkdir(target, { recursive: true })
+  const { files, skipped } = await collectFiles(root, { skipDir: target })
+  const pluginRootsList = includePluginCode ? await pluginRoots({ names: pluginNames }) : []
+  const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'pdsh-pack-'))
+  try {
+    for (const item of files) {
+      const file = path.join(staging, 'pdsh', item.path)
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      await fs.writeFile(file, item.text, 'utf8')
+    }
+    for (const plugin of pluginRootsList) {
+      await copyTree(plugin.dir, path.join(staging, 'plugins', plugin.profile, ...plugin.name.split('/')))
+    }
+    const manifest = {
+      format: PACK_FORMAT,
+      createdAt,
+      root,
+      note: String(note ?? ''),
+      counts: {
+        files: files.length,
+        nodes: files.filter((file) => file.path.startsWith('nodes/') && file.path.endsWith('.md')).length,
+        tasks: files.filter((file) => file.path.startsWith('tasks/')).length,
+        meetings: files.filter((file) => file.path.startsWith('meetings/')).length,
+        tickets: files.filter((file) => file.path.startsWith('tickets/')).length,
+      },
+      plugins: includePlugins || includePluginCode ? await pluginInventory() : null,
+      pluginCode: pluginRootsList.map(pickPlugin),
+      skipped,
+    }
+    await writeJson(path.join(staging, 'manifest.json'), manifest)
+    const stamp = createdAt.replace(/[:.]/g, '-')
+    const file = await uniqueFile(target, 'pdsh-pack-' + stamp, '.tar.gz')
+    const result = await run('tar', ['-czf', file, '-C', staging, '.'])
+    if (!result.ok) return { ok: false, reason: 'tar failed: ' + result.stderr.slice(0, 200) }
+    const stat = await fs.stat(file)
+    return {
+      ok: true,
+      file,
+      relative: posix(path.relative(root, file)),
+      dir: target,
+      bytes: stat.size,
+      createdAt,
+      counts: manifest.counts,
+      skipped: skipped.length,
+      plugins: manifest.plugins ? manifest.plugins.length : 0,
+      pluginCode: manifest.pluginCode,
+    }
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+/** 读清单。新版走包里的 manifest.json，旧版走 gzip JSON。 */
+export async function readManifest(file) {
   const raw = await fs.readFile(file).catch(() => null)
   if (!raw) throw new Error('backup file not found: ' + file)
-  const json = JSON.parse(String(await gunzip(raw)))
-  if (json?.format !== BACKUP_FORMAT) throw new Error('not a powerdsh backup: ' + String(json?.format ?? 'unknown'))
+  if (String(file).endsWith('.json.gz')) {
+    const json = JSON.parse(String(await gunzip(raw)))
+    if (json?.format !== LEGACY_FORMAT) throw new Error('not a powerdsh backup: ' + String(json?.format ?? 'unknown'))
+    return { ...json, legacy: true }
+  }
+  const listed = await run('tar', ['-xOzf', file, 'manifest.json'])
+  if (!listed.ok) throw new Error('cannot read pack manifest: ' + listed.stderr.slice(0, 200))
+  const json = JSON.parse(String(listed.stdout))
+  if (json?.format !== PACK_FORMAT) throw new Error('not a powerdsh pack: ' + String(json?.format ?? 'unknown'))
   return json
 }
 
-export async function listBackups(root) {
-  const dir = backupDir(root)
+export async function listBackups(root, setting) {
+  const dir = resolveBackupDir(root, setting)
   const out = []
   for (const name of await fs.readdir(dir).catch(() => [])) {
-    if (!name.endsWith('.json.gz')) continue
+    if (!name.startsWith('pdsh-') || !/.(tar|json).gz$/.test(name)) continue
     const file = path.join(dir, name)
     const stat = await fs.stat(file).catch(() => null)
     if (!stat) continue
-    let meta = {}
     try {
-      const payload = await readBackup(file)
-      meta = { createdAt: payload.createdAt, counts: payload.counts, note: payload.note, plugins: payload.plugins?.length ?? 0 }
+      const manifest = await readManifest(file)
+      out.push({
+        file,
+        relative: posix(path.relative(root, file)),
+        bytes: stat.size,
+        createdAt: manifest.createdAt,
+        counts: manifest.counts,
+        note: manifest.note,
+        format: manifest.format,
+        plugins: manifest.plugins?.length ?? 0,
+        pluginCode: (manifest.pluginCode ?? []).length,
+      })
     } catch {
-      meta = { broken: true }
+      out.push({ file, relative: posix(path.relative(root, file)), bytes: stat.size, broken: true })
     }
-    out.push({ file, relative: posix(path.relative(root, file)), bytes: stat.size, ...meta })
   }
   out.sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
   return out
 }
 
-/** 只在 .pdsh 里动手：拒绝 ../、绝对路径与跳出项目根的目标。 */
-function safeTarget(root, rel) {
-  if (!rel || rel.includes('\0')) return null
-  const parts = String(rel).split('/').filter(Boolean)
-  if (parts[0] !== '.pdsh') return null
-  if (parts.some((part) => part === '..' || part === '.')) return null
-  return path.join(root, ...parts)
+/** 解整包到临时目录，用完由调用方删。 */
+async function unpack(file) {
+  const work = await fs.mkdtemp(path.join(os.tmpdir(), 'pdsh-unpack-'))
+  const result = await run('tar', ['-xzf', file, '-C', work])
+  if (!result.ok) {
+    await fs.rm(work, { recursive: true, force: true }).catch(() => {})
+    throw new Error('tar extract failed: ' + result.stderr.slice(0, 200))
+  }
+  return work
 }
-
-/** 报告里的路径统一用正斜杠：这行的机器都会被它喂给正则。 */
-const posix = (value) => String(value).split(path.sep).join('/')
 
 /** 恢复报告（dry-run 与实际执行共用同一套判定）。 */
 export async function restoreReport(root, file, { mode = 'merge' } = {}) {
-  const payload = await readBackup(file)
+  const manifest = await readManifest(file)
   const base = pdshDir(root)
   const write = []
-  for (const item of payload.files ?? []) {
-    const target = safeTarget(root, '.pdsh/' + item.path)
-    if (!target) continue
-    const current = await fs.readFile(target, 'utf8').catch(() => null)
-    if (current === item.text) continue
-    write.push({ path: item.path, status: current === null ? 'new' : 'overwrite' })
+  let incoming = new Set()
+  let work = null
+  try {
+    if (manifest.legacy) {
+      incoming = new Set((manifest.files ?? []).map((item) => item.path))
+      for (const item of manifest.files ?? []) {
+        const current = await fs.readFile(path.join(base, item.path), 'utf8').catch(() => null)
+        if (current !== item.text) write.push({ path: item.path, status: current === null ? 'new' : 'overwrite' })
+      }
+    } else {
+      work = await unpack(file)
+      const from = path.join(work, 'pdsh')
+      for (const item of await walk(from)) {
+        incoming.add(item.rel)
+        const current = await fs.readFile(path.join(base, item.rel), 'utf8').catch(() => null)
+        if (current !== null && current === (await fs.readFile(item.abs, 'utf8'))) continue
+        write.push({ path: item.rel, status: current === null ? 'new' : 'overwrite' })
+      }
+    }
+  } finally {
+    if (work) await fs.rm(work, { recursive: true, force: true }).catch(() => {})
   }
-  const incoming = new Set((payload.files ?? []).map((item) => item.path))
   const remove = []
   if (mode === 'replace') {
     for (const item of await walk(base)) {
@@ -182,19 +303,18 @@ export async function restoreReport(root, file, { mode = 'merge' } = {}) {
   const installed = (await pluginInventory()).flatMap((profile) =>
     Object.entries(profile.dependencies ?? {}).map(([name, version]) => ({ profile: profile.profile, name, version: String(version) })),
   )
-  const backed = (payload.plugins ?? []).flatMap((profile) =>
-    Object.entries(profile.dependencies ?? {}).map(([name, version]) => ({ profile: profile.profile, name, version: String(version) })),
-  )
-  const commands = backed
+  const commands = (manifest.pluginCode ?? [])
     .filter((item) => !installed.some((have) => have.profile === item.profile && have.name === item.name))
     .map((item) => 'dsh plugin --profile ' + item.profile + ' add ' + item.name + '@' + item.version)
-  const extra = installed.filter((have) => !backed.some((item) => item.profile === have.profile && item.name === have.name))
+  const extra = installed.filter((have) => !(manifest.pluginCode ?? []).some((item) => item.profile === have.profile && item.name === have.name))
   return {
     ok: true,
     mode,
+    format: manifest.format,
     from: posix(path.relative(root, file)),
-    createdAt: payload.createdAt,
-    counts: payload.counts,
+    createdAt: manifest.createdAt,
+    counts: manifest.counts,
+    pluginCode: manifest.pluginCode ?? [],
     wouldWrite: write,
     wouldDelete: remove,
     writeCount: write.length,
@@ -205,21 +325,91 @@ export async function restoreReport(root, file, { mode = 'merge' } = {}) {
 
 /** 真的恢复：先自动存一份 pre-restore，再按报告写/删。 */
 export async function restoreBackup(root, file, { mode = 'merge' } = {}) {
+  const manifest = await readManifest(file)
   const report = await restoreReport(root, file, { mode })
-  const safety = await createBackup(root, { includePlugins: true, note: 'pre-restore ' + report.createdAt })
-  const payload = await readBackup(file)
-  let written = 0
-  for (const item of payload.files ?? []) {
-    const target = safeTarget(root, '.pdsh/' + item.path)
-    if (!target) continue
-    await fs.mkdir(path.dirname(target), { recursive: true })
-    await fs.writeFile(target, item.text, 'utf8')
-    written += 1
+  const safety = await createBackup(root, { note: 'pre-restore ' + report.createdAt })
+  const base = pdshDir(root)
+  let restored = 0
+  if (manifest.legacy) {
+    for (const item of manifest.files ?? []) {
+      const target = path.join(base, item.path)
+      await fs.mkdir(path.dirname(target), { recursive: true })
+      await fs.writeFile(target, item.text, 'utf8')
+      restored += 1
+    }
+  } else {
+    const work = await unpack(file)
+    try {
+      const from = path.join(work, 'pdsh')
+      for (const item of await walk(from)) {
+        const target = path.join(base, item.rel)
+        await fs.mkdir(path.dirname(target), { recursive: true })
+        await fs.copyFile(item.abs, target)
+        restored += 1
+      }
+    } finally {
+      await fs.rm(work, { recursive: true, force: true }).catch(() => {})
+    }
   }
   let removed = 0
   for (const rel of report.wouldDelete) {
-    await fs.rm(path.join(pdshDir(root), rel), { force: true })
+    await fs.rm(path.join(base, rel), { force: true })
     removed += 1
   }
-  return { ok: true, restored: written, removed, safety: safety.relative, plugins: report.plugins, createdAt: report.createdAt }
+  return { ok: true, restored, removed, safety: safety.relative, plugins: report.plugins, pluginCode: report.pluginCode, createdAt: report.createdAt }
+}
+
+/**
+ * 找「孤儿」：旧版分体备份留下的插件附属包、tar 的清单残留，以及读不出来的坏包。
+ * 新格式是单包，这些东西已经没有任何恢复价值，只占地方。
+ */
+export async function listOrphans(root, setting) {
+  const dir = resolveBackupDir(root, setting)
+  const out = []
+  for (const name of await fs.readdir(dir).catch(() => [])) {
+    const file = path.join(dir, name)
+    const stat = await fs.stat(file).catch(() => null)
+    if (!stat || !stat.isFile()) continue
+    if (/^pdsh-plugins-.*\.tar\.gz$/.test(name) || /^pdsh-plugins-.*\.list$/.test(name)) {
+      out.push({ file, relative: posix(path.relative(root, file)), bytes: stat.size, reason: 'legacy-sidecar' })
+      continue
+    }
+    if (!/^pdsh-.*\.gz$/.test(name)) continue
+    try {
+      await readManifest(file)
+    } catch {
+      out.push({ file, relative: posix(path.relative(root, file)), bytes: stat.size, reason: 'unreadable' })
+    }
+  }
+  out.sort((a, b) => b.bytes - a.bytes)
+  return out
+}
+
+/** 清理孤儿：默认只报告，apply=true 才删。 */
+export async function pruneBackups(root, { setting, apply = false } = {}) {
+  const orphans = await listOrphans(root, setting)
+  const bytes = orphans.reduce((sum, item) => sum + item.bytes, 0)
+  if (!apply || !orphans.length) return { ok: true, applied: false, orphans, bytes, removed: 0 }
+  let removed = 0
+  for (const item of orphans) {
+    await fs.rm(item.file, { force: true })
+    removed += 1
+  }
+  return { ok: true, applied: true, orphans, bytes, removed: removed }
+}
+
+/** 只解插件本体到暂存目录（绝不直接写 node_modules）。 */
+export async function extractPlugins(root, file, { apply = false } = {}) {
+  const manifest = await readManifest(file)
+  const plugins = manifest.pluginCode ?? []
+  const target = path.join(pdshDir(root), 'restore', 'plugins-' + nowIso().replace(/[:.]/g, '-'))
+  if (!plugins.length) return { ok: false, reason: 'this pack contains no plugin code', target: posix(path.relative(root, target)), applied: false }
+  const listed = await run('tar', ['-tzf', file, 'plugins'])
+  const members = listed.ok ? String(listed.stdout).split('\n').filter(Boolean) : []
+  const report = { ok: true, file: posix(path.relative(root, file)), plugins: plugins.map((item) => item.profile + ':' + item.name), members: members.length, sample: members.slice(0, 10), target: posix(path.relative(root, target)), applied: false }
+  if (!apply) return report
+  await fs.mkdir(target, { recursive: true })
+  const result = await run('tar', ['-xzf', file, '-C', target, 'plugins'])
+  if (!result.ok) return { ok: false, reason: 'tar extract failed: ' + result.stderr.slice(0, 200) }
+  return { ...report, applied: true }
 }

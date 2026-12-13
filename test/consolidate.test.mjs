@@ -1,0 +1,172 @@
+/**
+ * 巩固（再蒸馏）与盲区：记忆要越用越少、越用越准。
+ *
+ * 这里测的是「节点数下降」而不是「节点被打了分」——后者只让记忆变大。
+ * 关键约束是**只能压缩不能发明**：机械重写产出的每一行都必须能在输入里找到出处。
+ */
+import { after, describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+
+import { blindSpotLine, blindSpots, jaccard, mechanicalBody, planConsolidation, runConsolidate, titleTokens, withSupersededFlag } from '../host/consolidate.js'
+import { injectText, loadIndex, readNodeBody, search, writeNode } from '../host/memory.js'
+import { authorizeProject } from '../host/project.js'
+import { cleanupAll, isolateHome, makeRepo, read } from './helpers.mjs'
+
+after(cleanupAll)
+
+const node = (id, title, tags, extra = {}) => ({ id, title, tags, summary: `${title} 的摘要`, created: extra.created ?? '2026-12-10T00:00:00.000Z', ...extra })
+
+describe('分组：确定性，不猜语义', () => {
+  test('同 tag 下标题相近才成组，不同 tag 不串', () => {
+    const nodes = [
+      node('a', 'Windows 下跑测试用 pwsh', ['windows']),
+      node('b', 'Windows 跑测试不要用 bash', ['windows']),
+      node('c', 'Windows 打包要 windeployqt', ['windows']),
+      node('d', 'Windows 下跑测试用 pwsh 的坑', ['windows', 'test']),
+      node('e', '并发控制用信号量', ['并发']),
+    ]
+    const groups = planConsolidation(nodes, { minGroup: 3, threshold: 0.5 })
+    const ids = groups.flatMap((group) => group.ids).sort()
+    assert.ok(ids.includes('a'), 'a 与 b/d 标题相近')
+    assert.ok(ids.includes('d'), 'd 与 a 标题相近')
+    assert.ok(!ids.includes('c'), '打包那条标题不相似，不并')
+    assert.ok(!ids.includes('e'), '另一个 tag 不参与')
+    assert.equal(groups.length, 1, '只有一个合并组')
+  })
+
+  test('tag 里节点少于 minGroup 就不动它', () => {
+    const nodes = [node('a', '同一个坑 A', ['x']), node('b', '同一个坑 B', ['x'])]
+    assert.deepEqual(planConsolidation(nodes, { minGroup: 3 }), [])
+  })
+
+  test('已经被取代的节点不再参与分组', () => {
+    const nodes = [
+      node('a', '同一条经验 A', ['x']),
+      node('b', '同一条经验 B', ['x']),
+      node('c', '同一条经验 C', ['x']),
+      node('d', '同一条经验 D', ['x'], { superseded: 'a' }),
+    ]
+    const groups = planConsolidation(nodes, { minGroup: 3, threshold: 0.35 })
+    assert.equal(groups.flatMap((group) => group.ids).includes('d'), false)
+  })
+
+  test('jaccard / titleTokens 的基本性质', () => {
+    assert.equal(jaccard(['a'], ['a']), 1)
+    assert.equal(jaccard(['a'], ['b']), 0)
+    assert.equal(jaccard([], ['a']), 0)
+    assert.deepEqual(titleTokens('2026-12-10-Windows 下跑测试'), titleTokens('Windows 下跑测试'))
+  })
+})
+
+describe('机械重写：只能压缩，不能发明', () => {
+  test('每一行都能在输入里找到出处', () => {
+    const entries = [
+      { id: 'a', title: 'A', summary: '用 pwsh 跑测试' },
+      { id: 'b', title: 'B', summary: '别用 bash 跑测试' },
+    ]
+    const bodies = ['npm test 走 pwsh\n这一行在两条记忆里都出现过\n', '这一行在两条记忆里都出现过\nbash 在 Windows 上会报错\n']
+    const body = mechanicalBody({ entries, bodies })
+    const inputs = [entries.map((entry) => entry.summary).join('\n'), ...bodies].join('\n')
+    for (const raw of body.split('\n')) {
+      const line = raw.trim()
+      if (!line || line.startsWith('##')) continue
+      const text = line.replace(/^- /, '').replace(/^`[^`]+`（.*）$/, '')
+      assert.ok(inputs.includes(text), `凭空多了一行：${text}`)
+    }
+    assert.match(body, /## 结论/)
+    assert.match(body, /## 证据/)
+    assert.match(body, /## 反例与失效条件/)
+    assert.match(body, /## 出处/)
+    assert.equal(body.split('这一行在两条记忆里都出现过').length - 1, 1, '重复行只留一次')
+  })
+
+  test('frontmatter 打 superseded 标记时正文一个字节不改', () => {
+    const text = '---\nid: a\ntitle: A\ntags: x\n---\n\n# A\n\n正文第一行\n正文第二行\n'
+    const next = withSupersededFlag(text, { superseded: 'new-1' })
+    assert.match(next, /superseded: new-1/)
+    assert.ok(next.endsWith('\n# A\n\n正文第一行\n正文第二行\n'), '正文原样保留')
+    assert.equal(withSupersededFlag(next, { superseded: 'new-2' }).match(/superseded:/g).length, 1, '不重复写')
+  })
+})
+
+describe('runConsolidate：节点数应该下降', () => {
+  async function seed() {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'consolidate' })
+    await authorizeProject(root)
+    await writeNode(root, { title: 'Windows 下跑测试要用 pwsh', summary: 'npm test 走 pwsh', body: 'npm test 走 pwsh\n', tags: ['windows', 'test'] }, 'task-1')
+    await writeNode(root, { title: 'Windows 下跑测试不要用 bash', summary: 'bash 会报错', body: 'bash 在 Windows 上会报错\n', tags: ['windows', 'test'] }, 'task-2')
+    await writeNode(root, { title: 'Windows 下跑测试的坑', summary: '路径要用反斜杠', body: '路径要用反斜杠\n', tags: ['windows', 'test'] }, 'task-3')
+    return { root }
+  }
+
+  test('默认只报告，不动盘', async () => {
+    const { root } = await seed()
+    const before = await loadIndex(root)
+    const report = await runConsolidate(root, {})
+    assert.equal(report.applied, false)
+    assert.ok(report.groups.length >= 1, '有可合并的组')
+    assert.equal((await loadIndex(root)).length, before.length, '节点数没变')
+  })
+
+  test('apply 之后：新节点带来源、旧节点标 superseded、目录不再列旧的', async () => {
+    const { root } = await seed()
+    const report = await runConsolidate(root, { apply: true, threshold: 0.35 })
+    assert.equal(report.applied, true)
+    assert.ok(report.merged.length >= 1)
+    const after = await loadIndex(root)
+    const fresh = after.find((entry) => (entry.consolidatedFrom ?? []).length)
+    assert.ok(fresh, '合并出来的新节点在索引里')
+    assert.equal(fresh.consolidatedFrom.length, 3, '记录了三个来源')
+    const old = after.filter((entry) => String(entry.superseded ?? '').trim())
+    assert.equal(old.length, 3, '三个旧节点都标了 superseded')
+    assert.ok(old.every((entry) => entry.superseded === fresh.id))
+    assert.equal(report.live, 1, '现行结论只剩一条')
+
+    const injected = await injectText(root, 2000, { compact: true })
+    const listed = injected.split('\n').filter((line) => line.startsWith('- ['))
+    assert.equal(listed.length, 1, '目录里只剩现行结论一条')
+    assert.ok(listed[0].startsWith(`- [${fresh.id}]`), '列的是合并出来的新节点')
+    for (const entry of old) assert.ok(!injected.includes(`[${entry.id}]`), '被取代的节点不进注入目录')
+
+    const hits = await search(root, 'Windows 跑测试', 10)
+    assert.ok(hits.some((hit) => hit.id === old[0].id), '旧节点仍可检索（可追溯）')
+    const freshHit = hits.find((hit) => hit.id === fresh.id)
+    const oldHit = hits.find((hit) => hit.id === old[0].id)
+    if (freshHit && oldHit) assert.ok(freshHit.score > oldHit.score, '现行结论排在旧结论前')
+  })
+
+  test('合并出来的正文能溯源到旧节点', async () => {
+    const { root } = await seed()
+    const report = await runConsolidate(root, { apply: true, threshold: 0.35 })
+    const fresh = await loadIndex(root).then((list) => list.find((entry) => entry.id === report.merged[0].id))
+    const body = await readNodeBody(root, fresh)
+    assert.match(body, /bash 在 Windows 上会报错/)
+    assert.match(body, /## 出处/)
+    for (const id of fresh.consolidatedFrom) assert.ok(body.includes(id), `出处里有 ${id}`)
+    const raw = await read(path.join(root, '.pdsh', 'nodes', `${fresh.id}.md`))
+    assert.match(raw, /consolidatedFrom:/)
+  })
+})
+
+describe('盲区：知道自己不知道', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z')
+
+  test('thin / gap / cold 三种都认，且空的时候不占预算', () => {
+    const nodes = [
+      node('a', '只有一条的经验', ['thin-tag'], { created: '2026-12-10T00:00:00.000Z' }),
+      node('b', '被推翻的结论', ['gap-tag'], { created: '2026-12-01T00:00:00.000Z', superseded: 'x' }),
+      node('c', '老经验一', ['cold-tag'], { created: '2026-06-01T00:00:00.000Z' }),
+      node('d', '老经验二', ['cold-tag'], { created: '2026-06-02T00:00:00.000Z' }),
+    ]
+    const spots = blindSpots(nodes, { now, staleDays: 90 })
+    const kinds = Object.fromEntries(spots.map((spot) => [spot.tag, spot.kind]))
+    assert.equal(kinds['thin-tag'], 'thin')
+    assert.equal(kinds['gap-tag'], 'gap')
+    assert.equal(kinds['cold-tag'], 'cold')
+    assert.match(blindSpotLine(spots), /盲区/)
+    assert.equal(blindSpotLine([]), '', '没有盲区就是空字符串')
+  })
+})

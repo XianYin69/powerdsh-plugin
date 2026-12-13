@@ -15,6 +15,7 @@ import {
   nowIso,
   pdshDir,
   readJson,
+  resolveScopedPath,
   revParse,
   saveState,
   sha1,
@@ -27,6 +28,7 @@ import {
 import { formatDirectoryEntry } from './compress.js'
 import { slimDirectory } from './slim.js'
 import { mechanicalJournalNodes, mechanicalTurnNode } from './distill.js'
+import { jaccard, titleTokens } from './similarity.js'
 
 const oneLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim()
 
@@ -109,10 +111,35 @@ export function parseNodeFile(text) {
 
 export async function writeNode(root, node, taskId) {
   const created = node.created ?? nowIso()
-  const id = node.id ?? `${created.slice(0, 10)}-${slug(node.title, 32)}`
+  let id = node.id ?? `${created.slice(0, 10)}-${slug(node.title, 32)}`
+  // 同一天同标题会撞 id，默认是"覆盖"（同一条记忆的更新）。但**不能覆盖已被巩固
+  // 取代的节点**：覆盖会把 superseded 标记抹掉，等于让它复活——实测过，清完历史
+  // 之后一轮反思就把其中一条又写回来了。
+  if (!node.id) {
+    const existing = await readJson(path.join(indexDir(root), 'nodes', `${id}.json`), null)
+    const retired = existing && (String(existing.superseded ?? '').trim() || (existing.conflict ?? []).length)
+    if (retired) {
+      let seq = 2
+      let candidate = `${id}-${seq}`
+      while (await exists(path.join(nodesDir(root), `${candidate}.md`))) {
+        seq += 1
+        candidate = `${id}-${seq}`
+      }
+      id = candidate
+    }
+  }
   const title = oneLine(node.title) || id
   const summary = oneLine(node.summary)
   const tags = (node.tags ?? []).map(oneLine).filter(Boolean)
+  // 巩固相关的两个字段是可选的：没有就是普通节点，解析端按空值处理。
+  const extra = []
+  if (node.superseded) extra.push(`superseded: ${oneLine(node.superseded)}`)
+  if (Array.isArray(node.consolidatedFrom) && node.consolidatedFrom.length) {
+    extra.push(`consolidatedFrom: ${node.consolidatedFrom.map(oneLine).join(', ')}`)
+  }
+  if (Array.isArray(node.conflict) && node.conflict.length) {
+    extra.push(`conflict: ${node.conflict.map(oneLine).join(', ')}`)
+  }
   const front = [
     '---',
     `id: ${id}`,
@@ -121,6 +148,7 @@ export async function writeNode(root, node, taskId) {
     `tags: ${tags.join(', ')}`,
     `task: ${taskId}`,
     `created: ${created}`,
+    ...extra,
     '---',
   ].join('\n')
   const body = `${front}\n\n# ${title}\n\n${summary ? `${summary}\n\n` : ''}${String(node.body ?? '').trim()}\n`
@@ -128,8 +156,95 @@ export async function writeNode(root, node, taskId) {
   await writeText(file, body)
   const entry = { id, title, summary, tags, task: taskId, created, file: `.pdsh/nodes/${id}.md`, hash: sha1(body) }
   if (node.stale) entry.stale = String(node.stale)
+  if (node.superseded) entry.superseded = String(node.superseded)
+  if (Array.isArray(node.consolidatedFrom) && node.consolidatedFrom.length) entry.consolidatedFrom = node.consolidatedFrom
+  if (Array.isArray(node.conflict) && node.conflict.length) entry.conflict = node.conflict
   await writeJson(path.join(indexDir(root), 'nodes', `${id}.json`), entry)
   return entry
+}
+
+/**
+ * 写入时查重：新蒸馏的节点如果和现存节点讲的是同一件事，**改写那一条**，不新建。
+ *
+ * 这是「只增不减」最根本的修法——事后合并是补救，写入时就收敛才是习惯。
+ * 判据只看标题词元（Jaccard ≥ 阈值），确定性、不猜语义；阈值 0 表示关掉查重。
+ *
+ * @returns {Promise<{action: 'created'|'rewrote', id: string, entry: object, score?: number}>}
+ */
+export async function upsertNode(root, node, taskId, { threshold = 0.7, mode = 'append' } = {}) {
+  const limit = Number(threshold)
+  if (!(limit > 0)) {
+    const entry = await writeNode(root, node, taskId)
+    return { action: 'created', id: entry.id, entry }
+  }
+  const nodes = await loadIndex(root)
+  const mine = titleTokens(node.title)
+  let best = null
+  for (const entry of nodes) {
+    if (String(entry.superseded ?? '').trim()) continue
+    if ((entry.conflict ?? []).length) continue
+    const score = jaccard(mine, titleTokens(entry.title))
+    if (score >= limit && (!best || score > best.score)) best = { entry, score }
+  }
+  if (!best) {
+    const entry = await writeNode(root, node, taskId)
+    return { action: 'created', id: entry.id, entry }
+  }
+  const entry = await rewriteNode(root, best.entry, node, taskId, { mode })
+  if (!entry) {
+    const fresh = await writeNode(root, node, taskId)
+    return { action: 'created', id: fresh.id, entry: fresh }
+  }
+  return { action: 'rewrote', id: entry.id, entry, score: Number(best.score.toFixed(2)) }
+}
+
+/**
+ * 改写一条已有节点：id / 标题 / created 不变（id 与标题 slug 绑着，换了会让目录去重失效），
+ * 更新摘要与标签，正文把这次的证据接在后面（旧的保留在「早先的记录」里）。
+ *
+ * 只动这一条，不碰别的节点；正文总长封顶，避免改写把一条记忆撑成一篇文档。
+ */
+export async function rewriteNode(root, entry, node, taskId, { maxChars = 12000, mode = 'append' } = {}) {
+  const file = path.join(nodesDir(root), `${entry.id}.md`)
+  const text = await fs.readFile(file, 'utf8').catch(() => null)
+  if (text === null) return null
+  const { meta, body: previousBody } = parseNodeFile(text)
+  const title = oneLine(meta.title ?? entry.title) || entry.id
+  const summary = oneLine(node.summary ?? meta.summary ?? '')
+  const oldTags = meta.tags ? meta.tags.split(',').map((tag) => tag.trim()).filter(Boolean) : entry.tags ?? []
+  const tags = [...new Set([...oldTags, ...(node.tags ?? []).map(oneLine).filter(Boolean)])]
+  const created = meta.created ?? entry.created ?? nowIso()
+  const rewrites = Number(meta.rewrites ?? 0) + 1
+  const fresh = String(node.body ?? '').trim()
+  const previous = String(previousBody ?? '').trim()
+  // append = 证据累积（任务收尾）；replace = 同一件事的最新结论（每轮反思），
+  // 旧正文不保留，否则一轮一条反思会把节点撑成一部编年史。
+  const merged =
+    mode === 'replace'
+      ? fresh || previous
+      : fresh && previous && !previous.includes(fresh)
+        ? `${fresh}\n\n## 早先的记录\n\n${previous}`
+        : fresh || previous
+  const body = merged.length > maxChars ? `${merged.slice(0, maxChars)}\n\n（已截断，原长 ${merged.length} 字符）` : merged
+  const updated = nowIso()
+  const front = [
+    '---',
+    `id: ${entry.id}`,
+    `title: ${title}`,
+    `summary: ${summary}`,
+    `tags: ${tags.join(', ')}`,
+    `task: ${meta.task ?? entry.task ?? ''}`,
+    `created: ${created}`,
+    `updated: ${updated}`,
+    `lastTask: ${taskId ?? ''}`,
+    `rewrites: ${rewrites}`,
+    '---',
+  ].join('\n')
+  const content = `${front}\n\n# ${title}\n\n${summary ? `${summary}\n\n` : ''}${body}\n`
+  await writeText(file, content)
+  const next = { ...entry, title, summary, tags, updated, rewrites, lastTask: taskId ?? '', hash: sha1(content) }
+  await writeJson(path.join(indexDir(root), 'nodes', `${entry.id}.json`), next)
+  return next
 }
 
 export async function loadIndex(root) {
@@ -174,6 +289,11 @@ export async function buildIndex(root, { force = false } = {}) {
       created: meta.created ?? '',
       // 漂移标记也要进索引：检索降权靠它，不能只存在 markdown 里。
       stale: meta.stale ?? '',
+      // 巩固产物：被哪条新节点取代，以及这条节点由哪些旧节点合并而来。
+      superseded: meta.superseded ?? '',
+      consolidatedFrom: meta.consolidatedFrom ? meta.consolidatedFrom.split(',').map((item) => item.trim()).filter(Boolean) : [],
+      // 未裁决的矛盾：两边都不进注入目录，等 pdsh_memory_accommodate 裁决。
+      conflict: meta.conflict ? meta.conflict.split(',').map((item) => item.trim()).filter(Boolean) : [],
       file: `.pdsh/nodes/${name}`,
       hash,
     })
@@ -202,6 +322,13 @@ export async function buildIndex(root, { force = false } = {}) {
 
 /** 漂移过的节点降权系数：还能召回，但不该压过体检通过的节点。 */
 const STALE_WEIGHT = 0.35
+/**
+ * 被巩固取代的节点：还能召回（追溯"以前是这么想的"），但优先级低于现行结论。
+ * 比 stale 高——它是被新证据正常推翻，不是引用失效。
+ */
+const SUPERSEDED_WEIGHT = 0.5
+/** 未裁决的矛盾：能检索到（要看两边原话），但别压过已经定论的节点。 */
+const CONFLICT_WEIGHT = 0.6
 
 function tokenize(text) {
   const s = String(text ?? '').toLowerCase()
@@ -244,7 +371,11 @@ export async function search(root, query, limit = 10) {
     if (score > 0) {
       // 正文引用漂移过的节点仍可召回，但排在后面（标记由 pdsh_memory_verify 写）。
       const stale = Boolean(String(doc.entry.stale ?? '').trim())
-      scored.push({ ...doc.entry, score: stale ? score * STALE_WEIGHT : score, stale })
+      // 被巩固取代的旧节点同样降权：能查到，但不该盖过合并后的现行结论。
+      const superseded = Boolean(String(doc.entry.superseded ?? '').trim())
+      const conflicted = (doc.entry.conflict ?? []).length > 0
+      const weight = (stale ? STALE_WEIGHT : 1) * (superseded ? SUPERSEDED_WEIGHT : 1) * (conflicted ? CONFLICT_WEIGHT : 1)
+      scored.push({ ...doc.entry, score: score * weight, stale, superseded, conflicted })
     }
   }
   scored.sort((x, y) => y.score - x.score || String(y.created).localeCompare(String(x.created)))
@@ -259,7 +390,11 @@ export async function search(root, query, limit = 10) {
  * is model-driven instead of a blind top-k dump.
  */
 export async function injectText(root, capTokens, options = {}) {
-  const raw = await loadIndex(root)
+  // 被巩固取代的节点不进目录：目录要的是"现在的理解"，旧结论检索得到就够了。
+  // 未裁决的矛盾也不进：两条相反的话同时进上下文，模型会随机信一条。
+  const raw = (await loadIndex(root)).filter(
+    (entry) => !String(entry.superseded ?? '').trim() && !(entry.conflict ?? []).length,
+  )
   if (!raw.length) return ''
   // 目录瘦身（确定性）：同标题只留最新一条，再按 injectMaxEntries 截断。
   // 只跟节点集合有关，不跟当前提问有关，所以前缀不会每轮漂。
@@ -326,14 +461,14 @@ function withoutDuplicateTitle(entry) {
  */
 export async function readNodeBody(root, entry) {
   if (!entry || !entry.file) return null
-  const text = await fs.readFile(path.join(root, entry.file), 'utf8').catch(() => null)
+  const text = await fs.readFile(resolveScopedPath(root, entry.file), 'utf8').catch(() => null)
   return text === null ? null : parseNodeFile(text).body
 }
 
 export async function readNode(root, id) {
   const entry = (await loadIndex(root)).find((e) => e.id === id)
   if (!entry) return null
-  const file = path.join(root, entry.file)
+  const file = resolveScopedPath(root, entry.file)
   const text = await fs.readFile(file, 'utf8').catch(() => null)
   if (text === null) return null
   return { ...entry, text, ...parseNodeFile(text) }
@@ -532,9 +667,9 @@ export async function distillTurnNow(root, task, distill, { markdown, summary = 
     const node = mechanicalTurnNode({ markdown: text, summary, fallbackTitle })
     if (node.facts.length >= minFacts) {
       try {
-        const entry = await writeNode(root, node, task.id)
+        const written = await upsertNode(root, node, task.id, { mode: 'replace' })
         await buildIndex(root)
-        report.nodes.push(entry.id)
+        report.nodes.push(written.id)
         report.mechanical = true
         report.mechanicalSkippedModel = true
         report.commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh(${task.id}): 反思蒸馏（机械优先，未调模型）`)
@@ -552,7 +687,7 @@ export async function distillTurnNow(root, task, distill, { markdown, summary = 
     try {
       const produced = await distill({ task, summary, journal: text })
       if (Array.isArray(produced) && produced.length) {
-        for (const node of produced) report.nodes.push((await writeNode(root, node, task.id)).id)
+        for (const node of produced) report.nodes.push((await upsertNode(root, node, task.id, { mode: 'replace' })).id)
         await buildIndex(root)
         report.commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh(${task.id}): 反思蒸馏（这一轮没办完）`)
         report.ok = true
@@ -567,9 +702,9 @@ export async function distillTurnNow(root, task, distill, { markdown, summary = 
   }
   try {
     const title = String(fallbackTitle || `反思：${task.goal || '未完成的指令'}`).slice(0, 40)
-    const entry = await writeNode(root, { title, summary: summary || '（这一轮没办完，结论已记下）', tags: ['反思', '未完成'], body: text }, task.id)
+    const written = await upsertNode(root, { title, summary: summary || '（这一轮没办完，结论已记下）', tags: ['反思', '未完成'], body: text }, task.id, { mode: 'replace' })
     await buildIndex(root)
-    report.nodes.push(entry.id)
+    report.nodes.push(written.id)
     report.mechanical = true
     report.ok = true
     report.reason = report.reason || null
@@ -581,7 +716,7 @@ export async function distillTurnNow(root, task, distill, { markdown, summary = 
   }
 }
 
-export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true, distill } = {}) {
+export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true, distill, writeDedupe = 0.7 } = {}) {
   const state = await loadState(root)
   const task = state.activeTask
   if (!task) return { ok: false, reason: 'no active task' }
@@ -607,21 +742,29 @@ export async function finishTask(root, { summary = '', nodes = [], merge = true,
   }
 
   // 1. distilled nodes (markdown truth + index entries)
+  //
+  // 写入时查重：和现存节点讲同一件事就改写它，而不是再添一条。事后合并是补救，
+  // 写入时就收敛才是习惯——这是「节点只增不减」最根本的修法。
+  report.rewritten = []
   for (const node of supplied) {
     try {
-      report.nodes.push((await writeNode(root, node, task.id)).id)
+      const written = await upsertNode(root, node, task.id, { threshold: writeDedupe })
+      report.nodes.push(written.id)
+      if (written.action === 'rewrote') report.rewritten.push({ id: written.id, score: written.score })
     } catch (error) {
       report.warnings.push(`node write failed: ${error?.message ?? error}`)
     }
   }
   if (!report.nodes.length) {
     const fallbackTitle = task.goal || `Task ${task.id}`
-    const entry = await writeNode(
+    const written = await upsertNode(
       root,
       { title: fallbackTitle, summary: summary || '（没有蒸馏节点，仅记录任务结论）', tags: ['auto'], body: summary },
       task.id,
+      { threshold: writeDedupe },
     )
-    report.nodes.push(entry.id)
+    report.nodes.push(written.id)
+    if (written.action === 'rewrote') report.rewritten.push({ id: written.id, score: written.score })
     report.warnings.push('no nodes supplied; wrote a single fallback node')
   }
 

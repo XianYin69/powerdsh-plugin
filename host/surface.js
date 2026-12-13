@@ -5000,11 +5000,30 @@ async function refreshRelay(root) {
       loadIndex(GLOBAL_SCOPE).catch(() => []),
       loadIndex(root).catch(() => []),
     ])
-    // 元认知：把「只有一条 / 长期没新证据 / 旧结论被推翻没替代」的 tag 压成一行。
+    // 元认知：把「只有一条且缺证据 / 长期没新证据 / 旧结论被推翻没替代」的 tag 压成一行。
+    // thin 判据要看正文证据，所以只给「live 恰好 1 条」的候选预取 body，避免整库读盘。
     // 关掉开关或没有盲区时是空字符串，不占预算。
-    const spots = config.blindSpots === false
-      ? []
-      : blindSpots(projectIndex, { staleDays: Number(config.blindSpotDays ?? 90) })
+    let spots = []
+    if (config.blindSpots !== false) {
+      const liveByTag = new Map()
+      for (const entry of projectIndex) {
+        if (String(entry.superseded ?? '').trim()) continue
+        for (const name of entry.tags ?? []) {
+          const tag = String(name ?? '').trim()
+          if (!tag) continue
+          liveByTag.set(tag, [...(liveByTag.get(tag) ?? []), entry])
+        }
+      }
+      const skims = [...liveByTag.values()].filter((list) => list.length === 1).map((list) => list[0])
+      const bodies = new Map()
+      await Promise.all(skims.map(async (entry) => {
+        bodies.set(entry.id, (await readNodeBody(root, entry).catch(() => null)) ?? '')
+      }))
+      spots = blindSpots(projectIndex, {
+        staleDays: Number(config.blindSpotDays ?? 90),
+        bodies: (node) => bodies.get(node?.id) ?? '',
+      })
+    }
     const blind = blindSpotLine(spots)
     const live = projectIndex.filter((entry) => !String(entry.superseded ?? '').trim())
     learningCache.set(keyOf(root), {

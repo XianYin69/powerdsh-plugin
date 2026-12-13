@@ -387,7 +387,24 @@ export async function runConsolidate(
  *
  * 纯离线统计，不调模型；输出给注入段用，让模型动手前先知道"这块我不熟"。
  */
-export function blindSpots(nodes, { now = Date.now(), staleDays = 90, limit = 5 } = {}) {
+/**
+ * 一条记忆的正文里是否有可核对的实质内容。
+ * 关键词标题（证据/出处）是快速通道；否则看「去掉标题行后的正文长度」——
+ * 扎实的记忆会展开复现/修法/出处，空壳记忆只有标题重复。阈值刻意保守：
+ * 只用来把「单条但有料」从盲区里摘出去，宁可漏摘也不把空壳当扎实。
+ */
+const THIN_BODY_MIN_CHARS = 120
+function hasEvidence(node, bodies) {
+  if ((node?.consolidatedFrom ?? []).length) return true
+  const body = typeof bodies === 'function' ? bodies(node) : bodyOf(bodies, node?.id)
+  if (!body) return false
+  const text = String(body)
+  if (/(?:^|\n)\s*#{1,6}\s*(?:证据|出处|反例|结论)/.test(text)) return true
+  const substantive = text.split('\n').filter((line) => !/^\s*#{1,6}\s/.test(line)).join('').trim()
+  return substantive.length >= THIN_BODY_MIN_CHARS
+}
+
+export function blindSpots(nodes, { now = Date.now(), staleDays = 90, limit = 5, bodies = null } = {}) {
   const byTag = new Map()
   for (const node of Array.isArray(nodes) ? nodes : []) {
     for (const name of node.tags ?? []) {
@@ -404,7 +421,8 @@ export function blindSpots(nodes, { now = Date.now(), staleDays = 90, limit = 5 
       continue
     }
     if (live.length === 1) {
-      items.push({ tag, kind: 'thin', count: 1 })
+      // 只有一条但正文已有证据/出处，不算「记性不牢」——避免把扎实记忆误报为盲区。
+      if (!hasEvidence(live[0], bodies)) items.push({ tag, kind: 'thin', count: 1 })
       continue
     }
     const newest = live.reduce((latest, node) => (String(node.created ?? '') > String(latest ?? '') ? node.created : latest), '')
@@ -423,7 +441,7 @@ export function blindSpotLine(items) {
   if (!Array.isArray(items) || !items.length) return ''
   const parts = items.map((item) => {
     if (item.kind === 'gap') return `${item.tag}（旧结论已被推翻、没有替代）`
-    if (item.kind === 'thin') return `${item.tag}（只有 1 条）`
+    if (item.kind === 'thin') return `${item.tag}（只有 1 条且缺证据）`
     return `${item.tag}（${item.days} 天没有新证据）`
   })
   return `- 盲区：${parts.join('、')} —— 动手前先 \`pdsh_memory_search\`，查不到就先问人，不要凭印象断言。`

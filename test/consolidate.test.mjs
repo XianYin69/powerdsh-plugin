@@ -282,4 +282,24 @@ describe('盲区：知道自己不知道', () => {
     assert.match(blindSpotLine(spots), /盲区/)
     assert.equal(blindSpotLine([]), '', '没有盲区就是空字符串')
   })
+
+  test('单条但有证据/出处，不算 thin；没 body 才误报', () => {
+    const strong = node('strong', '扎实经验', ['solid-tag'], { created: '2026-12-12T00:00:00.000Z' })
+    const weak = node('weak', '空经验', ['weak-tag'], { created: '2026-12-12T00:00:00.000Z' })
+    const bodies = new Map([
+      ['strong', '# 扎实经验\n\n结论：这样修。\n\n## 证据\n实测可复现。\n\n## 出处\nhost/x.js'],
+      ['weak', '# 空经验'],
+    ])
+    const opts = { now, staleDays: 90, bodies: (n) => bodies.get(n.id) ?? '' }
+    const kinds = Object.fromEntries(blindSpots([strong, weak], opts).map((s) => [s.tag, s.kind]))
+    assert.equal(kinds['solid-tag'], undefined, '有证据的单条不是盲区')
+    assert.equal(kinds['weak-tag'], 'thin', '没证据的单条仍是盲区')
+    assert.match(blindSpotLine(blindSpots([weak], opts)), /只有 1 条且缺证据/)
+  })
+
+  test('consolidatedFrom 视为有证据，即使没读正文', () => {
+    const merged = node('merged', '合并来的结论', ['merged-tag'], { consolidatedFrom: ['old-a', 'old-b'] })
+    const kinds = Object.fromEntries(blindSpots([merged], { now }).map((s) => [s.tag, s.kind]))
+    assert.equal(kinds['merged-tag'], undefined, '合并节点带来源，不算 thin')
+  })
 })

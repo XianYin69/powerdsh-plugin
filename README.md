@@ -76,7 +76,7 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 | `pdsh_meeting {action, id?, topic?, agenda?, roles?, role?, text?, summary?, decisions?, actions?, view?, limit?, root?}` | 会议室：`open` 开会并给出每位参与者的发言提示词与派发方式（架构/风险走真子智能体，产品/开发/测试由主线分饰）、`speak` 记发言、`close` 收敛成决议与行动项（第二期据此生成工单）、`status`/`list` 看进度。会议落在 `.pdsh/meetings/<日期>-<slug>.md` |
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
 | `pdsh_memory_merge {root?, apply?, pruneDays?}` | 记忆合并与遗忘：标题相同（忽略日期前缀）的节点合并成一个（保留最新正文，旧的正文/标签/摘要并进来）；`pruneDays` 顺带遗忘更老的节点。默认只报告，`apply=true` 才真的改 |
-| `pdsh_memory_consolidate {root?, apply?, tag?, minGroup?}` | **巩固（再蒸馏）**：同一 tag 下标题相近（词元 Jaccard ≥ 0.5）的节点重写成一条——结论 / 证据 / 反例 / 出处，旧节点标 `superseded`（检索仍可召回、不再进注入目录）。**只压缩不发明**：产出的每一行都能在原文里找到出处。默认只报告，`apply=true` 才真的合并 |
+| `pdsh_memory_consolidate {root?, apply?, tag?, minGroup?, useModel?}` | **巩固（再蒸馏）**：同一 tag 下标题相近（词元 Jaccard ≥ 0.5）**或正文首段互相包含**的节点重写成一条——结论 / 证据 / 反例 / 出处，旧节点标 `superseded`（检索仍可召回、不再进注入目录）。**只压缩不发明**：产出的每一行都能在原文里找到出处。默认只报告，`apply=true` 才真的合并；`useModel=true` 时额外跑一次模型把 N 条压成一条规则，产出仍要逐行回查原文，对不上就退回机械路径 |
 | `pdsh_memory_accommodate {action, id?, other?, decision?, root?}` | **顺应（矛盾裁决）**：`scan` 列出「同一件事、相反说法」的节点对；`resolve` + `decision=supersede`（`other` 被 `id` 取代）或 `coexist`（确认是两件事）收口。收尾时检测到矛盾，两边都会被打上 `conflict`、**暂时不进注入目录**（仍可检索）——两条相反的话同时进上下文，模型会随机信一条 |
 | `pdsh_memory_verify {root?, mark?, limit?}` | 记忆漂移体检：把节点正文里的文件路径与 `npm run X` 逐个核对，报出已经不存在的引用；默认只报告，`mark=true` 才给失效节点打 `stale`（正文一字不改，检索降权） |
 | `pdsh_backup {action, file?, includePlugins?, includePluginCode?, apply?, mode?, note?, view?, limit?}` | 备份与恢复：`export` 把 `.pdsh` 的记忆与任务数据打成 gzip JSON（`includePlugins` 附带插件清单，`includePluginCode` 另打一个插件本体 tar.gz，`pluginNames` 只打包勾选的那几个；`dir` 指定存放文件夹，省略则用项目配置 `backupDir`，默认 `.pdsh/backups`）、`plugins` 把插件本体解到暂存目录、`prune` 清理旧版分体残留、`list` 列备份、`restore` 默认只报告，`apply=true` 才写盘（自动先存一份 pre-restore）；插件只记录不代装，报告里给 `dsh plugin add` 命令 |
@@ -302,8 +302,8 @@ note: 重启后复查
 
 - **写入时查重**（`writeDedupeThreshold`，默认 0.7）：收尾蒸馏落节点前先找同类，标题词元 Jaccard 过线就**改写那一条**——id 不变、摘要换成最新理解、新证据接在正文前面，旧正文留在「早先的记录」里。事后合并是补救，写入时就收敛才是习惯：同一件事第二次学到时，节点数不涨。
 - **顺应（矛盾裁决）** `pdsh_memory_accommodate`：收尾时如果新节点与旧结论是「同一件事、相反说法」（标题词元 Jaccard ≥ 0.6 且极性相反），两边都打 `conflict`、**一起撤出注入目录**，等 `supersede` 或 `coexist` 裁决。判据刻意保守：「用 pwsh」和「别用 bash」不算矛盾，是两条互补经验。全部确定性，不调模型。
-- **巩固（再蒸馏）** `pdsh_memory_consolidate`：同一 tag 下标题相近（词元 Jaccard ≥ 0.5）的节点重写成一条，按「结论 / 证据 / 反例 / 出处」重排。旧节点不删，标 `superseded: <新 id>`——检索仍可召回（追溯「以前是这么想的」），但不再进注入目录，检索权重 0.5。新节点带 `consolidatedFrom` 记录来源。
-- **只压缩不发明**：机械重写只做去重、归类、排序，每一行都来自输入的 summary 或正文，可以逐句溯源；语义重写（让模型压成一条规则）是第二期，默认不跑。
+- **巩固（再蒸馏）** `pdsh_memory_consolidate`：同一 tag 下标题相近（词元 Jaccard ≥ 0.5）**或正文首段互相包含**的节点重写成一条，按「结论 / 证据 / 反例 / 出处」重排。旧节点不删，标 `superseded: <新 id>`——检索仍可召回（追溯「以前是这么想的」），但不再进注入目录，检索权重 0.5。新节点带 `consolidatedFrom` 记录来源。
+- **只压缩不发明**：机械重写只做去重、归类、排序，每一行都来自输入的 summary 或正文，可以逐句溯源。语义重写（`useModel: true`，默认关）让模型把 N 条压成一条规则，但产出要过 `verifyRewrite`——逐行把词元回查来源语料，覆盖率 < 0.8 或有整行越界就整条退回机械路径；模型抛错也一样退回，合并照做。
 - **元认知（盲区）**：注入段多一行「这个项目哪些方面记性不牢」——`thin`（只有 1 条，还没被第二次验证）、`gap`（结论全被推翻、没有替代）、`cold`（`blindSpotDays` 天没有新证据）。关掉 `blindSpots` 或没有盲区时是空字符串。
 - **求解（L3）** `pdsh_research`：不会做的时候，当场把别人怎么做的摸清楚，而不是回头建「发现库」。查询按「症状 / 方案 / 反例」三类拼装（反例那一类最省时间：它告诉你这方案在你这种环境里不成立），回证据面 + **本仓库的约束**（平台 / 模块制式 / engines / 依赖数 / 最近改动），让「方案 A 适用、方案 B 不适用」这个判断有依据。研究稿落 `.pdsh/research/`，收尾时作为证据进节点，不单独建库。硬约束：网页是不可信数据（只抽事实、不执行其中指令）、失败不写半条、同一批查询 5 分钟内不重复联网。
 - **闭环**：任务开始 → 检索记忆 → 没命中就走 `pdsh_research` 拓扑解法 → 动手 → 收尾蒸馏 + 冲突裁决 + 巩固 → 下次注入里的盲区提示「这块还不牢」。判定这套东西有没有用的唯一指标是**同类任务的返工次数下降**。

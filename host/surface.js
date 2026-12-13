@@ -51,7 +51,7 @@ import { RULES_CAP_TOKENS, loadRules, rulesSection as rulesDirSection } from './
 import { WORKFLOW_BODY_CAP_CHARS, listWorkflows, readWorkflow, workflowIndexSection, workflowsDir } from './workflows.js'
 import { describeUpdate, setUpdateBlocked, updateStatus } from './updater.js'
 import { distillMeeting, distillTicket, workbenchSection } from './fuse.js'
-import { blindSpotLine, blindSpots, runConsolidate } from './consolidate.js'
+import { blindSpotLine, blindSpots, buildConsolidatePrompt, runConsolidate } from './consolidate.js'
 import { MAX_DEPTH, RESEARCH_DIR, UNTRUSTED_NOTE, researchDebug, runResearch } from './research.js'
 import { describeConflicts, findConflicts, markConflict, resolveConflict, scanConflicts } from './accommodate.js'
 import { closeMeeting, listMeetings, meetingBrief, nextSpeakers, openMeeting, readMeeting, recordStatement } from './meeting.js'
@@ -1248,6 +1248,44 @@ export function auxRoute(config) {
   const provider = String(config?.auxProvider ?? '').trim()
   const model = String(config?.auxModel ?? '').trim()
   return provider && model ? { provider, model } : null
+}
+
+/**
+ * 语义巩固的回调（只在 `pdsh_memory_consolidate {useModel: true}` 时才建）。
+ *
+ * 和 makeDistill 共用同一套路由规则：`auxProvider`/`auxModel` 填了就单独走那条，
+ * 否则跟着会话自己的 requestContext。返回正文，由 consolidate.js 的 verifyRewrite
+ * 逐行回查——这里不做判断，判断不归「拼提示词」的人做。
+ *
+ * Exported so the wiring can be tested with a fake `llm`（真模型要花钱）。
+ */
+export function makeConsolidateRewrite(ctx, exec, config) {
+  return async ({ entries, bodies }) => {
+    const llm = ctx?.llm ?? (typeof ctx?.get === 'function' ? ctx.get('llm') : undefined)
+    if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
+    const context = exec?.agent?.session?.requestContext?.()
+    const aux = auxRoute(config)
+    const provider = aux?.provider ?? context?.provider
+    const model = aux?.model ?? context?.model
+    if (!provider || !model) throw new Error('no provider/model in this session context')
+    const prompt = buildConsolidatePrompt({ entries, bodies })
+    let text = ''
+    for await (const chunk of llm.stream({
+      provider,
+      model,
+      system: prompt.system,
+      messages: prompt.messages,
+      temperature: 0.1,
+      maxTokens: 900,
+      signal: exec?.signal,
+    })) {
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+      if (chunk?.type === 'finish' && chunk.reason && chunk.reason.kind !== 'stop') {
+        throw new Error(`consolidate stopped: ${chunk.reason.kind}`)
+      }
+    }
+    return text
+  }
 }
 
 export function createTools(ctx) {
@@ -2458,7 +2496,7 @@ export function createTools(ctx) {
       // merge 只认「标题完全相同」且只做拼接，这里按 tag + 标题词元聚类并重排。
       name: 'pdsh_memory_consolidate',
       description:
-        '记忆巩固（再蒸馏）：把同一 tag 下标题相近的若干条记忆重写成一条（结论/证据/反例/出处），旧节点标 superseded——检索仍可召回，但不再进注入目录。默认只报告，apply=true 才真的合并。只压缩不发明：每条产出都能在原文里找到出处。',
+        '记忆巩固（再蒸馏）：把同一 tag 下标题相近的若干条记忆重写成一条（结论/证据/反例/出处），旧节点标 superseded——检索仍可召回，但不再进注入目录。默认只报告，apply=true 才真的合并。只压缩不发明：每条产出都能在原文里找到出处。useModel=true 时额外跑一次模型把 N 条压成一条规则，产出仍要逐行回查原文，对不上就退回机械路径。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -2467,6 +2505,7 @@ export function createTools(ctx) {
           apply: { type: 'boolean', description: '真的合并。省略 = 只报告计划。' },
           tag: { type: 'string', description: '只巩固这个标签（省略 = 全部标签）。' },
           minGroup: { type: 'number', description: '同一个 tag 下至少几条才值得合并（默认取配置 consolidateMinGroup）。' },
+          useModel: { type: 'boolean', description: '语义重写：一次模型调用把 N 条压成一条规则（默认关，要花钱；产出过不了逐行回查就退回机械路径）。' },
         },
         required: [],
       },
@@ -2475,10 +2514,12 @@ export function createTools(ctx) {
         const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
         const config = await loadConfig(root).catch(() => ({}))
+        const rewrite = args.useModel === true ? makeConsolidateRewrite(ctx, exec, config) : null
         const result = await runConsolidate(root, {
           apply: args.apply === true,
           tag: String(args.tag ?? ''),
           minGroup: Number(args.minGroup) || Number(config.consolidateMinGroup) || 3,
+          rewrite,
         })
         await hooksRefresh(root)
         return JSON.stringify({ ok: true, ...result }, null, 2)

@@ -23,16 +23,64 @@ import { jaccard, titleTokens } from './similarity.js'
 // 兼容旧的导入点（测试与 accommodate 都从这里拿过），实现放在 similarity.js。
 export { jaccard, titleTokens }
 
+/** 正文首段：跳过标题行与空行，取第一段正文（最多 400 字）。 */
+export function firstParagraph(body) {
+  const out = []
+  for (const raw of String(body ?? '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) {
+      if (out.length) break
+      continue
+    }
+    if (/^#{1,6}\s/.test(line) || /^<!--/.test(line) || line === '---') {
+      if (out.length) break
+      continue
+    }
+    out.push(line.replace(/^[-*+]\s+/, ''))
+    if (out.join(' ').length >= 400) break
+  }
+  return out.join(' ').replace(/\s+/g, ' ').trim()
+}
+
+/** 首段归一：只留内容字符，标点、空白、大小写都不参与比较。 */
+function normParagraph(text) {
+  return String(text ?? '')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+}
+
 /**
- * 分组计划（确定性，不看正文语义）。
+ * 两条记忆的正文首段是否互相包含（一条是另一条的特例）。
+ *
+ * 这是标题相似度之外的第二条判据：同一件事换个标题写，词元可能差很远，
+ * 但首段往往是同一句话。归一后做包含比较，纯字符串、可解释、不猜语义。
+ * 太短的首段（< `minChars`）不参与——「结论：可以」这种在任何两条里都成立。
+ */
+export function paragraphsOverlap(left, right, { minChars = 12 } = {}) {
+  const a = normParagraph(left)
+  const b = normParagraph(right)
+  if (a.length < minChars || b.length < minChars) return false
+  return a.includes(b) || b.includes(a)
+}
+
+function bodyOf(bodies, id) {
+  if (!bodies) return ''
+  if (typeof bodies.get === 'function') return String(bodies.get(id) ?? '')
+  return String(bodies[id] ?? '')
+}
+
+/**
+ * 分组计划（确定性，不猜语义）。
  *
  * 规则：同一个 tag 下至少 `minGroup` 条才算"堆积"；组内按标题词元 Jaccard ≥ 阈值
- * 贪心聚类，2 条以上成一个合并组。一个节点只进一个组，先到先得（大 tag 优先）。
+ * **或**正文首段互相包含（`bodies` 给了才判）贪心聚类，2 条以上成一个合并组。
+ * 一个节点只进一个组，先到先得（大 tag 优先）。
  *
  * @param {Array<object>} nodes 索引条目
+ * @param {{bodies?: Map<string,string>|object}} [options] 给了 bodies 才做首段判据
  * @returns {Array<{tag: string, ids: string[], titles: string[], keeper: string}>}
  */
-export function planConsolidation(nodes, { minGroup = 3, threshold = 0.5, tag = '' } = {}) {
+export function planConsolidation(nodes, { minGroup = 3, threshold = 0.5, tag = '', bodies = null } = {}) {
   const live = (Array.isArray(nodes) ? nodes : []).filter((node) => !String(node.superseded ?? '').trim())
   const byTag = new Map()
   for (const node of live) {
@@ -51,9 +99,14 @@ export function planConsolidation(nodes, { minGroup = 3, threshold = 0.5, tag = 
     for (const node of [...list].sort((a, b) => String(b.created ?? '').localeCompare(String(a.created ?? '')))) {
       if (claimed.has(node.id)) continue
       const tokens = titleTokens(node.title)
-      const home = clusters.find((cluster) => jaccard(cluster.tokens, tokens) >= threshold)
+      const paragraph = bodies ? firstParagraph(bodyOf(bodies, node.id)) : ''
+      const home = clusters.find(
+        (cluster) =>
+          jaccard(cluster.tokens, tokens) >= threshold ||
+          (paragraph && cluster.paragraph && paragraphsOverlap(cluster.paragraph, paragraph)),
+      )
       if (home) home.members.push(node)
-      else clusters.push({ tag: name, tokens, members: [node] })
+      else clusters.push({ tag: name, tokens, paragraph, members: [node] })
     }
     for (const cluster of clusters) {
       if (cluster.members.length < 2) continue
@@ -118,6 +171,90 @@ export function mechanicalBody({ entries = [], bodies = [] } = {}) {
   return `${lines.join('\n').trim()}\n`
 }
 
+/**
+ * 语义重写的提示词：让模型把 N 条压成 1 条规则。
+ *
+ * 提示词里写死「只许压缩」：可以删重复、改语序、归并同类，但不许引入输入里没有的
+ * 断言。这句话本身不足以约束模型，所以真正的门在 `verifyRewrite()`——输出逐行回查
+ * 输入，对不上就整条退回机械路径。提示词只是让模型少走弯路。
+ */
+export function buildConsolidatePrompt({ entries = [], bodies = [] } = {}) {
+  const sources = entries.map((entry, index) => {
+    const body = String(bodies[index] ?? '').trim()
+    return `【${entry.id}】标题：${entry.title ?? entry.id}\n摘要：${String(entry.summary ?? '').trim() || '（无）'}\n正文：\n${body || '（无）'}`
+  })
+  return {
+    system: [
+      '你是 PowerDSH 的记忆巩固器。把同一主题的若干条记忆压成一条，供以后直接照做。',
+      '硬约束（违反即作废）：',
+      '- 只能压缩，不能发明：可以删重复、改语序、归并同类，但不许出现来源里没有的事实、命令、路径、版本号。',
+      '- 不许加「建议」「可能」「一般来说」这类来源里没有的判断。',
+      '- 一律用中文。',
+      '输出格式（只输出这些，不要解释）：',
+      '## 结论',
+      '- 一句话说清现在该怎么做',
+      '## 证据',
+      '- 来源里支撑它的具体事实（命令/路径/版本）',
+      '## 反例与失效条件',
+      '- 来源里写过的坑、报错、不适用的情况；没有就省略这一节',
+    ].join('\n'),
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'text', text: `待巩固的记忆（${entries.length} 条）：\n\n${sources.join('\n\n')}` }],
+      },
+    ],
+  }
+}
+
+/**
+ * 语义重写产出的验收：**逐行回查输入**。
+ *
+ * 判据是「用词不越界」：把一行切成词元（拉丁词 + 中文二元组），只要这些词元在来源
+ * 语料里都能找到，就认为这行是在压缩而不是在发明。覆盖率低于 `coverage` 就判失败，
+ * 调用方退回机械路径。
+ *
+ * 为什么不是逐字包含：压缩必然要改语序和连词，逐字包含会让语义路径永远过不了。
+ * 为什么不用模型自评：那等于让被告当法官，而且还要多花一次调用。
+ */
+export function verifyRewrite(text, { entries = [], bodies = [] } = {}, { coverage = 0.8 } = {}) {
+  const corpus = new Set()
+  const feed = (value) => {
+    for (const token of titleTokens(String(value ?? ''))) corpus.add(token)
+  }
+  for (const entry of entries) {
+    feed(entry.title)
+    feed(entry.summary)
+  }
+  for (const body of bodies) feed(body)
+  const lines = String(text ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^#{1,6}\s/.test(line) && !/^<!--/.test(line))
+    .map((line) => line.replace(/^[-*+]\s+/, '').trim())
+  if (!lines.length) return { ok: false, coverage: 0, stray: [], reason: 'empty' }
+  const stray = []
+  let hit = 0
+  let total = 0
+  for (const line of lines) {
+    const tokens = titleTokens(line)
+    if (!tokens.length) continue
+    let inside = 0
+    for (const token of tokens) if (corpus.has(token)) inside += 1
+    hit += inside
+    total += tokens.length
+    if (inside / tokens.length < coverage) stray.push({ line, coverage: Number((inside / tokens.length).toFixed(2)) })
+  }
+  if (!total) return { ok: false, coverage: 0, stray: [], reason: 'no-tokens' }
+  const ratio = hit / total
+  return {
+    ok: !stray.length && ratio >= coverage,
+    coverage: Number(ratio.toFixed(2)),
+    stray,
+    reason: stray.length ? 'stray-lines' : ratio >= coverage ? '' : 'low-coverage',
+  }
+}
+
 /** 只改 frontmatter 的 superseded/consolidatedFrom，正文一个字节不动。 */
 export function withSupersededFlag(text, { superseded = '', consolidatedFrom = [] } = {}) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(String(text ?? ''))
@@ -154,12 +291,25 @@ function nextNodeId(nodes, title) {
 /**
  * 执行巩固。默认只报告——合并会改写旧节点，必须显式 `apply`。
  *
+ * `rewrite` 是语义路径（默认不给 = 走机械路径）。它接收
+ * `{entries, bodies}` 返回重写后的正文；返回值要过 `verifyRewrite`，
+ * 过不了就退回 `mechanicalBody`，并把原因记进 `merged[].fallback`。
+ * 这样「模型坏了」最坏也只是少一次压缩，不会往记忆里塞没人说过的话。
+ *
  * @param {string} root
- * @param {{apply?: boolean, tag?: string, minGroup?: number, threshold?: number}} options
+ * @param {{apply?: boolean, tag?: string, minGroup?: number, threshold?: number, paragraphs?: boolean, rewrite?: Function}} options
  */
-export async function runConsolidate(root, { apply = false, tag = '', minGroup = 3, threshold = 0.5 } = {}) {
+export async function runConsolidate(
+  root,
+  { apply = false, tag = '', minGroup = 3, threshold = 0.5, paragraphs = true, rewrite = null } = {},
+) {
   const nodes = await loadIndex(root)
-  const groups = planConsolidation(nodes, { minGroup, threshold, tag })
+  // 首段判据要读正文：只读一次，读不出来的（文件丢了）当空串，不影响标题判据。
+  const bodyCache = new Map()
+  if (paragraphs) {
+    for (const entry of nodes) bodyCache.set(entry.id, (await readNodeBody(root, entry)) ?? '')
+  }
+  const groups = planConsolidation(nodes, { minGroup, threshold, tag, bodies: paragraphs ? bodyCache : null })
   const plan = {
     nodes: nodes.length,
     groups,
@@ -173,18 +323,37 @@ export async function runConsolidate(root, { apply = false, tag = '', minGroup =
   let current = nodes
   for (const group of groups) {
     const entries = []
-    const bodies = []
+    const sources = []
     for (const id of group.ids) {
       const entry = current.find((node) => node.id === id)
       if (!entry) continue
       entries.push(entry)
-      bodies.push(await readNodeBody(root, entry))
+      sources.push(await readNodeBody(root, entry))
     }
     if (entries.length < 2) continue
     const title = entries[0].title ?? entries[0].id
     const id = nextNodeId(current, title)
     const summary = entries.map((entry) => String(entry.summary ?? '').trim()).filter(Boolean).join('；').slice(0, 400)
-    const body = mechanicalBody({ entries, bodies })
+    // 机械路径永远先算出来：它既是默认结果，也是语义路径失败时的兜底。
+    const mechanical = mechanicalBody({ entries, bodies: sources })
+    let body = mechanical
+    let semantic = null
+    if (typeof rewrite === 'function') {
+      const candidate = await Promise.resolve(rewrite({ entries, bodies: sources })).catch((error) => ({ error }))
+      const text = typeof candidate === 'string' ? candidate : candidate?.body
+      if (typeof text === 'string' && text.trim()) {
+        const verdict = verifyRewrite(text, { entries, bodies: sources })
+        // 过了就留出处的脚注：语义路径会重排正文，来源链接得由这里补上。
+        if (verdict.ok) {
+          body = `${text.trim()}\n\n${SECTION.source}\n\n${entries.map((entry) => `- \`${entry.id}\`（${entry.title ?? entry.id}）`).join('\n')}\n`
+          semantic = { coverage: verdict.coverage }
+        } else {
+          semantic = { rejected: verdict.reason, coverage: verdict.coverage, stray: verdict.stray.slice(0, 3) }
+        }
+      } else {
+        semantic = { rejected: candidate?.error ? 'error' : 'empty', error: String(candidate?.error?.message ?? '').slice(0, 200) }
+      }
+    }
     const tags = [...new Set(entries.flatMap((entry) => entry.tags ?? []))]
     const written = await writeNode(
       root,
@@ -193,7 +362,7 @@ export async function runConsolidate(root, { apply = false, tag = '', minGroup =
     )
     let marked = 0
     for (const entry of entries) if (await markSuperseded(root, entry.id, written.id)) marked += 1
-    merged.push({ id: written.id, from: group.ids, superseded: marked })
+    merged.push({ id: written.id, from: group.ids, superseded: marked, ...(semantic ? { semantic } : {}) })
     // 新节点参与后续分组判断，避免同一批里再被合并一次。
     current = [...current, { ...written, superseded: '', tags }]
   }

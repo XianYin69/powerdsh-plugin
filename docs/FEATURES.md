@@ -14,8 +14,8 @@
 | 机制 | 状态 |
 |---|---|
 | L1 巩固（标题+tag 聚类、机械重写、superseded） | ✅ 已实现 `host/consolidate.js` + `pdsh_memory_consolidate` |
-| L1 的「正文首段互相包含」判据 | ⬜ 未实现（第二期） |
-| L1 的语义重写（`useModel`） | ⬜ 未实现（第二期，默认不跑） |
+| L1 的「正文首段互相包含」判据 | ✅ 已实现 `firstParagraph` / `paragraphsOverlap`（`runConsolidate` 默认读正文，`paragraphs: false` 可关） |
+| L1 的语义重写（`useModel`） | ✅ 已实现 `buildConsolidatePrompt` + `verifyRewrite`（逐行回查，过不了退回机械路径），默认不跑 |
 | 写入时查重（同一件事改写旧节点，`writeDedupeThreshold`） | ✅ 已实现 `upsertNode` / `rewriteNode`，收尾时自动生效 |
 | L4 盲区（thin / gap / cold） | ✅ 已实现，进 `powerdsh:relay` 段 + `/state.learning` |
 | L2 顺应（冲突检测 + 两边撤出 + supersede/coexist 裁决） | ✅ 已实现 `host/accommodate.js` + `pdsh_memory_accommodate` |
@@ -51,10 +51,13 @@
 - 工具：`pdsh_memory_consolidate {scope?, tag?, dryRun?, apply?, useModel?}`
 - 分组（确定性，先不猜语义）：
   - 同一 `tag` 下 ≥`consolidateMinGroup` 条，且标题词元 Jaccard ≥ 0.5；
-  - 正文首段互相包含（一条是另一条的特例）——**第二期**，要读正文，先不做。
+  - 正文首段互相包含（一条是另一条的特例）——✅ 已实现：`firstParagraph` 归一后做包含比较，
+    太短（< 12 字）的首段不参与，`runConsolidate` 默认读正文，`paragraphs: false` 可关掉。
 - 重写：
   - **机械路径（默认，零模型调用）**：按「结论 / 证据 / 反例 / 失效条件」四段重排，去掉重复句，保留每条来源 id 作脚注。
   - **语义路径（`useModel: true`，默认关）**：一次调用把 N 条压成 1 条规则，输出只允许**压缩与归并**，出现原文没有的断言即拒收。
+    ✅ 已实现：`buildConsolidatePrompt` 拼提示词、`verifyRewrite` 逐行回查（词元覆盖率 < 0.8
+    或整行越界即拒），拒收/抛错/空产出都退回机械路径，合并照做——「模型坏了」最坏只是少一次压缩。
 - 落盘：新节点 `consolidatedFrom: [id...]`；旧节点不删，标 `superseded: <newId>`（可检索、不注入），保留可追溯。
 
 ### 硬约束
@@ -210,7 +213,9 @@ Bing 的 `?format=rss` 端点会把多词查询**悄悄降级成单个词**：�
 
 ## 待拍板
 
-1. L1 的语义重写（`useModel`）默认关，还是允许收尾时自动跑一次？
+1. ~~L1 的语义重写（`useModel`）默认关，还是允许收尾时自动跑一次？~~
+   → 已定：**默认关，只在显式 `useModel: true` 时跑**。它要花一次模型调用，而且机械路径已经
+   能合并——语义路径的增量价值只在「N 条压成一句该怎么做」，值不值得花要按项目自己定。
 2. L2 遇到冲突时是**停下来问人**，还是**允许主模型自己裁决并留痕**？（建议后者，但留痕必须写进节点）
 3. ~~L3 的 research 是独立工具，还是并进 `pdsh_task_start` 的返回提示里？~~
    → 已定：**独立工具**。`pdsh_task_start` 只开任务，不该顺带联网（开任务时往往还不知道要查什么，

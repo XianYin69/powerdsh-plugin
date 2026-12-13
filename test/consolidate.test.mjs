@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { blindSpotLine, blindSpots, jaccard, mechanicalBody, planConsolidation, runConsolidate, titleTokens, withSupersededFlag } from '../host/consolidate.js'
+import { blindSpotLine, blindSpots, buildConsolidatePrompt, firstParagraph, jaccard, mechanicalBody, paragraphsOverlap, planConsolidation, runConsolidate, titleTokens, verifyRewrite, withSupersededFlag } from '../host/consolidate.js'
 import { injectText, loadIndex, readNodeBody, search, writeNode } from '../host/memory.js'
 import { authorizeProject } from '../host/project.js'
 import { cleanupAll, isolateHome, makeRepo, read } from './helpers.mjs'
@@ -148,6 +148,119 @@ describe('runConsolidate：节点数应该下降', () => {
     for (const id of fresh.consolidatedFrom) assert.ok(body.includes(id), `出处里有 ${id}`)
     const raw = await read(path.join(root, '.pdsh', 'nodes', `${fresh.id}.md`))
     assert.match(raw, /consolidatedFrom:/)
+  })
+})
+
+describe('首段判据：标题不像但说的是同一件事', () => {
+  test('firstParagraph 跳过标题行、取第一段', () => {
+    const body = '\n# 标题\n\n先用 pwsh 跑 npm test，再决定要不要改。\n\n第二段不该被取到\n'
+    assert.equal(firstParagraph(body), '先用 pwsh 跑 npm test，再决定要不要改。')
+    assert.equal(firstParagraph('# 只有标题\n'), '')
+    assert.equal(firstParagraph(''), '')
+  })
+
+  test('归一后互相包含才算，短首段不算', () => {
+    const a = 'npm test 走 pwsh，因为 cmd 会剥引号。'
+    const b = 'npm test 走 pwsh,因为 cmd 会剥引号' // 标点不同，归一后相同
+    assert.equal(paragraphsOverlap(a, b), true)
+    assert.equal(paragraphsOverlap('结论：可以', '结论：可以'), false, '太短的句子不算')
+    assert.equal(paragraphsOverlap(a, '完全是另一件事的正文内容'), false)
+  })
+
+  test('标题不像、首段相同 → 也能成组（bodies 给了才判）', () => {
+    const nodes = [
+      node('a', '跑测试的姿势', ['x']),
+      node('b', 'cmd 会剥引号', ['x']),
+      node('c', '完全无关的一条', ['x']),
+    ]
+    const bodies = new Map([
+      ['a', '# A\n\nnpm test 走 pwsh，因为 cmd 会剥引号。\n'],
+      ['b', '# B\n\nnpm test 走 pwsh，因为 cmd 会剥引号\n'],
+      ['c', '# C\n\nwindeployqt 要指定 release 目录\n'],
+    ])
+    const withBodies = planConsolidation(nodes, { minGroup: 3, threshold: 0.5, bodies })
+    assert.deepEqual(withBodies.flatMap((group) => group.ids).sort(), ['a', 'b'], '首段相同的两条成组，无关的不并')
+    const withoutBodies = planConsolidation(nodes, { minGroup: 3, threshold: 0.5 })
+    assert.deepEqual(withoutBodies, [], '不给 bodies 就只按标题判，不误合并')
+  })
+})
+
+describe('语义重写：产出必须过逐行回查', () => {
+  const entries = [
+    { id: 'a', title: 'Windows 下跑测试要用 pwsh', summary: 'npm test 走 pwsh' },
+    { id: 'b', title: 'Windows 下跑测试不要用 bash', summary: 'bash 会报错' },
+  ]
+  const bodies = ['npm test 走 pwsh', 'bash 在 Windows 上会报错']
+
+  test('压缩过得了，发明过不了', () => {
+    const compressed = '## 结论\n- Windows 下跑测试要用 pwsh，不要用 bash\n## 证据\n- npm test 走 pwsh\n- bash 在 Windows 上会报错'
+    const good = verifyRewrite(compressed, { entries, bodies })
+    assert.equal(good.ok, true, JSON.stringify(good))
+    assert.equal(good.stray.length, 0)
+
+    const invented = '## 结论\n- Windows 下跑测试要用 pwsh\n## 证据\n- 建议升级到 Node 22 并用 pnpm 安装依赖'
+    const bad = verifyRewrite(invented, { entries, bodies })
+    assert.equal(bad.ok, false, '凭空多出的结论必须被拦下')
+    assert.ok(bad.stray.some((item) => item.line.includes('Node 22')), '指出是哪一行越界了')
+  })
+
+  test('空产出不算通过', () => {
+    assert.equal(verifyRewrite('', { entries, bodies }).ok, false)
+    assert.equal(verifyRewrite('## 结论\n', { entries, bodies }).reason, 'empty')
+  })
+
+  test('提示词里写死了「只能压缩」', () => {
+    const prompt = buildConsolidatePrompt({ entries, bodies })
+    assert.match(prompt.system, /只能压缩，不能发明/)
+    assert.match(prompt.messages[0].content[0].text, /【a】/)
+    assert.match(prompt.messages[0].content[0].text, /【b】/)
+  })
+})
+
+describe('runConsolidate 的语义路径', () => {
+  async function seed() {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'consolidate-semantic' })
+    await authorizeProject(root)
+    await writeNode(root, { title: 'Windows 下跑测试要用 pwsh', summary: 'npm test 走 pwsh', body: 'npm test 走 pwsh\n', tags: ['windows', 'test'] }, 'task-1')
+    await writeNode(root, { title: 'Windows 下跑测试不要用 bash', summary: 'bash 会报错', body: 'bash 在 Windows 上会报错\n', tags: ['windows', 'test'] }, 'task-2')
+    await writeNode(root, { title: 'Windows 下跑测试的坑', summary: '路径要用反斜杠', body: '路径要用反斜杠\n', tags: ['windows', 'test'] }, 'task-3')
+    return { root }
+  }
+
+  test('重写通过 → 用语义正文，并补上出处', async () => {
+    const { root } = await seed()
+    const rewrite = async ({ entries }) => `## 结论\n- ${entries.map((entry) => entry.summary).join('；')}`
+    const report = await runConsolidate(root, { apply: true, threshold: 0.35, rewrite })
+    const fresh = await loadIndex(root).then((list) => list.find((entry) => entry.id === report.merged[0].id))
+    const body = await readNodeBody(root, fresh)
+    assert.match(body, /## 结论/)
+    assert.match(body, /## 出处/, '语义路径也要补出处脚注')
+    for (const id of fresh.consolidatedFrom) assert.ok(body.includes(id), `出处里有 ${id}`)
+    assert.ok(report.merged[0].semantic?.coverage > 0, '报告里记了覆盖率')
+  })
+
+  test('重写发明了东西 → 退回机械路径，节点照合并且不丢证据', async () => {
+    const { root } = await seed()
+    const rewrite = async () => '## 结论\n- 建议升级到 Node 22 并用 pnpm 安装依赖'
+    const report = await runConsolidate(root, { apply: true, threshold: 0.35, rewrite })
+    const fresh = await loadIndex(root).then((list) => list.find((entry) => entry.id === report.merged[0].id))
+    const body = await readNodeBody(root, fresh)
+    assert.equal(report.merged[0].semantic?.rejected, 'stray-lines')
+    assert.doesNotMatch(body, /Node 22/, '发明的那句不能落盘')
+    assert.match(body, /bash 在 Windows 上会报错/, '机械路径的证据还在')
+  })
+
+  test('重写抛错 → 也退回机械路径，不中断合并', async () => {
+    const { root } = await seed()
+    const rewrite = async () => {
+      throw new Error('llm service unavailable')
+    }
+    const report = await runConsolidate(root, { apply: true, threshold: 0.35, rewrite })
+    assert.equal(report.applied, true)
+    assert.equal(report.merged[0].semantic?.rejected, 'error')
+    const fresh = await loadIndex(root).then((list) => list.find((entry) => entry.id === report.merged[0].id))
+    assert.match(await readNodeBody(root, fresh), /## 出处/)
   })
 })
 

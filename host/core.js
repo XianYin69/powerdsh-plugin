@@ -83,6 +83,15 @@ export const DEFAULT_CONFIG = {
   scopeDeclare: true,
   // 项目规则 .pdsh/rules.md 注入（默认开，缺文件时不占预算）。
   relayRules: true,
+  // 规则目录的 token 预算：.pdsh/rules/*.md + 老 rules.md + 模式级 rules（超了按行截断）。
+  rulesTokens: 900,
+  // 工作流索引注入（.pdsh/workflows/*.md 的名字 + 一行说明；正文按需 pdsh_workflow 取）。
+  workflows: true,
+  // 全局记忆（~/.dsh/powerdsh/nodes）注入开关：跨项目的经验，与项目记忆分开算预算。
+  globalMemory: true,
+  globalMemoryTokens: 800,
+  // 全局蒸馏：把不属于某个项目的经验写进全局记忆（默认开）。
+  globalDistill: true,
   // 注入瘦身：记忆目录同标题去重 + 条数上限（确定性，不影响前缀稳定性）。
   injectSlim: true,
   injectMaxEntries: 40,
@@ -105,6 +114,18 @@ export const DEFAULT_CONFIG = {
   computerBudget: 40,
   // 注入目录里每条摘要的截断长度（字符）。越短越省；正文始终能 pdsh_memory_get 取回。
   injectSummaryChars: 32,
+  // 巩固：同一个 tag 下至少几条才值得再蒸馏成一条（少于这个数说明还没堆积）。
+  consolidateMinGroup: 3,
+  // 顺应：收尾时检查新节点与旧结论是否"同一件事、相反说法"，命中就两边都撤出注入目录等裁决。
+  conflictCheck: true,
+  // 写入时查重：新蒸馏的节点与现存节点标题相似度 ≥ 这个值就改写旧节点，不新建（0 = 关）。
+  writeDedupeThreshold: 0.7,
+  // 元认知盲区：把「只有一条 / 长期没新证据 / 旧结论被推翻没替代」的 tag 注入一行。
+  blindSpots: true,
+  // 超过这么多天没有新证据的 tag 算「可能过时」。
+  blindSpotDays: 90,
+  // 求解（L3）：任务执行时联网拓扑解空间。关掉后 pdsh_research 直接拒绝，不联网。
+  research: true,
   // 续推去重：同一 taskId 刚投递过就不重复排队（重复投递 = 重复跑一轮 = 重复付钱）。
   continueDedupeMs: 60000,
   // 到线压缩后落一条 checkpoint 记忆节点：压缩丢掉的那段上下文靠它「想起来」，
@@ -368,7 +389,35 @@ export async function writeSessionContinueMode(sessionId, mode) {
   }))
 }
 
-export const pdshDir = (root) => path.join(root, PDSH_DIR)
+/**
+ * 全局作用域哨兵。
+ *
+ * 项目级的东西都长在 `<root>/.pdsh/` 下；全局级的长在 `~/.dsh/powerdsh/` 下。
+ * 与其把每个函数都改成「project | global」双实现，不如让 `pdshDir()` 认一个
+ * 哨兵根：传 GLOBAL_SCOPE 就落到全局目录，其余路径派生（nodes/index/modes/rules/
+ * workflows/config）全部自动跟着走，老的调用点一行都不用改。
+ *
+ * 全局作用域没有 git：提交、worktree、任务这些都只属于项目。
+ */
+export const GLOBAL_SCOPE = '~global'
+export const isGlobalScope = (root) => String(root ?? '') === GLOBAL_SCOPE
+/** 把 scope 参数解析成真正的根：global → 哨兵，project → 会话根。 */
+export function scopeRoot(scope, projectRoot) {
+  return String(scope ?? '').toLowerCase() === 'global' ? GLOBAL_SCOPE : projectRoot
+}
+
+export const globalDir = () => path.join(dshHome(), 'powerdsh')
+export const pdshDir = (root) => (isGlobalScope(root) ? globalDir() : path.join(root, PDSH_DIR))
+
+/**
+ * 把「相对 .pdsh 的路径」（节点文件里记的就是 `.pdsh/nodes/<id>.md`）解析成绝对路径。
+ * 全局作用域下 `.pdsh/` 前缀换成 `~/.dsh/powerdsh/`，所以同一份索引格式两边通用。
+ */
+export function resolveScopedPath(root, relative) {
+  const text = String(relative ?? '')
+  if (!isGlobalScope(root)) return path.join(root, text)
+  return path.join(globalDir(), text.replace(/^\.pdsh[\\/]/, ''))
+}
 export const configPath = (root) => path.join(pdshDir(root), 'config.json')
 export const statePath = (root) => path.join(pdshDir(root), 'state.json')
 export const nodesDir = (root) => path.join(pdshDir(root), 'nodes')
@@ -565,6 +614,9 @@ export async function validateProject(root) {
 
 export async function loadConfig(root) {
   const cfg = await readJson(configPath(root), null)
+  // 全局作用域没有「项目授权」这回事：它一存在就是启用状态，
+  // 否则全局记忆/提示词会被项目的 enabled:false 语义误伤。
+  if (isGlobalScope(root)) return { ...DEFAULT_CONFIG, ...(cfg ?? {}), enabled: cfg?.enabled !== false }
   return { ...DEFAULT_CONFIG, ...(cfg ?? {}) }
 }
 

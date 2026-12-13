@@ -62,7 +62,7 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 
 | 工具 | 作用 |
 |---|---|
-| `pdsh_run {code, shell?, cwd?, timeoutMs?, persist?}` | 直接执行代码：默认 PowerShell，也能 `shell=node` / `shell=python`；返回 stdout / stderr / 退出码的纯文本（首行 `exit <码> · <耗时> · <解释器>`），**没有 JSON 信封**。`persist` 默认开：本会话里 `cd` 到的目录与被改过的环境变量带到下一次调用（PowerShell 用包装脚本回放，node/python 用 spawn 的 cwd/env）。单流上限 200000 字符、默认超时 120 秒 |
+| `pdsh_run {code?, shell?, cwd?, timeoutMs?, persist?, browser?}` | 直接执行代码，或与浏览器直通数据。返回纯文本（不是 JSON）。**跑代码**：默认 PowerShell，也能 `shell=node` / `shell=python`；首行 `exit <码> · <耗时> · <解释器>`。`persist` 默认开：本会话里 `cd` 到的目录与被改过的环境变量带到下一次调用（PowerShell 用包装脚本回放，node/python 用 spawn 的 cwd/env）。单流上限 200000 字符、默认超时 120 秒。**`browser`（对象）**：CDP 与 Chrome/Edge 双向直通（默认 `127.0.0.1:9222`）——`action=launch` 起独立工位实例（`--user-data-dir` 固定在 `<DSH_HOME>/powerdsh/browser-profile`，登录态持久，不碰正在用的浏览器）、`action=list` 列标签页、`action=eval` 在目标页执行 JS 并取回结果（读；表达式里写 DOM/变量即写回页面）、`action=activate` 把目标页置前；`target` 用 id 或 url/title 子串选页，省略即第一个 page。附着已开浏览器要求它自己带了调试端口——Chrome/Edge 136 起在默认用户目录上开不了（安全收紧），所以 136+ 的主路径是先 `launch` |
 | `pdsh_workflow {action, name?, root?}` | 工作流（Kilo Code 的 workflows）：`.pdsh/workflows/<name>.md`（全局版在 `~/.dsh/powerdsh/workflows/`）。`list` 列名字 + 一行说明 + 来源，`get` 取正文照着做；同名时项目覆盖全局 |
 | `pdsh_global_distill {title, text, summary?, tags?}` | 全局蒸馏：把不属于某个具体项目的经验（工具坑、环境约定、通用流程）写进 `~/.dsh/powerdsh/nodes`，跨项目可用；不碰任何仓库、不提交 git |
 | `pdsh_update_guard {action}` | 屏蔽/恢复 DSH 桌面版自身的更新：桌面壳只在 `resources/app-update.yml` 存在时才检查更新（没有环境变量开关），`block` 把该文件改名为 `app-update.yml.disabled-by-powerdsh`，`restore` 改回来；默认 `status` 只报告 |
@@ -456,7 +456,7 @@ docs/DETAIL.md     功能说明与设计取舍
 - 自动续推仍需要**页面开着**：宿主无法往活会话追加消息（`cannot append outside a SessionStore`），指令由页面经 composer 同一条路提交。投递有守卫——输入框有草稿、有附件、或正在提交（`phase !== 'plain'`）时一律等待，绝不覆盖你正在打的字。队列**落盘**（`<DSH_HOME>/powerdsh/continue-queue.json`）：2 分钟没人投递的指令不再静默丢，而是转成「续推待确认」（`continue.stale`）等你点头，关页面、重启宿主后照样带回来；只有指令指向的任务已收尾、或超过 `continueQueueMaxAgeMs`（默认 24 小时）才真的丢掉。
 - **事办完就不续推（普通 + 反思两条线都认）**：干净收尾（`completed`）且助手明确声明「无待办 / 无未完成 / 任务已完成 / 已交付」时，`continueDecision` 直接 `no-work` 不排——普通自动续推和反思强制都不再为「无未完成事项」空转。异常（`error`）收尾不能靠文案脱身，仍判没办完。
 - **反思：没办完就不许停**（`reflectEnabled`，默认开）。一轮结束后先自问一句「我是不是没把用户的事办完」，两个信号算没办完：结尾在抛疑问（句末问号、「要不要 / 需不需要」开头、短句里的「A 还是 B」），或这一轮异常结束（error / 超步数；**你自己按的取消不算**）。这时做两件事：① 把**这一轮**的流水当场蒸馏成记忆节点（`reflectDistill`，只蒸这一轮，不重蒸整份流水）；② 续推**无视**「等你回答」和轮次闸门继续推进，指令会让它先把那个疑问自己回答掉（查资料 / 读代码 / 跑命令），而不是把问题再抛回来。熔断是 `reflectMaxRounds`（默认 12），到线留一张决策卡，不静默停。
-- **决策卡仍然是真的暂停**：`ask_user_question` / `computer_ask` 是「必须你拍板」，不是「它在犯犹豫」——这种轮次照旧停下等你（dock 显示「等你回答」），任务保持打开、轮次保留，只做蒸馏。所以：**要我拍板就弹卡，不拍板就别问**。
+- **决策卡无限期等你拍板**：`ask_user_question` / `computer_ask` 是「必须你拍板」，不是「它在犯犹豫」——只要这一轮弹过卡（以真正调用过的工具为准，卡片文案带不带问号都一样），就停下无限期等你：不排任何续推、不受 `autoContinueMaxRounds` / `reflectMaxRounds` 熔断影响、自检红了也压不住、不留「轮次用完」卡片、没有队列 TTL 会把它自动收尾或丢弃，任务保持打开（dock 显示「等你回答」），只把这一轮蒸馏成记忆节点。只有你亲手回答或把会话切到 `close` 才会往下走。所以：**要我拍板就弹卡，不拍板就别问**。
 - - **承诺未履行也算没办完**（`reflectPromise`）：一轮**没有任何写操作**却以「如果只做三件：A → B → C」这类清单收尾，就是要用户替它开工——判成没办完，强制续推。已经改过文件的轮次里出现「下一步/后续」是回顾，不触发，所以总结轮不会自己救火。
 - **反思熔断只数「没办完」的链**：连续 N 轮没办完才熔断（`reflectMaxRounds`）；**事办完的那一轮（`completed`）打破链条，轮次重置**——已完成的会话不会把 12 轮烧完。异常（`error`）收尾仍是同一条链，不重置。
 - 反思的现场证据在 `/pdsh/api?action=state` 的 `reflect` 段：`score`（最近一次续推概率与命中的证据）、`calibration`（分数段样本与实际动手率）、`checked`（判了几轮）、`unfulfilled`（判成没办完几轮）、`forced`（真的无视闸门逼了几次续推）、`deferred`（决策卡停下等你的次数）、`distilled`（蒸出几个节点）。

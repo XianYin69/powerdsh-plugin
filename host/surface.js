@@ -44,6 +44,7 @@ import { createRetryController, readRetryConfig, writeRetryConfig } from './retr
 import { buildCodeMap, loadCodeMap, saveCodeMap, sliceFile } from './codemap.js'
 import { estimateUsage, extractUsage } from './tokens.js'
 import { SHELL_NAMES, formatExec, resetShellState, runProgram } from './exec.js'
+import { runBrowser } from './browser.js'
 import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
 import { extractTodos, readRules, readTodos, rulesSection, saveTodos, todoSection } from './relay.js'
@@ -2907,7 +2908,11 @@ export function createTools(ctx) {
       // 不能叫 `run_code`：那是宿主 PTC 传输的保留名，注册会抛错（见 EXEC_POLICY 注释）。
       name: 'pdsh_run',
       description:
-        '直接执行一段代码，返回 stdout / stderr / 退出码（纯文本，不是 JSON）。默认 PowerShell；也能跑 Node 或 Python。适合一条命令就能回答的事：查状态、跑测试、批量文件操作。一次调用里把相关几步串起来跑，别一条命令一次往返。',
+        '直接执行代码，或附着已打开的浏览器直通数据。返回纯文本（不是 JSON）。' +
+        '默认跑代码：PowerShell，也能 Node / Python，首行 `exit <码> · <耗时> · <解释器>`。' +
+        '给 `browser`（对象）就走 CDP 附着本机已开的 Chrome/Edge：`action=list` 列标签页、' +
+        '`action=eval` 在目标页执行 JS 并取回结果（读，表达式里写 DOM/变量即写回页面）、' +
+        '`action=activate` 把目标页置前。适合一条命令就能回答的事，一次调用把相关几步串起来跑。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -2915,13 +2920,33 @@ export function createTools(ctx) {
           code: { type: 'string', description: '要执行的代码正文。多行直接换行，不需要自己转义引号。' },
           shell: { type: 'string', description: `解释器：${SHELL_NAMES.join(' | ')}，默认 pwsh。` },
           cwd: { type: 'string', description: '工作目录，默认当前项目根。' },
-          timeoutMs: { type: 'number', description: '超时毫秒数，默认 120000。超时会结束进程并在结果里标注。' },
+          timeoutMs: { type: 'number', description: '超时毫秒数，默认 120000（跑代码）/ 15000（browser）。超时会结束进程并在结果里标注。' },
           persist: { type: 'boolean', description: '默认 true：本会话里 cd 到的目录与被改过的环境变量带到下一次调用。false = 干净的一次性执行并清掉已有状态。' },
+          browser: {
+            type: 'object',
+            description: 'CDP 与浏览器双向直通数据。给了它就忽略 code/shell 等执行面参数。',
+            additionalProperties: false,
+            properties: {
+              action: { type: 'string', description: 'launch 起独立工位实例（默认目录被 Chrome/Edge 136+ 封了调试端口，这是主路径）| list 列标签页 | eval 在目标页执行 JS 并取回结果 | activate 把目标页置前。默认 list。' },
+              target: { type: 'string', description: '目标页：id 精确匹配，或 url/title 子串。省略 = 第一个 page。' },
+              expression: { type: 'string', description: 'action=eval 时执行的 JS 表达式，returnByValue 取回；表达式里写 DOM/变量即写回页面。' },
+              host: { type: 'string', description: 'CDP 主机，默认 127.0.0.1。' },
+              port: { type: 'number', description: 'CDP 端口，默认 9222。' },
+              timeoutMs: { type: 'number', description: '超时毫秒数，默认 15000。' },
+              profileDir: { type: 'string', description: 'launch 用的独立 --user-data-dir；省略 = <DSH_HOME>/powerdsh/browser-profile（固定，登录态持久）。' },
+              exe: { type: 'string', description: '浏览器 exe 路径；省略则自动探测 Edge/Chrome 的常见安装位置。' },
+            },
+          },
         },
-        required: ['code'],
+        anyOf: [{ required: ['code'] }, { required: ['browser'] }],
       },
       output,
       execute: async (args, exec) => {
+        if (args.browser) {
+          const cfg = args.browser
+          const profileDir = cfg.profileDir ?? path.join(globalDir(), 'browser-profile')
+          return runBrowser({ ...cfg, profileDir })
+        }
         const cwd = args.cwd ? path.resolve(String(args.cwd)) : ((await sessionRoot(ctx, exec)) ?? process.cwd())
         const session = exec?.agent?.session
         const sid = session?.id ?? session?.header?.id

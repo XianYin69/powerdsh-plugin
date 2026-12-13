@@ -1,5 +1,156 @@
-# PowerDSH bundle patch: one dual-face row (host services + web client face).
+# PowerDSH bundle patch — two rows.
+#
+# 1. `powerdsh`: the dual-face host row. 31 `pdsh_*` tools, the `/pdsh/api`
+#    route, the injected prompt sections, and the right-sidebar client face.
+# 2. `preset-pdsh`: an agent preset that composes an agent AROUND those tools.
+#
+# A preset only chooses which built-in rows an agent mounts. The `pdsh_*` tools
+# come from the host row above, so they exist in every preset — switching preset
+# never takes them away. What `pdsh` adds is the *complement* pdsh needs to be
+# worth anything:
+#
+#   - fs + fs-search      → pdsh_code_map/slice locate, but something must edit;
+#   - todo + goal         → the continuation loop needs a plan to continue;
+#   - subagent + workflow → `pdsh_fanout` hands slices to real child agents;
+#   - ask-user            → pdsh treats a question as a pause, not a finish;
+#   - skill-filesystem    → `pdsh_skill`'s dsh target is only scanned if mounted;
+#   - present + office    → deliverables a human can open.
+#
+# It deliberately mounts NO second shell: `pdsh_run` owns the exec face (plain
+# text, persistent cwd/env, no JSON envelope). If the `powerdsh` row ever fails
+# to load, switch the session to the `standard` preset — that one carries pwsh.
 - insert:
     - id: powerdsh
       name: powerdsh
       config: {}
+- insert:
+    - id: preset-pdsh
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pdsh
+        name: PowerDSH
+        description: PowerDSH 工作台：记忆优先、任务快照、拆片编排、求解与巩固。
+        order: 0
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                你是 PowerDSH 的智能体。先查记忆再动手，做完把可复用的结论蒸馏成记忆节点；记忆越用越少、越用越准，节点数是成本不是成就。
+                回答跟随用户当前使用的语言，先给结论再给理由；省字，但代码、命令、路径、报错原文一律照抄。
+                执行面走 pdsh_run，不要在回复里假装跑过命令。
+                不确定的事实先查（pdsh_memory_search、pdsh_research、读代码），查不到就说不知道，不要编。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    你处于计划模式：先把方案写完整再动手，直到用户通过 exit_plan_mode 批准或切换模式。
+
+                    先探明再规划。用只读手段（pdsh_code_map、pdsh_code_slice、grep、pdsh_memory_search、pdsh_doctor）把计划钉在真实仓库上；不要写文件、不要改配置、不要提交。
+
+                    计划要决策完整：目标与成功判据、按子系统分组的改动、公开接口/数据结构的变化、边界与失败路径、验证命令。写到另一位工程师能照着做、不需要再做设计决策为止。
+
+                    需要用户拍板的选择用 ask_user_question；能从代码或文档查出来的事实不要问。
+
+                    准备好就调用 exit_plan_mode，把完整计划 markdown 作为该轮唯一且最后的工具调用。不要用普通回复贴计划，也不要问「要不要开始」。被驳回就吸收意见重新提交。
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: true

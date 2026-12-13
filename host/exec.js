@@ -6,30 +6,75 @@
  * 返回字符串是这条链路上最省事也最不会出错的形式。
  */
 import { spawn } from 'node:child_process'
+import { statSync } from 'node:fs'
+import { StringDecoder } from 'node:string_decoder'
 
 /** 每个流最多留这么多字符，超出截断并在结果里说明。 */
 export const MAX_CAPTURE = 200_000
 export const DEFAULT_TIMEOUT = 120_000
+
+/**
+ * PowerShell 前置：把控制台输出编码钉成 UTF-8。
+ *
+ * 不钉的话，`[Console]::OutputEncoding` 是系统代码页（中文 Windows 上是 936/GBK），
+ * PowerShell 按 GBK 写 stdout、我们按 UTF-8 解码 —— 中文全是乱码，而且
+ * `Get-Location` 回传的 cwd 也会被写成乱码，下一次调用 Set-Location 直接失败。
+ * 顺带设 `[Console]::OutputEncoding` 还会把原生子进程的控制台代码页一起切到 65001。
+ *
+ * 刻意压成一行：Windows PowerShell 5.1 在报错时会把整个脚本内容回显进错误流，
+ * 行数越少噪音越少（这些行还会被 cleanNoise 精确滤掉）。
+ */
+export const PS_PRELUDE = [
+  '$__pdshUtf8 = New-Object System.Text.UTF8Encoding $false',
+  'try { [Console]::OutputEncoding = $__pdshUtf8 } catch { }',
+  'try { $OutputEncoding = $__pdshUtf8 } catch { }',
+  // 进度条不是给模型看的，而且在 5.1 上会被序列化成 CLIXML 塞进 stderr。
+  '$ProgressPreference = "SilentlyContinue"',
+].join('; ')
 
 /** PowerShell 的 -EncodedCommand 要 UTF-16LE base64：绕开引号、换行、中文的转义地狱。 */
 export function encodePowerShell(code) {
   return Buffer.from(String(code ?? ''), 'utf16le').toString('base64')
 }
 
+/**
+ * 两个 PowerShell 的启动参数不一样，是因为它们的错误流行为不同（实测）：
+ *
+ * - pwsh 7 + `-EncodedCommand`：stderr 是干净的 ANSI 文本，只有颜色码要剥。
+ * - Windows PowerShell 5.1 + `-EncodedCommand`：**任何**错误流都会被包成
+ *   `#< CLIXML ...>` 序列化 XML，而且会把整段脚本内容当错误行回显一遍。
+ *   加 `-OutputFormat Text` 也没用。换 `-Command` 之后 CLIXML 完全消失。
+ *
+ * `-Command` 走 argv 直传（spawn 不经过 cmd.exe），实测多行、双引号、单引号、
+ * 反引号、here-string、`%`/`!`/`&`/`|`/`;` 都原样执行，不需要额外转义。
+ */
 export const SHELLS = {
   pwsh: (code) => ({
     command: 'pwsh',
-    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodePowerShell(code)],
+    args: [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-OutputFormat',
+      'Text',
+      '-EncodedCommand',
+      encodePowerShell(`${PS_PRELUDE}\n${code}`),
+    ],
   }),
   powershell: (code) => ({
     command: 'powershell',
-    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodePowerShell(code)],
+    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-Command', `${PS_PRELUDE}\n${code}`],
   }),
+  // node/python 自己按 UTF-8 写；python 在中文 Windows 上默认按 GBK 写 stdout，
+  // 不钉就会 UnicodeEncodeError（连 '✓' 都打不出来）。
   node: (code) => ({ command: process.execPath, args: ['-e', String(code ?? '')] }),
-  python: (code) => ({ command: 'python', args: ['-c', String(code ?? '')] }),
+  python: (code) => ({ command: 'python', args: ['-X', 'utf8', '-c', String(code ?? '')] }),
 }
 
 export const SHELL_NAMES = Object.keys(SHELLS)
+
+/** python 解释器名：Windows 上有些安装只有 `py` 启动器。 */
+export const PYTHON_CANDIDATES = ['python', 'py']
 
 /** 截断是显式契约：调用方必须能从结果里看出「少了东西」。 */
 export function truncate(text, cap = MAX_CAPTURE) {
@@ -41,8 +86,8 @@ export function truncate(text, cap = MAX_CAPTURE) {
 /** 人读的纯文本结果，不是 JSON。 */
 export function formatExec(result) {
   const code = result.code === null || result.code === undefined ? 'null' : result.code
-  const out = truncate(result.stdout)
-  const err = truncate(result.stderr)
+  const out = truncate(cleanNoise(stripPreludeEcho(result.stdout)))
+  const err = truncate(cleanNoise(stripPreludeEcho(result.stderr)))
   const lines = [`exit ${code} · ${result.durationMs}ms · ${result.shell}`, '--- stdout ---', out.text.replace(/\s+$/, '') || '(空)']
   if (err.text.trim()) lines.push('--- stderr ---', err.text.replace(/\s+$/, ''))
   if (out.truncated || err.truncated) lines.push(`[已截断：每个流只保留前 ${MAX_CAPTURE} 字符；要完整输出请重定向到文件再读]`)
@@ -51,18 +96,76 @@ export function formatExec(result) {
   return lines.join('\n')
 }
 
+/**
+ * 抹掉 Windows PowerShell 5.1 在报错时回显的脚本正文里的 prelude 部分。
+ *
+ * 5.1 的错误消息形如 `<整段命令> : <错误>`，会把我们注入的 UTF-8 前置也印一遍，
+ * 而且按终端宽度折行（接缝处甚至切断标识符，`try` 变成 `tr` + `y`）。
+ * 所以不能按行匹配：先抹掉全部空白得到 squeezed 串并记录每个字符的原文下标，
+ * 在 squeezed 里定位 prelude，再按区间从原文里删掉。**保留行尾真正的错误信息**。
+ */
+export function stripPreludeEcho(text, prelude = PS_PRELUDE) {
+  const value = String(text ?? '')
+  const needle = String(prelude ?? '').replace(/\s+/g, '')
+  if (!needle) return value
+  const index = [] // squeezed 第 i 个字符 → 原文下标
+  let squeezed = ''
+  for (let i = 0; i < value.length; i += 1) {
+    if (!/\s/.test(value[i])) {
+      squeezed += value[i]
+      index.push(i)
+    }
+  }
+  const at = squeezed.indexOf(needle)
+  if (at === -1) return value
+  const start = index[at]
+  const end = index[at + needle.length - 1] + 1
+  return value.slice(0, start) + value.slice(end)
+}
+
+/**
+ * 去掉终端渲染噪音，模型不需要这些：
+ * - ANSI 颜色/光标序列（pwsh 7 的 Write-Error 会带 `\u001b[31;1m`）
+ * - PowerShell 的 `#< CLIXML ...>` 序列化错误流（`-OutputFormat Text` 已经避免，
+ *   但 `powershell.exe -Command` 之类外部路径仍可能塞进来）
+ */
+export function cleanNoise(text) {
+  let value = String(text ?? '')
+  // eslint-disable-next-line no-control-regex
+  value = value.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
+  const clixml = value.indexOf('#< CLIXML')
+  if (clixml !== -1) {
+    const before = value.slice(0, clixml)
+    const rest = value.slice(clixml)
+    // CLIXML 里的 <S S="Error"> 才是正文；其余 <Obj>/<PR> 是进度对象，丢掉。
+    const parts = [...rest.matchAll(/<S S="Error">([\s\S]*?)<\/S>/g)].map((match) =>
+      match[1]
+        .replace(/_x000D__x000A_/g, '\n')
+        .replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+    )
+    value = before + parts.join('\n')
+  }
+  return value
+}
+
 function collect(child, state, timerMs, onDone) {
   const started = Date.now()
   const timer = setTimeout(() => {
     state.timedOut = true
-    try {
-      child.kill()
-    } catch {
-      /* already gone */
-    }
+    killTree(child)
   }, timerMs)
+  // 必须用 StringDecoder：多字节字符被 chunk 边界切断时，逐块 toString()
+  // 会在接缝处留下 U+FFFD（实测 12 万汉字能出 10 个）。
+  const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
   const append = (chunk, key) => {
-    if (state[key].length < MAX_CAPTURE) state[key] += chunk.toString()
+    if (state[key].length >= MAX_CAPTURE) return
+    state[key] += decoders[key].write(chunk)
+  }
+  const flush = () => {
+    for (const key of ['stdout', 'stderr']) {
+      const rest = decoders[key].end()
+      if (rest && state[key].length < MAX_CAPTURE) state[key] += rest
+    }
   }
   child.stdout?.on('data', (chunk) => append(chunk, 'stdout'))
   child.stderr?.on('data', (chunk) => append(chunk, 'stderr'))
@@ -71,15 +174,48 @@ function collect(child, state, timerMs, onDone) {
   })
   child.on('close', (code) => {
     clearTimeout(timer)
+    flush()
     state.code = code
     state.durationMs = Date.now() - started
     onDone(state)
   })
 }
 
+/**
+ * 超时要连子孙一起结束。Windows 上 `child.kill()` 只杀直接子进程，
+ * `pwsh -c "npm test"` 里真正干活的 node 会活下来继续吃 CPU。
+ */
+function killTree(child) {
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {})
+      return
+    }
+    child.kill()
+  } catch {
+    /* already gone */
+  }
+}
+
+/** cwd 不存在时 spawn 会报 ENOENT，看起来像「解释器没装」——先自己查清楚。 */
+function cwdProblem(cwd) {
+  if (!cwd) return null
+  try {
+    if (!statSync(cwd).isDirectory()) return `工作目录不是目录：${cwd}`
+    return null
+  } catch {
+    return `工作目录不存在：${cwd}`
+  }
+}
+
 function spawnCollect(command, args, { cwd, timeoutMs, env, shell }) {
   return new Promise((resolve) => {
     const state = { shell, stdout: '', stderr: '', code: null, timedOut: false, error: null, durationMs: 0, timeoutMs }
+    const problem = cwdProblem(cwd)
+    if (problem) {
+      resolve({ ...state, error: problem })
+      return
+    }
     let child
     try {
       child = spawn(command, args, { cwd, env: env ?? process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -111,27 +247,52 @@ export async function runProgram({ shell = 'pwsh', code, cwd, timeoutMs = DEFAUL
 
   const state = key ? shellState(key) : null
   const persistent = Boolean(key) && (name === 'pwsh' || name === 'powershell')
-  const effectiveCwd = cwd ?? state?.cwd
+  // 上一次 cd 进去的目录可能已经被删了：这时死抱着它会让本会话之后每一次调用都失败。
+  // 记住的 cwd 失效就丢掉它，退回调用方给的目录。
+  let effectiveCwd = cwd ?? state?.cwd
+  let droppedCwd = false
+  if (!cwd && state?.cwd && cwdProblem(state.cwd)) {
+    effectiveCwd = undefined
+    droppedCwd = true
+  }
   // PowerShell 的环境变量由包装脚本回放（spawn 环境里再塞一遍会让「变化」算不出来），
   // node / python 没有包装脚本，只能靠 spawn 的 env 带过去。
   const effectiveEnv =
     !persistent && state?.env && Object.keys(state.env).length ? { ...(env ?? process.env), ...state.env } : env
+  const replay = droppedCwd ? { ...state, cwd: undefined } : state
   const marker = persistent ? `###PDSH-STATE-${Math.random().toString(36).slice(2)}###` : ''
-  const program = persistent ? wrapPowerShell(String(code ?? ''), { state, marker }) : String(code ?? '')
+  const program = persistent ? wrapPowerShell(String(code ?? ''), { state: replay, marker }) : String(code ?? '')
 
-  const attempt = async (shellName) => {
+  const attempt = async (shellName, command) => {
     const definition = SHELLS[shellName](program)
-    const raw = await spawnCollect(definition.command, definition.args, { cwd: effectiveCwd, timeoutMs, env: effectiveEnv, shell: shellName })
+    const raw = await spawnCollect(command ?? definition.command, definition.args, {
+      cwd: effectiveCwd,
+      timeoutMs,
+      env: effectiveEnv,
+      shell: shellName,
+    })
     if (!persistent) return raw
     const { stdout, next } = extractState(raw.stdout, marker)
     if (next && key) sessionState.set(key, next)
     return { ...raw, stdout }
   }
 
+  const missing = (result) => Boolean(result.error) && /ENOENT/i.test(result.error)
   const result = await attempt(name)
-  if (result.error && name === 'pwsh' && /ENOENT/i.test(result.error)) {
-    const fallback = await attempt('powershell')
-    if (!fallback.error) return fallback
+  if (missing(result)) {
+    // pwsh 缺席是常见的（只有 Windows PowerShell 5.1 的机器），静默退一级。
+    if (name === 'pwsh') {
+      const fallback = await attempt('powershell')
+      if (!fallback.error) return fallback
+    }
+    // python 也一样：有的安装只注册了 `py` 启动器。
+    if (name === 'python') {
+      for (const candidate of PYTHON_CANDIDATES) {
+        if (candidate === 'python') continue
+        const fallback = await attempt('python', candidate)
+        if (!fallback.error) return fallback
+      }
+    }
   }
   return result
 }

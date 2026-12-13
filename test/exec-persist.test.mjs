@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, rmSync } from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
 import {
   extractState,
@@ -102,4 +104,39 @@ test('不给 key 就是一次性执行：状态不跨调用', async () => {
   assert.doesNotMatch(result.stdout, /PDSH-STATE/)
   const again = await runProgram({ shell: 'pwsh', code: 'Write-Output ("[" + $env:PDSH_LEAK + "]")' })
   assert.match(again.stdout, /\[\]/)
+})
+
+test('persist：中文目录名原样带回，不被系统代码页糊掉', async () => {
+  const key = `cn-${Math.random().toString(36).slice(2)}`
+  resetShellState(key)
+  const dir = path.join(process.env.TEMP ?? process.env.TMP ?? process.cwd(), 'pdsh 中文 目录探针')
+  try {
+    mkdirSync(dir, { recursive: true })
+    const first = await runProgram({ shell: 'pwsh', code: `Set-Location -LiteralPath ${psQuote(dir)}; Write-Output 'moved'`, key })
+    if (first.error) return
+    assert.equal(first.code, 0)
+    assert.equal(shellState(key)?.cwd, dir, '状态里的 cwd 是原文，不是乱码')
+    const second = await runProgram({ shell: 'pwsh', code: 'Write-Output (Get-Location).Path', key })
+    assert.equal(second.stdout.trim().toLowerCase(), dir.toLowerCase())
+  } finally {
+    resetShellState(key)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('记住的目录被删掉之后自愈：不把之后每次调用都拖死', async () => {
+  const key = `gone-${Math.random().toString(36).slice(2)}`
+  resetShellState(key)
+  const dir = path.join(process.env.TEMP ?? process.env.TMP ?? process.cwd(), 'pdsh-gone-probe')
+  try {
+    mkdirSync(dir, { recursive: true })
+    const first = await runProgram({ shell: 'pwsh', code: `Set-Location -LiteralPath ${psQuote(dir)}; Write-Output 'moved'`, key })
+    if (first.error) return
+    rmSync(dir, { recursive: true, force: true })
+    const second = await runProgram({ shell: 'pwsh', code: 'Write-Output "alive"', key, cwd: process.cwd() })
+    assert.equal(second.error, null, '不该因为记着的目录没了就 ENOENT')
+    assert.match(second.stdout, /alive/)
+  } finally {
+    resetShellState(key)
+  }
 })

@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { MAX_CAPTURE, SHELL_NAMES, encodePowerShell, formatExec, runProgram, truncate } from '../host/exec.js'
+import {
+  MAX_CAPTURE,
+  PS_PRELUDE,
+  SHELLS,
+  SHELL_NAMES,
+  cleanNoise,
+  encodePowerShell,
+  formatExec,
+  runProgram,
+  stripPreludeEcho,
+  truncate,
+} from '../host/exec.js'
 
 test('PowerShell 命令按 UTF-16LE base64 编码，中文与换行都不丢', () => {
   const code = "Write-Output '中文'\nWrite-Output 'second'"
@@ -54,4 +65,64 @@ test('真的跑一次 node：拿到 stdout 与退出码', async () => {
 test('非零退出码如实返回，不抛异常', async () => {
   const result = await runProgram({ shell: 'node', code: 'process.exit(3)' })
   assert.equal(result.code, 3)
+})
+
+test('cleanNoise 去掉 ANSI 颜色与 PowerShell 的 CLIXML 信封', () => {
+  assert.equal(cleanNoise('\u001b[31;1mboom\u001b[0m\n'), 'boom\n')
+  const clixml =
+    '#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">' +
+    '<Obj S="progress"><MS><I64 N="SourceId">1</I64></MS></Obj>' +
+    '<S S="Error">boom_x000D__x000A_</S></Objs>'
+  const cleaned = cleanNoise(clixml)
+  assert.equal(cleaned.trim(), 'boom')
+  assert.doesNotMatch(cleaned, /CLIXML|<Objs/)
+  assert.equal(cleanNoise('plain'), 'plain')
+})
+
+test('python 钉 UTF-8：中文与 ✓ 不再 UnicodeEncodeError', async () => {
+  const result = await runProgram({ shell: 'python', code: 'print("中文测试 ✓")' })
+  if (result.error) return // 没装 python 的机器上不假绿也不假红
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stdout, /中文测试 ✓/)
+})
+
+test('chunk 边界不劈坏多字节字符：StringDecoder 而不是逐块 toString', async () => {
+  const result = await runProgram({ shell: 'node', code: 'process.stdout.write("中".repeat(120000))' })
+  assert.equal(result.code, 0)
+  assert.equal(result.stdout.length, 120000)
+  assert.equal([...result.stdout].filter((char) => char === '\uFFFD').length, 0, '接缝处不该出现替换字符')
+})
+
+test('cwd 不存在时说人话，而不是假装解释器没装', async () => {
+  const result = await runProgram({ shell: 'pwsh', code: 'Write-Output hi', cwd: 'C:/definitely/not/here/pdsh' })
+  assert.match(result.error, /工作目录不存在/)
+  assert.doesNotMatch(result.error, /ENOENT/)
+})
+
+test('PowerShell 前置钉住 UTF-8，并且关掉进度流', () => {
+  assert.match(PS_PRELUDE, /\[Console\]::OutputEncoding/)
+  assert.match(PS_PRELUDE, /\$OutputEncoding/)
+  assert.match(PS_PRELUDE, /\$ProgressPreference/)
+  const definition = SHELLS.pwsh('Write-Output hi')
+  const decoded = Buffer.from(definition.args.at(-1), 'base64').toString('utf16le')
+  assert.match(decoded, /\[Console\]::OutputEncoding/, '前置真的进了 -EncodedCommand')
+  assert.ok(definition.args.includes('-OutputFormat'), '没有 -OutputFormat Text 时错误流会被 CLIXML 包起来')
+  assert.equal(definition.args[definition.args.indexOf('-OutputFormat') + 1], 'Text')
+})
+
+test('5.1 走 -Command：-EncodedCommand 会把错误流包成 CLIXML', () => {
+  const definition = SHELLS.powershell('Write-Output hi')
+  assert.ok(definition.args.includes('-Command'), '5.1 必须走 -Command')
+  assert.ok(!definition.args.includes('-EncodedCommand'))
+  assert.match(definition.args.at(-1), /\[Console\]::OutputEncoding/, '前置也带上了')
+})
+
+test('stripPreludeEcho 抠掉 5.1 回显的脚本正文，包括被折行切断的接缝', () => {
+  const prelude = '$aaa = 1; try { $b = 2 } catch { }'
+  const echo = '$aaa = 1; try { $b = 2 } catch { }\nboom : real error'
+  assert.equal(stripPreludeEcho(echo, prelude), '\nboom : real error')
+  // 折行把 try 切成 tr / y
+  const wrapped = '$aaa = 1; tr\ny { $b = 2 } catch { }\nboom'
+  assert.equal(stripPreludeEcho(wrapped, prelude), '\nboom')
+  assert.equal(stripPreludeEcho('no prelude here', prelude), 'no prelude here')
 })

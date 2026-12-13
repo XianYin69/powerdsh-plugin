@@ -42,7 +42,7 @@ async function check(id, title, fn) {
  *   hydration: whether the persisted continue queue has been read back
  *   rebuild: repair the memory index when it drifts (default: report only)
  */
-export async function runDoctor(root, { boot = null, hydration = false, rebuild = false } = {}) {
+export async function runDoctor(root, { boot = null, hydration = false, rebuild = false, tools = null } = {}) {
   const checks = []
 
   checks.push(
@@ -53,6 +53,23 @@ export async function runDoctor(root, { boot = null, hydration = false, rebuild 
         : '拿不到 boot 信息（进程外调用？）',
     })),
   )
+
+  // 工具面只在插件自己的进程里能取到（runDoctor 也被测试与进程外调用），
+  // 拿不到就不放这一项——比放一项永远 ok 的假绿灯诚实。
+  if (tools) {
+    checks.push(
+      await check('tools', '工具注册面', async () => {
+        const registered = Array.isArray(tools.registered) ? tools.registered : []
+        const failed = Array.isArray(tools.failed) ? tools.failed : []
+        if (!registered.length && !failed.length) return { ok: false, detail: '还没有注册记录：宿主可能没走到工具注册那段' }
+        if (!failed.length) return { ok: true, detail: `${registered.length} 个工具全部注册成功` }
+        return {
+          ok: false,
+          detail: `${registered.length} 个注册成功，${failed.length} 个失败：${failed.map((item) => `${item.name}（${item.reason}）`).join('；')}`,
+        }
+      }),
+    )
+  }
 
   checks.push(
     await check('head-match', '跑的是不是最新代码', async () => {

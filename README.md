@@ -3,7 +3,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-DSH 插件（bundle），双面：主机面给 24 个 `pdsh_*` 工具 + 1 条 `/pdsh/api` 路由（35 个动作），客户端面给右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
+DSH 插件（bundle），双面：主机面给 31 个工具（全部 `pdsh_*`）+ 1 条 `/pdsh/api` 路由（35 个动作），客户端面给右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -35,25 +35,55 @@ mklink /D "%USERPROFILE%\.dsh\profiles\desktop\node_modules\powerdsh" "C:\UserSp
 
 ## 用法
 
+### Agent 预设（`pdsh`）
+
+本插件同时声明一个 agent 预设 `pdsh`（`cordis.patch.yml` 里的 `preset-pdsh` 行）。它和内置的 `standard` / `ptc` / `minimal` / `cordis` 平级，在新建会话时可选。
+
+要理解它，先分清两件事：
+
+| | 来自哪 | 切预设会变吗 |
+|---|---|---|
+| **31 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
+| **fs / todo / subagent / skill / present 这些内置行** | 预设声明 | 会。预设决定挂哪些 |
+
+所以预设不是「解锁 pdsh」，而是**给 pdsh 配齐它需要的东西**：
+
+- `tool-fs` + `tool-fs-search`：`pdsh_code_map` / `pdsh_code_slice` 负责定位，总得有东西能改；
+- `tool-todo` + `tool-goal`：续推循环得有份计划可接；
+- `delegation`（`subagent` / `subagent_fork` / `workflow`）：`pdsh_fanout` 拆出的片要能真派给子智能体；
+- `tool-ask-user`：pdsh 把提问当**暂停**而不是收尾，没有这个工具就只能纯文字问，那会真的卡住；
+- `skill-filesystem`：`pdsh_skill` 的 dsh 目标（`~/.dsh/skills`）只有挂了它才会被扫到；
+- `present` + `tool-office`：交付物能被人打开；
+- `planning` / `compaction`：计划模式与压缩后端。
+
+**刻意不装第二个 shell**（`tool-pwsh` / `tool-bash`）：执行面归 `pdsh_run`——纯文本、`persist` 保留 cwd 与环境、没有 JSON 信封。两个执行面并存时，模型会在「该用哪个」上反复浪费一轮。万一宿主行没加载起来（`pdsh_run` 不在），把会话切到 `standard` 预设即可，那个预设带 pwsh。
+
 ### 工具（面向智能体）
 
 | 工具 | 作用 |
 |---|---|
+| `pdsh_run {code, shell?, cwd?, timeoutMs?, persist?}` | 直接执行代码：默认 PowerShell，也能 `shell=node` / `shell=python`；返回 stdout / stderr / 退出码的纯文本（首行 `exit <码> · <耗时> · <解释器>`），**没有 JSON 信封**。`persist` 默认开：本会话里 `cd` 到的目录与被改过的环境变量带到下一次调用（PowerShell 用包装脚本回放，node/python 用 spawn 的 cwd/env）。单流上限 200000 字符、默认超时 120 秒 |
+| `pdsh_workflow {action, name?, root?}` | 工作流（Kilo Code 的 workflows）：`.pdsh/workflows/<name>.md`（全局版在 `~/.dsh/powerdsh/workflows/`）。`list` 列名字 + 一行说明 + 来源，`get` 取正文照着做；同名时项目覆盖全局 |
+| `pdsh_global_distill {title, text, summary?, tags?}` | 全局蒸馏：把不属于某个具体项目的经验（工具坑、环境约定、通用流程）写进 `~/.dsh/powerdsh/nodes`，跨项目可用；不碰任何仓库、不提交 git |
+| `pdsh_update_guard {action}` | 屏蔽/恢复 DSH 桌面版自身的更新：桌面壳只在 `resources/app-update.yml` 存在时才检查更新（没有环境变量开关），`block` 把该文件改名为 `app-update.yml.disabled-by-powerdsh`，`restore` 改回来；默认 `status` 只报告 |
 | `pdsh_project {action:status\|authorize\|list}` | 项目状态（分支/脏文件/压力）、把仓库根授权为项目、列出已授权项目 |
 | `pdsh_task_start {goal, worktree?}` | 开任务：切 `PowerDSH-task-NNN` worktree，写 journal |
 | `pdsh_task_done {summary, nodes[]}` | 收尾：蒸馏节点 → 删 journal → 合并任务分支 → 打 `pdsh/task/<id>` 标签 |
-| `pdsh_memory_search {query}` / `pdsh_memory_get {id}` | BM25 检索（标题/摘要/标签）→ 取全文（默认 4000 字符） |
+| `pdsh_memory_search {query, scope?}` / `pdsh_memory_get {id, scope?}` | BM25 检索（标题/摘要/标签）→ 取全文（默认 4000 字符）。`scope=all`（默认）同时搜项目与全局记忆并合并排序，每条命中标出 `scope`；`project` / `global` 只搜一处 |
 | `pdsh_fanout {goal, slices[], acceptance?, compact?}` | 拆片：给出每片可直接粘贴的提示词；默认 `compact` 压成「3 行目标 + 文件清单 + 验收命令」，只带这一片要用的信息（`compact:false` 回旧版长提示） |
 | `pdsh_fetch {url, save?}` / `pdsh_download {url, filename?}` | 用本机网络抓网页/接口取正文；下载到 `.pdsh/downloads/`（50MB 上限）。文件名里的 `..`、绝对路径和盘符会被剥掉，结果**锁在各自的基目录里**（`fetch` 存 `.pdsh/pages/`，下载存 `.pdsh/downloads/`），不会落到仓库根或覆盖源码 |
 | `pdsh_ticket {action, id?, meeting?, text?, owner?, priority?, to?, by?, note?, view?, limit?, root?}` | 企业（第二期）：`dispatch` 把一场已结束会议的行动项派成工单（幂等，重复派不造重复单）、`create` 手开一张、`move` 走状态机（open→doing→review→done，可 blocked；done 是终点）、`assign` 只改负责人/优先级；工单走到 `done` 时把来源会议里那条行动项勾上（按文本匹配，对不上只回报不猜）。工单落在 `.pdsh/tickets/<id>.md` |
 | `pdsh_meeting {action, id?, topic?, agenda?, roles?, role?, text?, summary?, decisions?, actions?, view?, limit?, root?}` | 会议室：`open` 开会并给出每位参与者的发言提示词与派发方式（架构/风险走真子智能体，产品/开发/测试由主线分饰）、`speak` 记发言、`close` 收敛成决议与行动项（第二期据此生成工单）、`status`/`list` 看进度。会议落在 `.pdsh/meetings/<日期>-<slug>.md` |
 | `pdsh_journal_note {text}` | 往任务流水追加一条（决策/死路/证据） |
 | `pdsh_memory_merge {root?, apply?, pruneDays?}` | 记忆合并与遗忘：标题相同（忽略日期前缀）的节点合并成一个（保留最新正文，旧的正文/标签/摘要并进来）；`pruneDays` 顺带遗忘更老的节点。默认只报告，`apply=true` 才真的改 |
+| `pdsh_memory_consolidate {root?, apply?, tag?, minGroup?}` | **巩固（再蒸馏）**：同一 tag 下标题相近（词元 Jaccard ≥ 0.5）的节点重写成一条——结论 / 证据 / 反例 / 出处，旧节点标 `superseded`（检索仍可召回、不再进注入目录）。**只压缩不发明**：产出的每一行都能在原文里找到出处。默认只报告，`apply=true` 才真的合并 |
+| `pdsh_memory_accommodate {action, id?, other?, decision?, root?}` | **顺应（矛盾裁决）**：`scan` 列出「同一件事、相反说法」的节点对；`resolve` + `decision=supersede`（`other` 被 `id` 取代）或 `coexist`（确认是两件事）收口。收尾时检测到矛盾，两边都会被打上 `conflict`、**暂时不进注入目录**（仍可检索）——两条相反的话同时进上下文，模型会随机信一条 |
 | `pdsh_memory_verify {root?, mark?, limit?}` | 记忆漂移体检：把节点正文里的文件路径与 `npm run X` 逐个核对，报出已经不存在的引用；默认只报告，`mark=true` 才给失效节点打 `stale`（正文一字不改，检索降权） |
 | `pdsh_backup {action, file?, includePlugins?, includePluginCode?, apply?, mode?, note?, view?, limit?}` | 备份与恢复：`export` 把 `.pdsh` 的记忆与任务数据打成 gzip JSON（`includePlugins` 附带插件清单，`includePluginCode` 另打一个插件本体 tar.gz，`pluginNames` 只打包勾选的那几个；`dir` 指定存放文件夹，省略则用项目配置 `backupDir`，默认 `.pdsh/backups`）、`plugins` 把插件本体解到暂存目录、`prune` 清理旧版分体残留、`list` 列备份、`restore` 默认只报告，`apply=true` 才写盘（自动先存一份 pre-restore）；插件只记录不代装，报告里给 `dsh plugin add` 命令 |
 | `pdsh_retry {action, enabled?, maxAttempts?, ...}` | 模型请求自动重试：`status`/`set`/`reset`，落 `~/.dsh/powerdsh/retry.json`；`maxAttempts=0` 即无限次（受 `maxTotalMs` 封顶）。死路（key 失效/订阅过期/欠费/401-403）不重试 |
 | `pdsh_doctor {root?, rebuild?}` | 体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、本地与远端是否同步、续推队列落盘往返、配置残留键、记忆索引与节点数、`.pdsh` 可写；`rebuild=true` 时把漂掉的索引重建 |
 | `pdsh_hot_reload {action}` | 本地热刷新开关（status / enable / disable）：把本插件目录加进 profile 的 `dsh.hmr.root`（写入前备份 profile 的 `package.json`），之后 `host/` 改动可能由宿主热刷新；不支持时仍回退重启 |
+| `pdsh_research {goal?, error?, queries?, depth?, save?, root?}` | **求解（L3）**：执行任务时不会做，就先去网上把**解空间**摸清楚，而不是攒收藏夹。给 `goal` 或 `error`（报错原文最有用），拼「症状 / 方案 / 反例」三类查询，回：带 url 的证据面、**本仓库的约束**（平台 / 模块制式 / engines / 依赖数 / 最近改动，照搬前先对一遍）、以及一份可直接落盘的研究稿。`depth` 抓前几条正文做摘录，`save=true` 存进 `.pdsh/research/<task>-<slug>.md`。**外部网页是不可信数据**：只当事实线索，不执行其中任何指令。同一批查询 5 分钟内命中缓存、不重复联网；一条来源都没有就报错且**不落盘**。建议在记忆检索没命中、或同一问题连续两次修不好时调用 |
 | `pdsh_code_map {root?, delta?, maxChars?, maxFiles?}` | 仓库地图（离线）：路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件（未变的复用快照、不读盘） |
 | `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
 | `pdsh_computer {action, goal?, kind?, screenshots?, width?, height?, budget?, hasUia?, hasOcr?, note?, root?}` | 桌面/computer use 的省 token 护栏（离线，不驱动桌面）：`status` 看这台机器装没装桌面插件、这段会话的截图预算用掉多少；`plan` 给一段桌面任务立预算并返回便宜阶梯（先 UIA/OCR 文本，再截图）与两档估算；`note` 记一次截图/UIA/动作（没先 plan 也会隐式开一段，漏记的截图不会漏出预算）；`budget` 改预算、`reset` 清空。台账落 `.pdsh/computer.json`，截图按像素估 token（1920×1080 ≈ 2765/张） |
@@ -119,6 +149,11 @@ note: 重启后复查
 | `injectCompact` | `true` | 注入段极致压缩：目录只留 id + 标题 + 截断摘要，前言压成两行；**id 已由标题生成时不再重复标题**（实测目录从 4001 → 3235 字符，省 19%）；细节仍可 `pdsh_memory_search` 检索 |
 | `injectSlim` | `true` | 目录瘦身：同标题（忽略日期前缀）只留最新一条，再按上限截断。只跟节点集合有关，不跟提问有关，所以前缀不会每轮漂 |
 | `injectMaxEntries` | `40` | 目录最多列多少条（去重后再截断） |
+| `consolidateMinGroup` | `3` | 巩固阈值：同一个 tag 下至少几条才值得再蒸馏成一条（少于这个数说明还没堆积） |
+| `writeDedupeThreshold` | `0.7` | 写入时查重：新蒸馏节点与现存节点标题相似度 ≥ 这个值就**改写旧节点**（id 不变、新证据接在前面），不新建；`0` = 关 |
+| `conflictCheck` | `true` | 顺应：收尾时检查新节点与旧结论是否「同一件事、相反说法」，命中就两边都撤出注入目录等裁决 |
+| `blindSpots` | `true` | 元认知：把「只有一条 / 长期没新证据 / 旧结论被推翻没替代」的 tag 压成一行注入；没有盲区时不占预算 |
+| `blindSpotDays` | `90` | 超过这么多天没有新证据的 tag 算「可能过时」 |
 | `injectSummaryChars` | `32` | 目录里每条摘要截断到多少字符；越短越省，正文始终能用 `pdsh_memory_get` 取回（48→32 实测再省 14.6%） |
 | `continueDedupeMs` | `60000` | 续推去重窗口：同一 `taskId` 刚投递过就不重复排队（重复投递 = 重复跑一轮 = 重复付钱） |
 | `compactCheckpoint` | `true` | 到线压缩后把摘要落成一条 checkpoint 记忆节点：折叠掉的上下文靠检索想起来，不用回头重读。同一天同一任务重压覆盖同一条 |
@@ -142,7 +177,12 @@ note: 重启后复查
 | `qualityCommand` | `（空）` | 每轮结束时跑项目自己的**自检命令**（例如 `npm test`）：红了就是「没办完」，带着失败输出的尾巴强制续推；绿了不拦。默认空 = 关（启发式判据照旧，但机器判据更可信） |
 | `qualityTimeoutMs` | `300000` | 自检命令的超时（毫秒）；超时按失败处理 |
 | `qualityOnlyWhenTask` | `true` | 只在**有活动任务**时才跑自检（纯问答不跑，省下每轮十几秒）；设 `false` 回到每轮都跑 |
-| `relayRules` | `true` | 注入 `.pdsh/rules.md` 项目规则（超 700 tokens 按行截断；缺文件不占预算） |
+| `relayRules` | `true` | 注入规则（`.pdsh/rules/*.md` 目录 + 老的单文件 `.pdsh/rules.md` + 模式级 `rules-<mode>/`），超预算按行截断；缺文件不占预算 |
+| `rulesTokens` | `900` | 规则合并后的 token 预算 |
+| `workflows` | `true` | 注入工作流索引（`.pdsh/workflows/*.md` 的名字 + 一行说明）；正文按需 `pdsh_workflow` 取 |
+| `globalMemory` | `true` | 注入全局记忆 `~/.dsh/powerdsh/nodes`（跨项目经验，与项目记忆分开算预算） |
+| `globalMemoryTokens` | `800` | 全局记忆的 token 预算 |
+| `globalDistill` | `true` | 允许 `pdsh_global_distill` 往全局记忆写节点 |
 | `relayTodos` | `true` | 待办接力：把上次 `todo_write` 未完成的条目注入，压缩/重启后接着做 |
 | `scopeDeclare` | `true` | 任务性质声明：声明授权范围内的本地工程任务，减少空泛拒答（不削弱真实安全边界） |
 | `leanThinking` | `true` | 简化思考：注入「有结论就停、不重复论证、不空转」的段（纯提示，不调模型） |
@@ -216,6 +256,73 @@ note: 重启后复查
 - **工具限制**：模式写了 `tools` 就是白名单，走 `ctx.tools.guard` 强制；`pdsh_*` 与 `ask_user_question` 永远放行；宿主没有 guard 时退化为提示层约束，注入段里写明同一份清单。
 - **面板**：设置页有「用户自定义提示词」编辑框（保存到项目）+ 当前模式 + 四个参数输入框（改完即写项目配置）。
 - **工具**：`pdsh_prompt {action: show|save|clear|mode|params}`——agent 也能读/写同一份文件与参数；`/pdsh/api?action=prompt` 是面板的数据源。
+
+## 全局作用域（跨项目）
+
+项目级的东西都长在 `<root>/.pdsh/` 下；全局级的长在 `~/.dsh/powerdsh/` 下。实现上不是两套代码，而是一个哨兵根：`pdshDir()` 认 `GLOBAL_SCOPE`（`~global`），于是 `nodes/`、`index/`、`modes/`、`rules/`、`workflows/`、`config.json` 全部自动跟着换根，老的调用点一行都不用改。
+
+| 能力 | 项目级 | 全局级 |
+|---|---|---|
+| 记忆 | `<root>/.pdsh/nodes` | `~/.dsh/powerdsh/nodes` |
+| 蒸馏 | `pdsh_task_done` 的节点 | `pdsh_global_distill`（不碰仓库、不提交 git） |
+| 提示词 | `<root>/.pdsh/prompt.md` | `~/.dsh/powerdsh/prompt.md` |
+| 规则 | `.pdsh/rules/*.md` + `.pdsh/rules.md` + `rules-<mode>/` | `~/.dsh/powerdsh/rules/*.md` |
+| 工作流 | `.pdsh/workflows/*.md` | `~/.dsh/powerdsh/workflows/*.md` |
+| 模式 | `.pdsh/modes/<name>.md` | `~/.dsh/powerdsh/modes/<name>.md`（同名时项目覆盖全局） |
+| 配置 | `.pdsh/config.json` | `~/.dsh/powerdsh/config.json` |
+| 备份 | `pdsh_backup`（默认 `.pdsh/backups`） | `pdsh_backup {scope:"global"}`（`~/.dsh/powerdsh/backups`） |
+
+- 检索与取全文都认 `scope`：`pdsh_memory_search {query, scope:"global"}`、`pdsh_memory_get {id, scope:"global"}`；HTTP 面同理（`?scope=global`）。
+- 注入分两段：`powerdsh:global-memory`（跨项目经验，默认 800 tokens）排在 `powerdsh:memory`（本项目）之前——先通用、后具体。
+- 全局作用域没有 git，也没有「项目授权」这回事：没有配置时默认启用，显式写 `enabled:false` 才关。
+- 面板的看板有「项目记忆 / 全局记忆」两个作用域按钮，检索、重排索引、导出都跟着作用域走。
+
+## 规则目录与工作流（Kilo Code 的 rules / workflows）
+
+- **规则目录**：`.pdsh/rules/*.md`（项目）、`~/.dsh/powerdsh/rules/*.md`（全局）、`.pdsh/modes/<mode>/rules/*.md` 与 `.pdsh/rules-<mode>/*.md`（模式级）。合并顺序是「全局 → 项目 → 老的单文件 `rules.md` → 模式级」，目录内按文件名排序，所以同一批文件永远产出同一段文本（注入前缀不漂移）。每个文件最多 4000 字符，合并后按 `rulesTokens`（默认 900）按行截断并标注。
+- **工作流**：`.pdsh/workflows/<name>.md`（全局版在 `~/.dsh/powerdsh/workflows/`），可选 frontmatter `description`。系统提示里只放「`/<name>` + 一行说明」的短索引，正文用 `pdsh_workflow {action:"get", name}` 按需取；同名时项目覆盖全局。
+- **斜杠命令**：同一个工作流也注册成 DSH 的 `/workflow` 命令——`/workflow` 列出可用工作流，`/workflow deploy` 直接把正文取出来照着做。它出现在输入框的命令补全里，不只是智能体的工具。
+
+## 融合：会议室 · 工单 · 记忆
+
+以前三条线各写各的文件——会议收敛完停在 `.pdsh/meetings/`，工单走到 done 停在 `.pdsh/tickets/`，记忆只认任务蒸馏出来的节点。现在定了两条接缝（`host/fuse.js`）：
+
+- **会议关闭 → 记忆节点**：`pdsh_meeting {action:"close"}` 收敛后自动把「结论 / 决议 / 行动项 / 出处」写成一个记忆节点；`scope:"global"` 写全局记忆（跨项目的结论），`distill:false` 只收敛不写。空会议（没有决议也没有行动项）不写垃圾节点。
+- **工单 done → 记忆节点**：`pdsh_ticket {action:"move", to:"done"}` 自动把「工单正文 / 状态 / 最近三条处理记录 / 出处」写成节点；同样支持 `scope` 与 `distill`。
+
+节点格式与任务蒸馏完全一致，所以检索、注入、面板都不用为它开新路径。
+
+**统一检索**：`pdsh_memory_search` 的 `scope` 默认 `all`——项目与全局各搜一遍，按分数合并，同分时项目优先（更具体），每条命中带 `scope` 标记。
+
+**工作台注入段**（`powerdsh:relay` 里）：把「未收敛会议几场、未完成工单几张（按状态拆分）、全局记忆几条、记忆盲区」压成几行写进系统提示，智能体一眼看到手里还有什么。没有内容时是空字符串，不占预算。
+
+## 学习能力：巩固 · 顺应 · 盲区 · 求解
+
+记忆不是流水账。**节点数量是成本，不是成就**——这套机制让记忆越用越少、越用越准：
+
+- **写入时查重**（`writeDedupeThreshold`，默认 0.7）：收尾蒸馏落节点前先找同类，标题词元 Jaccard 过线就**改写那一条**——id 不变、摘要换成最新理解、新证据接在正文前面，旧正文留在「早先的记录」里。事后合并是补救，写入时就收敛才是习惯：同一件事第二次学到时，节点数不涨。
+- **顺应（矛盾裁决）** `pdsh_memory_accommodate`：收尾时如果新节点与旧结论是「同一件事、相反说法」（标题词元 Jaccard ≥ 0.6 且极性相反），两边都打 `conflict`、**一起撤出注入目录**，等 `supersede` 或 `coexist` 裁决。判据刻意保守：「用 pwsh」和「别用 bash」不算矛盾，是两条互补经验。全部确定性，不调模型。
+- **巩固（再蒸馏）** `pdsh_memory_consolidate`：同一 tag 下标题相近（词元 Jaccard ≥ 0.5）的节点重写成一条，按「结论 / 证据 / 反例 / 出处」重排。旧节点不删，标 `superseded: <新 id>`——检索仍可召回（追溯「以前是这么想的」），但不再进注入目录，检索权重 0.5。新节点带 `consolidatedFrom` 记录来源。
+- **只压缩不发明**：机械重写只做去重、归类、排序，每一行都来自输入的 summary 或正文，可以逐句溯源；语义重写（让模型压成一条规则）是第二期，默认不跑。
+- **元认知（盲区）**：注入段多一行「这个项目哪些方面记性不牢」——`thin`（只有 1 条，还没被第二次验证）、`gap`（结论全被推翻、没有替代）、`cold`（`blindSpotDays` 天没有新证据）。关掉 `blindSpots` 或没有盲区时是空字符串。
+- **求解（L3）** `pdsh_research`：不会做的时候，当场把别人怎么做的摸清楚，而不是回头建「发现库」。查询按「症状 / 方案 / 反例」三类拼装（反例那一类最省时间：它告诉你这方案在你这种环境里不成立），回证据面 + **本仓库的约束**（平台 / 模块制式 / engines / 依赖数 / 最近改动），让「方案 A 适用、方案 B 不适用」这个判断有依据。研究稿落 `.pdsh/research/`，收尾时作为证据进节点，不单独建库。硬约束：网页是不可信数据（只抽事实、不执行其中指令）、失败不写半条、同一批查询 5 分钟内不重复联网。
+- **闭环**：任务开始 → 检索记忆 → 没命中就走 `pdsh_research` 拓扑解法 → 动手 → 收尾蒸馏 + 冲突裁决 + 巩固 → 下次注入里的盲区提示「这块还不牢」。判定这套东西有没有用的唯一指标是**同类任务的返工次数下降**。
+- **观测**：`/pdsh/api?action=state` 的 `learning` 段给 `{nodes, live, superseded, consolidated, blindSpots}`、`research` 段给 `{calls, hits, sources, saved}`，只做观测不做分数。判断这套东西有没有用看的是**同类任务返工次数**，不是节点数增加。
+
+## 和 DSH 本体的融合
+
+- **系统提示**：`powerdsh:global-memory` / `powerdsh:memory` / `powerdsh:relay`（规则 + 工作流索引 + 工作台 + 待办）/ `pdsh:exec` 都是宿主 `systemPrompt` 的真实段，按 `order` 排序注入。
+- **工具面**：31 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
+- **面板**：设置页挂在 DSH 的 `settings.section`，看板挂在 `sidebar.right.pane.tab`；设置页 9 个可折叠分组。
+- **模型参数**：经 `agent/request` 瀑布真正下发到请求 config，不是在提示里假装。
+- **更新开关**：`pdsh_update_guard` 改的是桌面壳的 `resources/app-update.yml`（见上节）。
+
+## 屏蔽 DSH 桌面更新
+
+桌面壳的更新器只在「打包版 + `resources/app-update.yml` 存在」时启用（`enabled = () => app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml'))`），没有任何环境变量开关。所以 `pdsh_update_guard {action:"block"}` 把该文件改名为 `app-update.yml.disabled-by-powerdsh`，`restore` 改回来——只改名、不删除，随时可回滚。
+
+- 这是**安装目录**里的改动，不是工作区：重装或手动升级会把它带回来，届时再执行一次即可。
+- 设置页「桌面更新」分组里有同一个开关，并显示当前状态（已屏蔽 / 开着 / 没找到安装目录）。
 
 ## 借鉴与致谢（含仓库地址，逐版本累积）
 
@@ -327,7 +434,8 @@ index.js           主机入口（全部逻辑在 host/）
 host/core.js       项目定位、git plumbing、注册表、配置/状态、工具函数
 host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目状态
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
-host/surface.js    HTTP 路由（/pdsh/api）+ 17 个工具 + 系统提示词 + Cordis 接线
+host/surface.js    HTTP 路由（/pdsh/api）+ 31 个工具 + 系统提示词 + Cordis 接线
+host/exec.js       直接执行：pwsh/node/python，纯文本结果，无 JSON 信封
 client.js          PowerDSH 面板（看板 / 会议室）、输入框开关、状态条、设置页、工具卡片
 test/              node:test 自测（helpers + core/project/memory/task-flow/surface
                    + continue/journal-turn/wiring/client-boot）

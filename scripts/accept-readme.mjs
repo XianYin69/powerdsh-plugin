@@ -92,7 +92,7 @@ check(
   'README 工具表 = 实际注册的工具',
   `README ${documentedTools.length} / 注册 ${registered.length}`,
 )
-check(registered.length === 24, '工具数量为 24', String(registered.length))
+check(registered.length === 31, '工具数量为 31', String(registered.length))
 
 const handlerSource = surface.createHandler({}, {}).toString()
 const actions = [...handlerSource.matchAll(/case '([a-z.]+)':/g)].map((match) => match[1])
@@ -105,6 +105,16 @@ if (routeClaim) {
 const benchScript = await fs.stat(path.join(root, 'scripts', 'bench.mjs')).then(() => true, () => false)
 check(benchScript, 'scripts/bench.mjs 存在')
 check(/npm run bench/.test(README), 'README 提到 npm run bench')
+
+// agent 预设：README 讲了这一节，patch 里就真的有那一行，反之亦然。
+// 预设是纯声明，写漏了只有重启后「名单上多一个组不出会话的预设」才发现。
+const patchText = await fs.readFile(path.join(root, 'cordis.patch.yml'), 'utf8')
+const hasPresetRow = /- id: preset-pdsh\b/.test(patchText)
+check(hasPresetRow, 'cordis.patch.yml 声明了 preset-pdsh')
+check(/### Agent 预设/.test(README), 'README 有 Agent 预设一节', hasPresetRow ? '' : 'patch 里没有 preset-pdsh')
+check(/preset-pdsh|agent 预设 `pdsh`/.test(README), 'README 提到预设 pdsh')
+const presetConfigId = patchText.match(/\n {8}id: (pdsh)\n/)
+check(Boolean(presetConfigId), '预设的 config.id 为 pdsh', presetConfigId?.[1] ?? '缺 config.id')
 
 const normalize = (raw) => {
   // 「（空）」是空字符串默认值的写法：config.save 认字符串，配置表也要能写出来。

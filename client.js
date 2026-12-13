@@ -646,6 +646,9 @@ window.__ModuleLoader__.load({
       'board.empty': '还没有记忆节点。跑完一个任务后会自动生成。',
       'board.reindex': '重建索引',
       'board.export': '导出',
+      'board.scopeProject': '项目记忆',
+      'board.scopeGlobal': '全局记忆',
+      'board.scopeGlobalHint': '跨项目共享的经验，存在 ~/.dsh/powerdsh/nodes',
       'board.group': '按任务分组',
       'board.ungroup': '平铺',
       'board.unassigned': '未分任务',
@@ -726,6 +729,27 @@ window.__ModuleLoader__.load({
       'settings.computerHint': '装了 computer-use 插件时注入「先读文本后截图」的规则；最近有过桌面活动才展开成完整段，没有桌面任务时几乎不占 token。',
       'settings.computerBudget': '桌面截图预算',
       'settings.computerBudgetHint': '一段桌面任务允许的截图张数；超出先问人。',
+      'settings.groupProject': '项目与任务',
+      'settings.groupMemory': '记忆与注入',
+      'settings.groupRules': '规则、工作流与全局记忆',
+      'settings.groupCoding': '编程与桌面',
+      'settings.groupPrompt': '自定义提示词（Kilo Code 风格）',
+      'settings.groupModel': '模型参数与思考',
+      'settings.groupRetry': '请求重试',
+      'settings.groupBackup': '备份与恢复',
+      'settings.groupDesktop': '桌面更新',
+      'settings.rulesTokens': '规则预算（tokens）',
+      'settings.rulesTokensHint': '.pdsh/rules/*.md 与模式级规则合并后的注入上限，超出按行截断。',
+      'settings.workflows': '工作流索引',
+      'settings.workflowsHint': '把 .pdsh/workflows/*.md 的名字与一行说明注入系统提示；正文按需用 pdsh_workflow 取。',
+      'settings.globalMemory': '全局记忆',
+      'settings.globalMemoryHint': '注入 ~/.dsh/powerdsh/nodes 里的跨项目经验，与项目记忆分开算预算。',
+      'settings.globalMemoryTokens': '全局记忆预算（tokens）',
+      'settings.updateGuard': '屏蔽 DSH 更新',
+      'settings.updateGuardHint': '桌面版只在 resources/app-update.yml 存在时才检查更新；屏蔽会把该文件改名（可随时恢复）。',
+      'settings.updateBlocked': '当前：已屏蔽',
+      'settings.updateOpen': '当前：开着',
+      'settings.updateNotFound': '没找到桌面安装目录',
       'settings.customPrompt': '用户自定义提示词（Kilo Code 风格）',
       'settings.customPromptHint': '写进系统提示的「用户自定义指令」段（项目 .pdsh/prompt.md；全局版在 ~/.dsh/powerdsh/prompt.md）。空 = 不注入。',
       'settings.customPromptSave': '保存到项目',
@@ -906,6 +930,9 @@ window.__ModuleLoader__.load({
       'board.empty': 'No memory nodes yet. They appear after a task finishes.',
       'board.reindex': 'Rebuild index',
       'board.export': 'Export',
+      'board.scopeProject': 'Project memory',
+      'board.scopeGlobal': 'Global memory',
+      'board.scopeGlobalHint': 'Cross-project experience stored in ~/.dsh/powerdsh/nodes',
       'board.group': 'Group by task',
       'board.ungroup': 'Flat',
       'board.unassigned': 'Unassigned',
@@ -986,6 +1013,27 @@ window.__ModuleLoader__.load({
       'settings.computerHint': 'When the computer-use plugin is installed, inject the text-first rule; the full section only appears while desktop work is recent.',
       'settings.computerBudget': 'Screenshot budget',
       'settings.computerBudgetHint': 'Shots allowed for one desktop run; over budget it asks first.',
+      'settings.groupProject': 'Project and tasks',
+      'settings.groupMemory': 'Memory and injection',
+      'settings.groupRules': 'Rules, workflows and global memory',
+      'settings.groupCoding': 'Coding and desktop',
+      'settings.groupPrompt': 'Custom instructions (Kilo Code style)',
+      'settings.groupModel': 'Model parameters and thinking',
+      'settings.groupRetry': 'Request retry',
+      'settings.groupBackup': 'Backup and restore',
+      'settings.groupDesktop': 'Desktop update',
+      'settings.rulesTokens': 'Rules budget (tokens)',
+      'settings.rulesTokensHint': 'Injection cap for the merged .pdsh/rules/*.md and mode rules; overflow is cut by line.',
+      'settings.workflows': 'Workflow index',
+      'settings.workflowsHint': 'Injects the names and one-line descriptions of .pdsh/workflows/*.md; bodies are fetched on demand.',
+      'settings.globalMemory': 'Global memory',
+      'settings.globalMemoryHint': 'Injects cross-project experience from ~/.dsh/powerdsh/nodes with its own budget.',
+      'settings.globalMemoryTokens': 'Global memory budget (tokens)',
+      'settings.updateGuard': 'Block DSH updates',
+      'settings.updateGuardHint': 'The desktop shell only checks for updates while resources/app-update.yml exists; blocking renames that file and can be undone.',
+      'settings.updateBlocked': 'Now: blocked',
+      'settings.updateOpen': 'Now: enabled',
+      'settings.updateNotFound': 'No desktop install found',
       'settings.customPrompt': 'Custom instructions (Kilo Code style)',
       'settings.customPromptHint': 'Injected as user instructions (project .pdsh/prompt.md; global ~/.dsh/powerdsh/prompt.md). Empty = nothing injected.',
       'settings.customPromptSave': 'Save to project',
@@ -1320,6 +1368,86 @@ window.__ModuleLoader__.load({
           },
         }),
       )
+    }
+
+    /**
+     * 可折叠分组。设置页有几十行开关，全铺开等于让人从头找到尾；
+     * 分组标题一行、点一下展开，默认只展开第一组。
+     */
+    function Fold(props) {
+      var openState = React.useState(props.defaultOpen === true)
+      var open = openState[0]
+      var setOpen = openState[1]
+      return h(
+        'div',
+        { style: { borderTop: '1px solid ' + C.line, marginTop: 10, paddingTop: 2 } },
+        h(
+          'button',
+          {
+            type: 'button',
+            'aria-expanded': open ? 'true' : 'false',
+            onClick: function () {
+              setOpen(!open)
+            },
+            style: {
+              width: '100%',
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: 8,
+              background: 'transparent',
+              border: 'none',
+              padding: '8px 0',
+              cursor: 'pointer',
+              textAlign: 'left',
+              color: C.text,
+            },
+          },
+          h('span', { style: { fontSize: 12, fontWeight: 600, flex: 'none' } }, (open ? '▾ ' : '▸ ') + props.title),
+          props.summary ? h('span', { style: { fontSize: 11, color: C.sub, minWidth: 0 } }, props.summary) : null,
+        ),
+        open ? h('div', { style: { paddingBottom: 6 } }, props.children) : null,
+      )
+    }
+
+    /** 分组标记：只是把扁平的孩子列表切开，本身不渲染。 */
+    function foldMark(title, summary, defaultOpen) {
+      return { __pdshFold: { title: title, summary: summary, defaultOpen: defaultOpen === true } }
+    }
+
+    /** 按标记把扁平孩子列表切成若干可折叠分组。 */
+    function foldGroups(children) {
+      var out = []
+      var current = null
+      for (var i = 0; i < children.length; i += 1) {
+        var child = children[i]
+        if (child && child.__pdshFold) {
+          current = { meta: child.__pdshFold, items: [] }
+          out.push(current)
+          continue
+        }
+        if (child === null || child === undefined || child === false) continue
+        if (!current) {
+          current = { meta: { title: '', summary: '', defaultOpen: true }, items: [] }
+          out.push(current)
+        }
+        current.items.push(child)
+      }
+      return out
+        .filter(function (group) {
+          return group.items.length
+        })
+        .map(function (group) {
+          return h(
+            Fold,
+            {
+              key: 'fold-' + (group.meta.title || 'misc'),
+              title: group.meta.title,
+              summary: group.meta.summary,
+              defaultOpen: group.meta.defaultOpen,
+            },
+            group.items,
+          )
+        })
     }
 
     function row(label, control, hint) {
@@ -1943,21 +2071,31 @@ window.__ModuleLoader__.load({
           var collapsedState = React.useState({})
           var collapsed = collapsedState[0]
           var setCollapsed = collapsedState[1]
+          // 作用域：项目记忆 / 全局记忆。全局记忆跨项目共享，用同一套节点格式。
+          var scopeState = React.useState('project')
+          var scope = scopeState[0]
+          var setScope = scopeState[1]
 
-          var root = data && data.status && data.status.root ? data.status.root : undefined
+          var projectRoot = data && data.status && data.status.root ? data.status.root : undefined
+          var root = scope === 'global' ? '~global' : projectRoot
           var projects = (data && data.projects) || []
 
-          var load = React.useCallback(function (nextQuery, rootOverride) {
+          var load = React.useCallback(function (nextQuery, rootOverride, scopeOverride) {
             var target = rootOverride || selected || undefined
+            var effectiveScope = scopeOverride || scope
             apiGet('state', { session: sessionId, root: target }).then(function (payload) {
               setData(payload)
               var activeRoot = payload && payload.status && payload.status.root
-              if (!activeRoot) return
-              apiGet('memory.list', { root: activeRoot, q: nextQuery || '', limit: PDSH_BOARD_LIMIT }).then(function (list) {
+              var wanted = effectiveScope === 'global' ? { scope: 'global' } : activeRoot ? { root: activeRoot } : null
+              if (!wanted) {
+                setNodes([])
+                return
+              }
+              apiGet('memory.list', Object.assign({}, wanted, { q: nextQuery || '', limit: PDSH_BOARD_LIMIT })).then(function (list) {
                 setNodes((list && list.nodes) || [])
               })
             })
-          }, [sessionId, selected])
+          }, [sessionId, selected, scope])
 
           React.useEffect(function () {
             load('')
@@ -1966,7 +2104,7 @@ window.__ModuleLoader__.load({
           function reindex() {
             if (!root) return
             setNotice(t('settings.running'))
-            apiPost('memory.reindex', { root: root, force: false }).then(function (report) {
+            apiPost('memory.reindex', scope === 'global' ? { scope: 'global', force: false } : { root: root, force: false }).then(function (report) {
               setHealth(report)
               setNotice('')
               load(query, root)
@@ -2204,6 +2342,16 @@ window.__ModuleLoader__.load({
                     )
                   : chip(basename(root)),
                 h('span', { style: { flex: 1 } }),
+                button(t('board.scopeProject'), function () {
+                  setScope('project')
+                  setNodes([])
+                  load(query, undefined, 'project')
+                }, { primary: scope === 'project', title: t('board.scopeProject') }),
+                button(t('board.scopeGlobal'), function () {
+                  setScope('global')
+                  setNodes([])
+                  load(query, undefined, 'global')
+                }, { primary: scope === 'global', title: t('board.scopeGlobalHint') }),
                 input(query, function (value) {
                   setQuery(value)
                   load(value)
@@ -2680,6 +2828,9 @@ window.__ModuleLoader__.load({
           var promptModesState = React.useState([])
           var promptModes = promptModesState[0]
           var setPromptModes = promptModesState[1]
+          var updateInfoState = React.useState(null)
+          var updateInfo = updateInfoState[0]
+          var setUpdateInfo = updateInfoState[1]
 
           var load = React.useCallback(function () {
             apiGet('state').then(function (payload) {
@@ -2694,6 +2845,9 @@ window.__ModuleLoader__.load({
                 if (!info) return
                 setPromptText(info.project || '')
                 setPromptModes((info.modes || []).map(function (mode) { return mode.id }))
+              }, function () {})
+              apiGet('update.guard').then(function (payload) {
+                if (payload && payload.ok) setUpdateInfo(payload.status || null)
               }, function () {})
               apiGet('plugins.list', { root: activeRoot }).then(function (payload) {
                 var list = (payload && payload.plugins) || []
@@ -3018,9 +3172,12 @@ window.__ModuleLoader__.load({
               ? h(
                   'div',
                   null,
+                  ...foldGroups([
+                  foldMark(t('settings.groupProject'), null, true),
                   row(t('settings.autoCommit'), toggle(Boolean(config.autoCommit), function (value) {
                     saveConfig({ autoCommit: value })
                   })),
+                  foldMark(t('settings.groupMemory'), null, true),
                   row(t('settings.inject'), toggle(Boolean(config.injectEnabled), function (value) {
                     saveConfig({ injectEnabled: value })
                   })),
@@ -3039,6 +3196,22 @@ window.__ModuleLoader__.load({
                   row(t('settings.qualityTaskOnly'), toggle(config.qualityOnlyWhenTask !== false, function (value) {
                     saveConfig({ qualityOnlyWhenTask: value })
                   }), t('settings.qualityTaskOnlyHint')),
+                  foldMark(t('settings.groupRules'), null, false),
+                  row(t('settings.rulesTokens'), input(String(config.rulesTokens || 900), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 100) saveConfig({ rulesTokens: Math.floor(parsed) })
+                  }, { width: 90 }), t('settings.rulesTokensHint')),
+                  row(t('settings.workflows'), toggle(config.workflows !== false, function (value) {
+                    saveConfig({ workflows: value })
+                  }), t('settings.workflowsHint')),
+                  row(t('settings.globalMemory'), toggle(config.globalMemory !== false, function (value) {
+                    saveConfig({ globalMemory: value })
+                  }), t('settings.globalMemoryHint')),
+                  row(t('settings.globalMemoryTokens'), input(String(config.globalMemoryTokens || 800), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 100) saveConfig({ globalMemoryTokens: Math.floor(parsed) })
+                  }, { width: 90 })),
+                  foldMark(t('settings.groupCoding'), null, false),
                   row(t('settings.coding'), toggle(config.codingMode !== false, function (value) {
                     saveConfig({ codingMode: value })
                   }), t('settings.codingHint')),
@@ -3049,7 +3222,7 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ computerBudget: Math.floor(parsed) })
                   }, { width: 80 }), t('settings.computerBudgetHint')),
-                  h('div', { style: { marginTop: 14, paddingTop: 10, borderTop: '1px solid ' + C.line, fontSize: 11, fontWeight: 600, color: C.text } }, t('settings.customPrompt')),
+                  foldMark(t('settings.groupPrompt'), null, false),
                   textarea(promptText, function (value) { setPromptText(value) }, { rows: 5, placeholder: t('settings.customPromptHint') }),
                   h(
                     'div',
@@ -3057,7 +3230,7 @@ window.__ModuleLoader__.load({
                     button(t('settings.customPromptSave'), savePromptText),
                     h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.customPromptHint')),
                   ),
-                  h('div', { style: { marginTop: 10, fontSize: 11, fontWeight: 600, color: C.text } }, t('settings.modelParams')),
+                  foldMark(t('settings.groupModel'), null, false),
                   row(t('settings.mode'), input(String(config.mode || ''), function (value) {
                     saveConfig({ mode: String(value || '').trim() })
                   }, { width: 160 }), t('settings.modeHint').replace('{list}', promptModes.length ? promptModes.join(' / ') : t('settings.promptNone'))),
@@ -3106,7 +3279,7 @@ window.__ModuleLoader__.load({
                   row(t('settings.auxModel'), input(String(config.auxModel || ''), function (value) {
                     saveConfig({ auxModel: String(value || '').trim() })
                   }, { width: 160 }), t('settings.auxHint')),
-                  h('div', { style: { marginTop: 14, paddingTop: 10, borderTop: '1px solid ' + C.line, fontSize: 11, color: C.sub } }, t('settings.retryTitle')),
+                  foldMark(t('settings.groupRetry'), null, false),
                   row(t('settings.retryEnabled'), toggle(retryCfg.enabled !== false, function (value) {
                     saveRetry({ enabled: value })
                   }), t('settings.retryEnabledHint')),
@@ -3133,7 +3306,7 @@ window.__ModuleLoader__.load({
                       (retryInfo.deadEnds || 0) + ' ' + t('settings.retryDeadEnds') + ' · ' +
                       (retryInfo.exhausted || 0) + ' ' + t('settings.retryExhausted')),
                   ),
-                  h('div', { style: { marginTop: 14, paddingTop: 10, borderTop: '1px solid ' + C.line, fontSize: 11, color: C.sub } }, t('settings.backupTitle')),
+                  foldMark(t('settings.groupBackup'), null, false),
                   row(t('settings.backupDir'), input(String(config.backupDir || '.pdsh/backups'), function (value) {
                     saveConfig({ backupDir: String(value || '').trim() || '.pdsh/backups' })
                   }, { width: 260, placeholder: '.pdsh/backups 或 D:/backups/pdsh' }), t('settings.backupDirHint')),
@@ -3196,8 +3369,40 @@ window.__ModuleLoader__.load({
                         )
                       }))
                     : row(t('settings.backupEmpty'), null, null),
+                  ]),
                 )
               : null,
+            // 桌面更新是这台机器的事，不是某个项目的事：没有项目根也照样能切。
+            h(
+              'div',
+              null,
+              ...foldGroups([
+                foldMark(t('settings.groupDesktop'), null, false),
+                updateInfo && updateInfo.found
+                  ? row(
+                      t('settings.updateGuard'),
+                      toggle(Boolean(updateInfo.blocked), function (next) {
+                        apiPost('update.guard', { action: next ? 'block' : 'restore' }).then(
+                          function (result) {
+                            if (!result || result.ok !== true) {
+                              setNotice(t('settings.saveFailed') + ': ' + failureText(result))
+                              return
+                            }
+                            setNotice(result.note || '')
+                            apiGet('update.guard').then(function (payload) {
+                              if (payload && payload.ok) setUpdateInfo(payload.status || null)
+                            }, function () {})
+                          },
+                          function (error) {
+                            setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+                          },
+                        )
+                      }),
+                      t('settings.updateGuardHint') + ' ' + (updateInfo.blocked ? t('settings.updateBlocked') : t('settings.updateOpen')),
+                    )
+                  : row(t('settings.updateGuard'), h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.updateNotFound')), t('settings.updateGuardHint')),
+              ]),
+            ),
             notice ? h('div', { style: { fontSize: 12, color: C.sub, marginTop: 10 } }, notice) : null,
           )
         }

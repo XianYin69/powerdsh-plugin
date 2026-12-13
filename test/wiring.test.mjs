@@ -13,7 +13,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
-import { shouldAutoAuthorize, wire } from '../host/surface.js'
+import { guardDecision, shouldAutoAuthorize, toolsReport, wire } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
 import { git } from '../host/core.js'
 import { configPath, journalDir, readContinueQueue, writeJson } from '../host/core.js'
@@ -25,8 +25,8 @@ after(cleanupAll)
  * The smallest ctx that satisfies wire(): every `inject` group gets the same
  * child, and the child records what the plugin registers on it.
  */
-function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 }, platformCompaction = true, llm } = {}) {
-  const recorded = { listeners: {}, agentListeners: {}, tools: [], definitions: [], routes: [], sections: [], effects: 0, compaction: [] }
+function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 }, platformCompaction = true, llm, rejectTools = [], web } = {}) {
+  const recorded = { listeners: {}, agentListeners: {}, tools: [], definitions: [], guards: [], commands: [], routes: [], sections: [], effects: 0, compaction: [] }
   const agent = {
     session,
     ctx: {
@@ -63,10 +63,24 @@ function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 }, 
         return () => {}
       },
     },
+    commands: {
+      register(definition) {
+        recorded.commands.push(definition)
+        return () => {}
+      },
+    },
     tools: {
       register(definition) {
+        // 真实宿主的 register() 会抛：保留名 `run_code`、同层重名、缺 output 契约。
+        if (rejectTools.includes(definition.name)) throw new Error(`tool "${definition.name}" is reserved`)
         recorded.tools.push(definition.name)
         recorded.definitions.push(definition)
+        return () => {}
+      },
+      // 真实的宿主有 guard；假 host 曾经没有，于是「放行返回 false」这个 bug
+      // 一路进了生产：它让每一次工具调用都被判成拒绝。
+      guard(fn) {
+        recorded.guards.push(fn)
         return () => {}
       },
     },
@@ -95,6 +109,7 @@ function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 }, 
     }
   }
   if (llm) child.llm = llm
+  if (web) child.web = web
   const ctx = {
     logger: { info() {}, warn() {} },
     effect(fn) {
@@ -146,7 +161,7 @@ function fakeSummariser() {
     },
   }
 }
-async function wiredProject({ name = 'wiring', withTask = false, pressure } = {}) {
+async function wiredProject({ name = 'wiring', withTask = false, pressure, rejectTools, web } = {}) {
   await isolateHome()
   const { root } = await makeRepo({ name })
   await authorizeProject(root)
@@ -164,7 +179,7 @@ async function wiredProject({ name = 'wiring', withTask = false, pressure } = {}
     { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '补了 11 例' }] } } },
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
   ], { id: `ses-${name}` })
-  const { ctx, recorded } = fakeHost({ root, session, pressure })
+  const { ctx, recorded } = fakeHost({ root, session, pressure, rejectTools, web })
   wire(ctx, {})
   return { root, session, recorded }
 }
@@ -212,19 +227,142 @@ describe('auto-adoption works without a git repo too', () => {
 })
 
 describe('wire()', () => {
-  test('registers the HTTP route, the policy sections and all twenty-four tools', async () => {
+  test('registers the HTTP route, the policy sections and all thirty-one tools', async () => {
     const { recorded } = await wiredProject()
     assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
-    assert.deepEqual(sections, ['powerdsh:coding', 'powerdsh:computer', 'powerdsh:cost', 'powerdsh:custom', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:thinking', 'powerdsh:user-first'])
-    assert.equal(recorded.tools.length, 24)
-    for (const name of ['pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_hot_reload', 'pdsh_push', 'pdsh_skill', 'pdsh_sms']) {
+    assert.deepEqual(sections, ['pdsh:exec', 'powerdsh:coding', 'powerdsh:computer', 'powerdsh:cost', 'powerdsh:custom', 'powerdsh:global-memory', 'powerdsh:learning', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:thinking', 'powerdsh:user-first'])
+    assert.equal(recorded.tools.length, 31)
+    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_hot_reload', 'pdsh_push', 'pdsh_skill', 'pdsh_sms']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
     }
     assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')
     assert.equal(typeof recorded.listeners['agent/created'], 'function')
     assert.equal(typeof recorded.listeners['agent/request'], 'function', 'the model-parameter hook is bound')
+  })
+
+  test('一个工具注册失败不连坐：其余照常注册，失败项记进 tools 快照', async () => {
+    // 回归：宿主把 `run_code` 保留给 PTC 传输，register() 直接抛。老写法是
+    // `.map()` 顺序注册，抛在第二个就会让后面全部消失——现象是「HTTP 路由活着、
+    // 面板在、29 个工具却一个都没有」。
+    const { recorded } = await wiredProject({ name: 'wiring-tool-reject', rejectTools: ['pdsh_run'] })
+    assert.equal(recorded.tools.length, 30, '其余 30 个工具都注册成功')
+    assert.ok(!recorded.tools.includes('pdsh_run'), '失败的那个没注册')
+    assert.ok(recorded.tools.includes('pdsh_workflow'), '排在失败项之后的工具也在（没有顺序中断）')
+    const snapshot = toolsReport()
+    assert.deepEqual(snapshot.failed.map((item) => item.name), ['pdsh_run'])
+    assert.match(snapshot.failed[0].reason, /reserved/)
+    assert.equal(snapshot.registered.length, 30)
+  })
+
+  test('求解走宿主的搜索 provider：ctx.web 被接上，而不是永远退回裸 HTTP', async () => {
+    // 回归：`web` 不在主注入列表里（主列表是 tools/workingDirectory/.../llm），
+    // 而 Cordis 对未声明的服务会抛错，于是 `hostCtx.get('web')` 必然 throw 成 null，
+    // 求解就永远走兜底 HTTP——而兜底的 Bing RSS 会把多词查询降级成单个词。
+    // 这条测试量的是「接上了没有」，不是「搜得准不准」。
+    const seen = []
+    const web = {
+      search: async (request) => {
+        seen.push(request.query)
+        return { sources: [{ title: 'T', url: 'https://example.com/a', snippet: 's' }] }
+      },
+    }
+    const { recorded } = await wiredProject({ name: 'wiring-web', web })
+    const tool = recorded.definitions.find((definition) => definition.name === 'pdsh_research')
+    assert.ok(tool, 'pdsh_research 注册了')
+    const raw = await tool.execute({ goal: 'spawn EPERM', root: recorded.root }, { agent: { session: { id: 'ses-wiring-web' } } })
+    const result = JSON.parse(raw)
+    assert.equal(result.ok, true)
+    assert.equal(result.provider, 'ctx.web', '必须走宿主 provider，不能退回裸 HTTP')
+    assert.equal(seen.length, 3, '三类查询各查一次')
+  })
+
+  test('the tool guard allows by returning undefined, never a boolean', async () => {
+    // 回归：放行曾返回 `false`。宿主的 checkGuards() 用 `denial !== undefined` 判拒绝，
+    // 于是每一次工具调用（包括宿主自带的）都被判成「拒绝且无理由」，错误结果里的
+    // `error.message: undefined` 撞上无损 JSON 校验，全盘报
+    // `tool result must be losslessly JSON-serializable`。假 host 当时没有 guard，
+    // 所以测试全绿而生产全红。
+    const { session, recorded } = await wiredProject({ name: 'wiring-guard' })
+    assert.equal(recorded.guards.length, 1, 'the guard is registered')
+    const decision = recorded.guards[0]({ name: 'pdsh_run', agent: { session } })
+    assert.equal(decision, undefined, 'an allowed call must return undefined, not false')
+    assert.notEqual(decision, false)
+    // 认不出的会话也必须放行（fail-open），同样不能返回布尔值
+    assert.equal(recorded.guards[0]({ name: 'pdsh_run', agent: { session: { id: 'nope' } } }), undefined)
+  })
+
+  test('/workflow 是 DSH 的斜杠命令：列出、取正文、找不到给可用清单', async () => {
+    const { recorded, session, root } = await wiredProject({ name: 'wiring-workflow' })
+    const command = recorded.commands.find((entry) => entry.name === 'workflow')
+    assert.ok(command, '/workflow 注册到 commands 服务')
+    assert.match(command.description, /工作流/)
+    const invocation = { rawInput: '', attachments: [], agent: { session } }
+
+    const empty = await command.handler(invocation)
+    assert.equal(empty.kind, 'error', '没有工作流时如实报错')
+
+    await fs.mkdir(path.join(root, '.pdsh', 'workflows'), { recursive: true })
+    await fs.writeFile(path.join(root, '.pdsh', 'workflows', 'deploy.md'), '---\ndescription: 发布流程\n---\n1. 跑测试\n2. 发布\n')
+
+    const listed = await command.handler(invocation)
+    assert.equal(listed.kind, 'success')
+    assert.match(listed.text, /\/deploy — 发布流程/)
+
+    const body = await command.handler({ ...invocation, rawInput: 'deploy' })
+    assert.equal(body.kind, 'success')
+    assert.match(body.text, /# \/deploy/)
+    assert.match(body.text, /跑测试/)
+
+    const missing = await command.handler({ ...invocation, rawInput: 'nope' })
+    assert.equal(missing.kind, 'error')
+    assert.match(missing.text, /\/deploy/)
+  })
+
+  test('会议室收敛 → 记忆节点（走真实工具定义，不是只测纯函数）', async () => {
+    const { recorded, session, root } = await wiredProject({ name: 'wiring-fuse' })
+    const meeting = recorded.definitions.find((definition) => definition.name === 'pdsh_meeting')
+    const exec = { agent: { session } }
+    const opened = JSON.parse(await meeting.execute({ action: 'open', topic: '拆分重构', roles: ['architect', 'dev'] }, exec))
+    assert.equal(opened.ok, true, '会议开起来了')
+    const closed = JSON.parse(
+      await meeting.execute(
+        {
+          action: 'close',
+          id: opened.id,
+          summary: '按模块拆',
+          decisions: ['先拆 reader'],
+          actions: [{ owner: 'dev', text: '写拆解方案' }],
+        },
+        exec,
+      ),
+    )
+    assert.equal(closed.ok, true)
+    assert.equal(closed.distilled?.ok, true, '收敛时顺手蒸馏成节点')
+    const node = await read(path.join(root, '.pdsh', 'nodes', `${closed.distilled.id}.md`))
+    assert.match(node, /先拆 reader/)
+    assert.match(node, /dev：写拆解方案/)
+  })
+
+  test('pdsh_run 真的执行并返回纯文本（不是 JSON 信封）', async () => {
+    const { recorded, session } = await wiredProject({ name: 'wiring-run-code' })
+    const runCode = recorded.definitions.find((definition) => definition.name === 'pdsh_run')
+    assert.ok(runCode, 'pdsh_run registered')
+    const text = await runCode.execute({ code: "process.stdout.write('from-node')", shell: 'node' }, { agent: { session } })
+    assert.equal(typeof text, 'string', '结果是字符串，宿主才能无损快照')
+    assert.match(text, /^exit 0 · \d+ms · node\n--- stdout ---\nfrom-node$/)
+    assert.throws(() => JSON.parse(text), '不是 JSON 信封')
+  })
+
+  test('guardDecision: 白名单命中放行、未命中给理由、没有模式就全放开', () => {
+    const mode = { name: 'dev', tools: ['read_file'] }
+    assert.equal(guardDecision('read_file', mode), undefined)
+    assert.equal(guardDecision('pdsh_project', mode), undefined, 'pdsh_* 永远放行')
+    assert.equal(guardDecision('pdsh_run', mode), undefined, 'pdsh_* 永远放行，不受白名单限制')
+    assert.match(guardDecision('write_file', mode), /不在模式「dev」的白名单里/)
+    assert.equal(guardDecision('write_file', null), undefined, '没有模式就没有限制')
+    assert.equal(guardDecision('write_file', { name: 'x', tools: [] }), undefined, '空白名单 = 不限制')
   })
 
   test('memory is written in the user language (Chinese), and the prompts say so', async () => {

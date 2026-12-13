@@ -18,7 +18,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { promisify } from 'node:util'
 
-import { dshHome, nowIso, pdshDir, readJson, run, writeJson } from './core.js'
+import { dshHome, globalDir, isGlobalScope, nowIso, pdshDir, readJson, run, writeJson } from './core.js'
 
 const gunzip = promisify(zlib.gunzip)
 
@@ -32,8 +32,11 @@ const TEXT_EXT = new Set(['md', 'json', 'jsonl', 'yml', 'yaml', 'txt', 'csv'])
 const MAX_FILE_BYTES = 4 * 1024 * 1024
 
 export function resolveBackupDir(root, setting) {
-  const raw = String(setting ?? '').trim() || DEFAULT_BACKUP_SETTING
-  return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(root, raw)
+  const explicit = String(setting ?? '').trim()
+  // 全局作用域没有「项目根」可拼：默认落到 ~/.dsh/powerdsh/backups。
+  const raw = explicit || (isGlobalScope(root) ? 'backups' : DEFAULT_BACKUP_SETTING)
+  if (path.isAbsolute(raw)) return path.normalize(raw)
+  return path.resolve(isGlobalScope(root) ? globalDir() : root, raw)
 }
 
 export const backupDir = (root, setting) => resolveBackupDir(root, setting)

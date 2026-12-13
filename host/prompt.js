@@ -12,7 +12,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { dshHome, estimateTokens, exists, pdshDir, writeText } from './core.js'
+import { dshHome, estimateTokens, exists, isGlobalScope, pdshDir, writeText } from './core.js'
 
 export const PROMPT_CAP_TOKENS = 800
 export const MODE_CAP_TOKENS = 600
@@ -44,6 +44,11 @@ export function projectPromptPath(root) {
 
 export function modesDir(root) {
   return path.join(pdshDir(root), 'modes')
+}
+
+/** 全局模式目录：跨项目可用的模式。 */
+export function globalModesDir(home = dshHome()) {
+  return path.join(home, 'powerdsh', 'modes')
 }
 
 export function modePath(root, name) {
@@ -209,29 +214,43 @@ export async function deleteCustomPrompt(root, { scope = 'project', home = dshHo
   return { ok: true, scope, path: file, removed: true }
 }
 
-export async function listModes(root) {
-  const dir = modesDir(root)
-  const names = await fs.readdir(dir).catch(() => [])
-  const out = []
-  for (const name of names.filter((entry) => entry.endsWith('.md')).sort()) {
-    const mode = parseMode(await readTextFile(path.join(dir, name)), name.replace(/\.md$/, ''))
-    out.push({
-      id: name.replace(/\.md$/, ''),
-      name: mode.name || name.replace(/\.md$/, ''),
-      description: mode.description,
-      tools: mode.tools,
-      params: fromModeOf(mode),
-    })
+/**
+ * 模式也分两级：全局 `~/.dsh/powerdsh/modes/` + 项目 `.pdsh/modes/`。
+ * 同名时项目覆盖全局（项目更具体），返回的每个模式都标出 `scope`。
+ */
+export async function listModes(root, { home = dshHome() } = {}) {
+  const byId = new Map()
+  const collect = async (dir, scope) => {
+    const names = await fs.readdir(dir).catch(() => [])
+    for (const name of names.filter((entry) => entry.endsWith('.md')).sort()) {
+      const id = name.replace(/\.md$/, '')
+      const mode = parseMode(await readTextFile(path.join(dir, name)), id)
+      byId.set(id, {
+        id,
+        scope,
+        name: mode.name || id,
+        description: mode.description,
+        tools: mode.tools,
+        params: fromModeOf(mode),
+      })
+    }
   }
-  return out
+  await collect(globalModesDir(home), 'global')
+  if (!isGlobalScope(root)) await collect(modesDir(root), 'project')
+  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id, 'en'))
 }
 
-export async function readMode(root, name) {
+/** 读一个模式：项目优先，找不到再看全局。 */
+export async function readMode(root, name, { home = dshHome() } = {}) {
   const id = safeName(name)
-  const text = await readTextFile(modePath(root, id))
-  if (!text.trim()) return null
-  const mode = parseMode(text, id)
-  return { ...mode, id }
+  const candidates = isGlobalScope(root) ? [globalModesDir(home)] : [modesDir(root), globalModesDir(home)]
+  for (const dir of candidates) {
+    const text = await readTextFile(path.join(dir, `${id}.md`))
+    if (!text.trim()) continue
+    const mode = parseMode(text, id)
+    return { ...mode, id, scope: dir === globalModesDir(home) ? 'global' : 'project' }
+  }
+  return null
 }
 
 export async function saveMode(root, { name, text }) {

@@ -222,7 +222,9 @@ export async function readManifest(file) {
     if (json?.format !== LEGACY_FORMAT) throw new Error('not a powerdsh backup: ' + String(json?.format ?? 'unknown'))
     return { ...json, legacy: true }
   }
-  const listed = await run('tar', ['-xOzf', file, 'manifest.json'])
+  // GNU tar（Linux）打包 `.` 时条目带 `./` 前缀；bsdtar（Windows/macOS）没有。两种都认。
+  let listed = await run('tar', ['-xOzf', file, 'manifest.json'])
+  if (!listed.ok) listed = await run('tar', ['-xOzf', file, './manifest.json'])
   if (!listed.ok) throw new Error('cannot read pack manifest: ' + listed.stderr.slice(0, 200))
   const json = JSON.parse(String(listed.stdout))
   if (json?.format !== PACK_FORMAT) throw new Error('not a powerdsh pack: ' + String(json?.format ?? 'unknown'))
@@ -407,12 +409,25 @@ export async function extractPlugins(root, file, { apply = false } = {}) {
   const plugins = manifest.pluginCode ?? []
   const target = path.join(pdshDir(root), 'restore', 'plugins-' + nowIso().replace(/[:.]/g, '-'))
   if (!plugins.length) return { ok: false, reason: 'this pack contains no plugin code', target: posix(path.relative(root, target)), applied: false }
-  const listed = await run('tar', ['-tzf', file, 'plugins'])
-  const members = listed.ok ? String(listed.stdout).split('\n').filter(Boolean) : []
+  // 同上：GNU tar 存的是 `./plugins`，bsdtar 存的是 `plugins`。
+  let members = []
+  const names = ['plugins', './plugins']
+  let listed = null
+  for (const name of names) {
+    listed = await run('tar', ['-tzf', file, name])
+    if (listed.ok) {
+      members = String(listed.stdout).split('\n').filter(Boolean)
+      break
+    }
+  }
   const report = { ok: true, file: posix(path.relative(root, file)), plugins: plugins.map((item) => item.profile + ':' + item.name), members: members.length, sample: members.slice(0, 10), target: posix(path.relative(root, target)), applied: false }
   if (!apply) return report
   await fs.mkdir(target, { recursive: true })
-  const result = await run('tar', ['-xzf', file, '-C', target, 'plugins'])
+  let result = null
+  for (const name of names) {
+    result = await run('tar', ['-xzf', file, '-C', target, name])
+    if (result.ok) break
+  }
   if (!result.ok) return { ok: false, reason: 'tar extract failed: ' + result.stderr.slice(0, 200) }
   return { ...report, applied: true }
 }

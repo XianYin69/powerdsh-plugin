@@ -1,6 +1,34 @@
 # 更新日志
 
+## 未发布 — 加载期防护
+
+### 修复
+
+- **`host/junk.js` 文档注释提前闭合导致整个插件加载失败**：注释里写了带通配符的路径（`profiles` 下的通配目录），其中的闭合符号提前结束了块注释，剩下的 `package` 在 ESM 严格模式下是保留字 → `Unexpected strict mode reserved word`。`doctor.js` import 了它，于是 `surface.js`、`index.js` 一起炸，宿主侧只表现为「pdsh 的工具全没了」，且不留日志（错误发生在宿主 import 插件阶段）。注释已改写为不触发闭合的写法。
+- **`doctor.js` 的 `junk` 检查项从未跑通过**：用了 `readJson` 却没从 `core.js` 导入。`check()` 会把异常转成 `ok:false`，所以表现成「体检报告里永远有一项红」而不是崩溃。已补导入。
+- **`foldingStatus` 的用例只在 POSIX 上绿**：`path.join` 在 Windows 上产出反斜杠，而用例拿硬编码的正斜杠键去匹配。已改成用 `path.join` 拼键。
+
+### 新增（同类问题不再靠运气躲过）
+
+- **加载冒烟测试 `test/load.test.mjs`**：逐个 `import` `host/` 下每个模块与 `index.js`，任何一个语法错/导入错都点名报出来；外加一条块注释扫描，专门抓「多行注释的续行里出现行内闭合符号」这种形状。
+- **`npm run accept` 的加载前置**：host 模块 import 失败时不再抛一条像「accept 脚本自己坏了」的栈，而是逐个文件试 import，列出真正坏掉的文件并以退出码 1 结束（后续验收不执行）。同时新增两条机械比对，防止加载冒烟被悄悄删掉：`test/load.test.mjs` 必须存在、README 必须讲它。
+- **规则预算点名制（`loadRules().budget.kept` + `droppedRules()`）**：每个规则文件标记 `full / partial / dropped` 与丢失行数，尾注直接写「这些规矩现在**不会**约束我」。
+- **体检新增 `rules` 检查**：独立回答「规则是否真的进了注入」，被挤掉的文件点名报红。
+
+### 修复（预防措施本身也曾失效）
+
+- **`.pdsh/rules.md` 里「改完立刻 import 冒烟」这条规矩，排在 900 token 预算线之外，从未进过注入**——文件在、规矩等于不存在，而且没有任何提示。这次加载事故本该被它拦住。已精简 `rules.md`（删掉与 `powerdsh:coding` / `powerdsh:learning` 段重复的内容），现在 837 token 全部进注入。
+- **临时加的全局规则文件与宿主原生注入重复**：宿主每轮已注入「审批关闭 → 不要请求提权」原文，再加一份 214 token 的全局规则只是挤掉项目规则。已删除。
+
+### 变更
+
+- 测试 677 → 682 例；`npm run accept` 111 → 113 项。
+
 ## v0.3.3 — 2026-12-12
+
+### 变更（决策卡无限期等待）
+
+- **决策卡（`ask_user_question` / `computer_ask`）无限期挂起**：只要这一轮弹过卡（以真正调用过的工具为准，不靠结尾文案猜问号），就不再排任何续推——`autoContinueMaxRounds` 轮次闸门、`reflectMaxRounds` 熔断、自检红、续推概率都压不住它，也不留「轮次用完」卡片、没有队列 TTL（2 分钟 / 24 小时）会把它自动收尾或丢弃。任务保持打开，dock 显示「等你回答」，只把这一轮蒸馏成记忆节点。只有用户亲手回答或把会话切到 `close` 才继续。
 
 ### 新增（Kilo Code 风格的自定义能力）
 

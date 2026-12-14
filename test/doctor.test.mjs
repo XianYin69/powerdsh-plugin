@@ -32,8 +32,30 @@ describe('runDoctor', () => {
     const failed = report.checks.filter((c) => !c.ok)
     assert.deepEqual(failed.map((c) => c.id), [], JSON.stringify(failed, null, 2))
     assert.equal(report.ok, true)
-    assert.equal(report.checks.length, 11)
+    assert.equal(report.checks.length, 13)
     assert.match(report.summary, /全过/)
+  })
+
+  // 规则预算的漏项是「静默失效」：文件在、规矩不进注入、没有任何报错。
+  // 真实代价是一次整插件加载失败，而本该拦住它的规矩恰好被挤在预算之外。
+  test('rules that the budget cut away are named, not silently dropped', async () => {
+    const { root } = await makeRepo()
+    await authorizeProject(root, { title: '体检' })
+    await writeJson(configPath(root), { rulesTokens: 120 })
+    await fs.mkdir(path.join(root, '.pdsh', 'rules'), { recursive: true })
+    await fs.writeFile(path.join(root, '.pdsh', 'rules', 'a-first.md'), '第一条规则。\n')
+    await fs.writeFile(path.join(root, '.pdsh', 'rules', 'b-late.md'), '这条规矩必须进注入，否则等于不存在。\n'.repeat(30))
+
+    const report = await runDoctor(root, { boot: null })
+    const rules = report.checks.find((c) => c.id === 'rules')
+    assert.equal(rules?.ok, false, JSON.stringify(rules))
+    assert.match(String(rules?.detail), /b-late\.md/)
+    assert.match(String(rules?.detail), /不约束模型/)
+
+    // 预算放开后同一项必须转绿，证明它判的是预算而不是永远红。
+    await writeJson(configPath(root), { rulesTokens: 5000 })
+    const roomy = await runDoctor(root, { boot: null })
+    assert.equal(roomy.checks.find((c) => c.id === 'rules')?.ok, true)
   })
 
   test('a stale process commit says the host changes need a restart', async () => {

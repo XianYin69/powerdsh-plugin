@@ -6,7 +6,7 @@ import test from 'node:test'
 
 import { GLOBAL_SCOPE, configPath, isGlobalScope, loadConfig, nodesDir, pdshDir, scopeRoot } from '../host/core.js'
 import { buildIndex, loadIndex, readNode, search, writeNode } from '../host/memory.js'
-import { loadRules, ruleSources } from '../host/rules.js'
+import { droppedRules, loadRules, ruleSources, rulesSection } from '../host/rules.js'
 import { listModes, readMode } from '../host/prompt.js'
 import { listWorkflows, readWorkflow, workflowIndexSection } from '../host/workflows.js'
 
@@ -123,6 +123,52 @@ test('规则目录：全局 → 项目 → 模式，按文件名确定性排序'
   }
 })
 
+test('被预算挤掉的规则要点名，不能悄悄消失', async () => {
+  const home = await tmp()
+  const project = await tmp()
+  try {
+    // 全局规则先入队，项目规则排在后面：预算只够前者时，后者必须被点名。
+    await fs.mkdir(path.join(home, 'powerdsh', 'rules'), { recursive: true })
+    await fs.writeFile(path.join(home, 'powerdsh', 'rules', 'a-global.md'), '全局规则一行。\n')
+    await fs.mkdir(path.join(project, '.pdsh', 'rules'), { recursive: true })
+    const longRule = '这条规矩很重要，必须进注入，否则等于不存在。\n'.repeat(40)
+    await fs.writeFile(path.join(project, '.pdsh', 'rules', 'b-project.md'), longRule)
+
+    // partial：标题进了、正文进了前几行。丢的行数必须报出来（重复行不能算成 0）。
+    const tight = await loadRules(project, { home, capTokens: 100 })
+    assert.equal(tight.truncated, true)
+    const byLabel = Object.fromEntries(tight.budget.kept.map((entry) => [entry.label, entry]))
+    assert.equal(byLabel['全局/a-global.md']?.status, 'full')
+    assert.equal(byLabel['项目/b-project.md']?.status, 'partial', JSON.stringify(byLabel))
+    assert.ok(byLabel['项目/b-project.md'].lines > 20, `要说清丢了多少行，实际 ${byLabel['项目/b-project.md'].lines}`)
+
+    // dropped：预算连下一个块的标题都放不下。
+    const tighter = await loadRules(project, { home, capTokens: 100, home: await (async () => {
+      const dir = await tmp()
+      await fs.mkdir(path.join(dir, 'powerdsh', 'rules'), { recursive: true })
+      await fs.writeFile(path.join(dir, 'powerdsh', 'rules', 'a-global.md'), '全局规则一行。\n'.repeat(30))
+      return dir
+    })() })
+    const droppedLabel = Object.fromEntries(tighter.budget.kept.map((entry) => [entry.label, entry]))
+    assert.equal(droppedLabel['项目/b-project.md']?.status, 'dropped', JSON.stringify(droppedLabel))
+    assert.match(rulesSection(tighter), /b-project\.md（整段未注入）/)
+
+    // 尾注必须写出被挤掉的文件名与「不会约束我」这句话，否则人看不出规矩失效了。
+    const section = rulesSection(tight)
+    assert.match(section, /未进入注入的规则/)
+    assert.match(section, /b-project\.md（还有 \d+ 行未注入）/)
+    assert.match(section, /不会\*\*约束我/)
+
+    // 预算够时没有任何 dropped，尾注也不出现。
+    const roomy = await loadRules(project, { home, capTokens: 5000 })
+    assert.deepEqual(droppedRules(roomy), [])
+    assert.doesNotMatch(rulesSection(roomy), /未进入注入/)
+  } finally {
+    await fs.rm(home, { recursive: true, force: true })
+    await fs.rm(project, { recursive: true, force: true })
+  }
+})
+
 test('规则目录为空时不占预算', async () => {
   const home = await tmp()
   const project = await tmp()
@@ -131,6 +177,7 @@ test('规则目录为空时不占预算', async () => {
     assert.equal(empty.ok, false)
     assert.equal(empty.text, '')
     assert.deepEqual(empty.files, [])
+    assert.deepEqual(empty.budget.kept, [])
   } finally {
     await fs.rm(home, { recursive: true, force: true })
     await fs.rm(project, { recursive: true, force: true })

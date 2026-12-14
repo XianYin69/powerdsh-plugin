@@ -764,6 +764,51 @@ describe('反思（reflection）：一轮没办完就不许停', () => {
     assert.equal(after.lastReason.startsWith('reflect-'), true, `lastReason: ${after.lastReason}`)
   })
 
+  test('a decision card waits indefinitely: no question text, red self-check, no queued directive', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-decision-card-wait' })
+    await authorizeProject(root)
+    // 哪怕自检是红的、轮次预算打满，也不许抢在用户拍板前排续推。
+    await fs.writeFile(path.join(root, 'fail.js'), "console.log('3 tests failed')\nprocess.exitCode = 1\n")
+    await writeJson(configPath(root), {
+      ...(await import('../host/core.js')).DEFAULT_CONFIG,
+      qualityCommand: 'node fail.js',
+      qualityOnlyWhenTask: false,
+      autoContinueMaxRounds: 1,
+    })
+    const session = makeFakeSession([
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '帮我定个方案' }] } },
+      // 卡片文案不带问号：靠工具判定，而不是靠结尾是不是问句。
+      { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '方案 A 与方案 B，选一个。' }] } } },
+      { type: 'tool/call', data: { name: 'ask_user_question' } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ], { id: 'ses-decision-wait' })
+    session.requestContext = () => ({ provider: 'fake', model: 'fake' })
+    const { ctx, recorded } = fakeHost({ root, session })
+    wire(ctx, {})
+    const readState = async () => {
+      const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id, root })
+      return state.status === 200 ? state.json : false
+    }
+    const before = await settle(readState)
+    recorded.listeners['session/event'](session, { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } })
+    // 等这一轮被反思处理完（checked 相对 before 增长），再断言没有排任何续推。
+    const after = await settle(async () => {
+      const state = await readState()
+      return state && state.reflect.checked > before.reflect.checked ? state : false
+    })
+    // 自检红会把反思标签写成 quality-failed，但决策卡是独立布尔：
+    // continueDecision 里它压在 forceContinue 之上，仍会停在这里等用户。
+    assert.equal(after.reflect.unfulfilled >= 1, true, '反思认出这一轮没办完')
+    // 关键（按会话取证，auto.lastReason 是全局的、会被别的会话计时器污染）：
+    // 这一轮没往续推队列里塞任何指令——自检红 / 轮次闸门都没能排进来。
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const queued = (await readContinueQueue())[session.id]
+    assert.equal(queued, undefined, '决策卡无限期等待：没有排队任何续推，也没有 TTL 会收尾它')
+    assert.equal(after.decision, null, '没有「轮次用完」卡片')
+  })
+
   test('a clean turn is left alone (the trigger is the question, not the turn end)', async () => {
     const { root, session, recorded } = await wiredProject({ name: 'wiring-reflect-clean' })
     const readReflect = async () => {

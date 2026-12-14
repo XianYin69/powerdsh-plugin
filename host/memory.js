@@ -392,9 +392,14 @@ export async function search(root, query, limit = 10) {
 export async function injectText(root, capTokens, options = {}) {
   // 被巩固取代的节点不进目录：目录要的是"现在的理解"，旧结论检索得到就够了。
   // 未裁决的矛盾也不进：两条相反的话同时进上下文，模型会随机信一条。
-  const raw = (await loadIndex(root)).filter(
+  let raw = (await loadIndex(root)).filter(
     (entry) => !String(entry.superseded ?? '').trim() && !(entry.conflict ?? []).length,
   )
+  // 垃圾信息去噪（可选）：stale 节点检索仍可召回，但不占注入目录预算。
+  // 只在显式开启时生效，且只按索引元数据判定——热路径零额外 IO。
+  if (options.filterStale === true) {
+    raw = raw.filter((entry) => !(entry.stale === true || String(entry.stale ?? '').trim()))
+  }
   if (!raw.length) return ''
   // 目录瘦身（确定性）：同标题只留最新一条，再按 injectMaxEntries 截断。
   // 只跟节点集合有关，不跟当前提问有关，所以前缀不会每轮漂。
@@ -716,7 +721,7 @@ export async function distillTurnNow(root, task, distill, { markdown, summary = 
   }
 }
 
-export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true, distill, writeDedupe = 0.7 } = {}) {
+export async function finishTask(root, { summary = '', nodes = [], merge = true, commitWorktree = true, distill, writeDedupe = 0.7, requireDistinct = false } = {}) {
   const state = await loadState(root)
   const task = state.activeTask
   if (!task) return { ok: false, reason: 'no active task' }
@@ -739,6 +744,33 @@ export async function finishTask(root, { summary = '', nodes = [], merge = true,
     } catch (error) {
       report.warnings.push(`distill failed: ${error?.message ?? error}`)
     }
+  }
+
+  // 0b. 创作闸（fail-closed，写盘前判定）：要求至少一条节点是首次结论——
+  //     不与任何现存节点同题（upsertNode 会把它判成 action:'rewrote'）。
+  //     纯复述旧结论就不算收尾：直接返回，不提交、不关任务、不留脏状态。
+  if (requireDistinct) {
+    if (!supplied.length) {
+      return { ok: false, reason: 'no-distinct-node', detail: '收尾要求至少一条首次结论，但没有任何节点；请给出本任务首次得出的节点。' }
+    }
+    const index = await loadIndex(root)
+    const distinct = []
+    for (const node of supplied) {
+      const mine = titleTokens(node.title)
+      const score = index.reduce((best, entry) => {
+        if (String(entry.superseded ?? '').trim() || (entry.conflict ?? []).length) return best
+        return Math.max(best, jaccard(mine, titleTokens(entry.title)))
+      }, 0)
+      if (score < writeDedupe) distinct.push({ title: node.title, score })
+    }
+    if (!distinct.length) {
+      return {
+        ok: false,
+        reason: 'no-distinct-node',
+        detail: '收尾被拒：所有节点都与现存节点同题（纯复述旧结论）。请补一条本任务首次得出的新结论再收尾。',
+      }
+    }
+    report.distinct = distinct.length
   }
 
   // 1. distilled nodes (markdown truth + index entries)

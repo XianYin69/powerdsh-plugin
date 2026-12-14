@@ -11,17 +11,21 @@ import path from 'node:path'
 import {
   DEFAULT_CONFIG,
   MEMORY_BRANCH,
-  continueQueuePath,
   dshHome,
+  continueQueuePath,
   loadConfig,
   nodesDir,
   pdshDir,
   readContinueQueue,
+  readJson,
   run,
   writeContinueQueue,
 } from './core.js'
 import { buildIndex, loadIndex } from './memory.js'
 import { memoryGuardInstalled, syncStatus } from './sync.js'
+import { foldingStatus, noisyMemories, scanContent } from './junk.js'
+import { listOrphans } from './backup.js'
+import { droppedRules, loadRules } from './rules.js'
 
 /** One check: never throws — a broken probe becomes ok:false with the reason. */
 async function check(id, title, fn) {
@@ -42,7 +46,7 @@ async function check(id, title, fn) {
  *   hydration: whether the persisted continue queue has been read back
  *   rebuild: repair the memory index when it drifts (default: report only)
  */
-export async function runDoctor(root, { boot = null, hydration = false, rebuild = false, tools = null } = {}) {
+export async function runDoctor(root, { boot = null, hydration = false, rebuild = false, tools = null, sample = '' } = {}) {
   const checks = []
 
   checks.push(
@@ -200,6 +204,57 @@ export async function runDoctor(root, { boot = null, hydration = false, rebuild 
       ok: true,
       detail: `${dshHome()} · 队列 ${continueQueuePath()}`,
     })),
+  )
+
+  // 规则预算：被挤掉的规则文件必须点名。
+  // 这一项存在的原因很具体：`.pdsh/rules.md` 里写过「改完立刻 import 冒烟」，
+  // 但它排在 900 token 预算线之外，**从未进过注入**——文件在、规矩等于不存在。
+  // 后来真的踩了那次 `Unexpected strict mode reserved word`。尾注虽然也会写，
+  // 但尾注本身就在被截断的预算里，所以体检要能独立回答这个问题。
+  checks.push(
+    await check('rules', '规则是否真的进了注入', async () => {
+      const saved = await loadConfig(root)
+      const rules = await loadRules(root, { capTokens: Number(saved.rulesTokens ?? DEFAULT_CONFIG.rulesTokens) })
+      if (!rules.ok) return { ok: true, detail: '没有规则文件（不占预算）' }
+      const lost = droppedRules(rules)
+      const head = `${rules.files.length} 个文件 / ${rules.tokens} token（上限 ${rules.budget.capTokens}）`
+      if (!lost.length) return { ok: true, detail: `${head} · 全部进了注入` }
+      const names = lost.map((entry) => `${entry.label}${entry.status === 'dropped' ? '（整段未注入）' : `（还有 ${entry.lines} 行未注入）`}`)
+      return { ok: false, detail: `${head} · 未进注入：${names.join('、')} —— 这些规矩现在不约束模型，精简或调高 rulesTokens` }
+    }),
+  )
+
+  // 垃圾信息处理机制：四类状态集中在这里观测。全部只读/只报告，绝不落手。
+  checks.push(
+    await check('junk', '垃圾信息处理机制', async () => {
+      const saved = await loadConfig(root)
+      const cfg = {
+        junkMemoryFilter: saved.junkMemoryFilter !== false,
+        junkMinSummaryChars: Number(saved.junkMinSummaryChars ?? DEFAULT_CONFIG.junkMinSummaryChars),
+        junkContentFilter: saved.junkContentFilter === true,
+        junkContentRules: saved.junkContentRules ?? [],
+        junkContentWhitelist: saved.junkContentWhitelist ?? [],
+        junkFoldingObserve: saved.junkFoldingObserve !== false,
+      }
+      const index = await loadIndex(root).catch(() => [])
+      const noisy = cfg.junkMemoryFilter ? noisyMemories(index, { minSummaryChars: cfg.junkMinSummaryChars }) : []
+      const content = sample
+        ? scanContent(sample, { enabled: cfg.junkContentFilter, rules: cfg.junkContentRules, whitelist: cfg.junkContentWhitelist })
+        : { enabled: cfg.junkContentFilter, hits: [] }
+      const setting = saved.backupDir ?? DEFAULT_CONFIG.backupDir
+      const orphans = await listOrphans(root, setting).catch(() => [])
+      const bytes = orphans.reduce((sum, item) => sum + Number(item.bytes ?? 0), 0)
+      const folding = cfg.junkFoldingObserve
+        ? await foldingStatus({ readJson, readDir: fs.readdir, dshHomePath: dshHome(), fs }).catch(() => null)
+        : null
+      const parts = [
+        `记忆去噪 ${cfg.junkMemoryFilter ? '开' : '关'}（${noisy.length} 条待排除，只标记不删）`,
+        `内容过滤 ${cfg.junkContentFilter ? '开' : '关（默认）'}（本次命中 ${content.hits.length}${content.skippedByWhitelist ? '，白名单放行' : ''}）`,
+        `残留备份 ${orphans.length} 个 / ${bytes} 字节（默认只报告）`,
+        folding ? `过程折叠 ${folding.foldedCount}/${folding.profiles.length} profile 已折叠（只读）` : '过程折叠观测关',
+      ]
+      return { ok: true, detail: parts.join(' · ') }
+    }),
   )
 
   const failed = checks.filter((item) => !item.ok)

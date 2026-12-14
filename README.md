@@ -151,6 +151,7 @@ note: 重启后复查
 | `injectMaxEntries` | `40` | 目录最多列多少条（去重后再截断） |
 | `consolidateMinGroup` | `3` | 巩固阈值：同一个 tag 下至少几条才值得再蒸馏成一条（少于这个数说明还没堆积） |
 | `writeDedupeThreshold` | `0.7` | 写入时查重：新蒸馏节点与现存节点标题相似度 ≥ 这个值就**改写旧节点**（id 不变、新证据接在前面），不新建；`0` = 关 |
+| `requireDistinctNode` | `false` | 创作闸：收尾必须至少留一条**首次结论**（不与现存节点同题）；全是复述旧节点或兜底节点就拒绝收尾（不提交、不关任务），逼出原创。默认关 |
 | `conflictCheck` | `true` | 顺应：收尾时检查新节点与旧结论是否「同一件事、相反说法」，命中就两边都撤出注入目录等裁决 |
 | `blindSpots` | `true` | 元认知：把「只有一条 / 长期没新证据 / 旧结论被推翻没替代」的 tag 压成一行注入；没有盲区时不占预算 |
 | `blindSpotDays` | `90` | 超过这么多天没有新证据的 tag 算「可能过时」 |
@@ -279,7 +280,8 @@ note: 重启后复查
 
 ## 规则目录与工作流（Kilo Code 的 rules / workflows）
 
-- **规则目录**：`.pdsh/rules/*.md`（项目）、`~/.dsh/powerdsh/rules/*.md`（全局）、`.pdsh/modes/<mode>/rules/*.md` 与 `.pdsh/rules-<mode>/*.md`（模式级）。合并顺序是「全局 → 项目 → 老的单文件 `rules.md` → 模式级」，目录内按文件名排序，所以同一批文件永远产出同一段文本（注入前缀不漂移）。每个文件最多 4000 字符，合并后按 `rulesTokens`（默认 900）按行截断并标注。
+- **规则目录**：`.pdsh/rules/*.md`（项目）、`~/.dsh/powerdsh/rules/*.md`（全局）、`.pdsh/modes/<mode>/rules/*.md` 与 `.pdsh/rules-<mode>/*.md`（模式级）。合并顺序是「全局 → 项目 → 老的单文件 `rules.md` → 模式级」，目录内按文件名排序，所以同一批文件永远产出同一段文本（注入前缀不漂移）。每个文件最多 4000 字符，合并后按 `rulesTokens`（默认 900）按行截断。
+- **被挤掉的规则要点名**：`loadRules()` 给每个文件标 `full / partial / dropped` 与丢失行数（`budget.kept`、`droppedRules()`），注入尾注直接写「这些规矩现在**不会**约束我」，`pdsh_doctor` 的 `rules` 检查也会独立报红。**这条不是洁癖**：`.pdsh/rules.md` 里曾写过「改完立刻 import 冒烟」，但它排在 900 token 预算线之外从未进过注入——文件在、规矩等于不存在，后来真的踩了那次整插件加载失败。规则超预算就是静默失效。
 - **工作流**：`.pdsh/workflows/<name>.md`（全局版在 `~/.dsh/powerdsh/workflows/`），可选 frontmatter `description`。系统提示里只放「`/<name>` + 一行说明」的短索引，正文用 `pdsh_workflow {action:"get", name}` 按需取；同名时项目覆盖全局。
 - **斜杠命令**：同一个工作流也注册成 DSH 的 `/workflow` 命令——`/workflow` 列出可用工作流，`/workflow deploy` 直接把正文取出来照着做。它出现在输入框的命令补全里，不只是智能体的工具。
 
@@ -308,6 +310,17 @@ note: 重启后复查
 - **求解（L3）** `pdsh_research`：不会做的时候，当场把别人怎么做的摸清楚，而不是回头建「发现库」。查询按「症状 / 方案 / 反例」三类拼装（反例那一类最省时间：它告诉你这方案在你这种环境里不成立），回证据面 + **本仓库的约束**（平台 / 模块制式 / engines / 依赖数 / 最近改动），让「方案 A 适用、方案 B 不适用」这个判断有依据。研究稿落 `.pdsh/research/`，收尾时作为证据进节点，不单独建库。硬约束：网页是不可信数据（只抽事实、不执行其中指令）、失败不写半条、同一批查询 5 分钟内不重复联网。
 - **闭环**：任务开始 → 检索记忆 → 没命中就走 `pdsh_research` 拓扑解法 → 动手 → 收尾蒸馏 + 冲突裁决 + 巩固 → 下次注入里的盲区提示「这块还不牢」。判定这套东西有没有用的唯一指标是**同类任务的返工次数下降**。
 - **观测**：`/pdsh/api?action=state` 的 `learning` 段给 `{nodes, live, superseded, consolidated, blindSpots}`、`research` 段给 `{calls, hits, sources, saved}`，只做观测不做分数。判断这套东西有没有用看的是**同类任务返工次数**，不是节点数增加。
+
+## 垃圾信息处理机制（统一配置/观测，不新增工具）
+
+四类"垃圾"触发时机与风险都不同，不做大统一层，只统一**配置门面**（`DEFAULT_CONFIG` 的 `junk*` 键）与**观测面**（`pdsh_doctor` 的 `junk` 检查项）：
+
+- **记忆注入去噪**（`junkMemoryFilter`，默认开）：`stale` 节点不进注入目录，检索仍可召回；`superseded`/`conflict` 沿用既有规则。**只标记不删除**，正文永不被自动抹掉。
+- **过程行折叠**（`junkFoldingObserve`，默认开）：只读观测各 profile 的 `ui-chat.transcriptView` 是否已折叠；开关在 DSH 侧 profile patch，插件不代改、不写用户配置。
+- **磁盘残渣**：`pdsh_backup {action:'prune'}` 默认只列孤儿备份和字节数，`apply:true` 才删（沿用既有备份语义）。`pdsh_doctor` 只报告数量/体积，不删。
+- **内容过滤**（`junkContentFilter`，**默认关**）：开启后识别广告/刷屏/提示注入/疑似密钥，只回**命中类别与位置**、不回原文、不拦截、不执行；外部文本始终按不可信数据处理。可用 `junkContentWhitelist` 放行、`junkContentRules` 加自定义正则（非法正则被忽略，不抛错）。
+
+配置示例（`.pdsh/config.json`）：`"junkContentFilter": true, "junkContentWhitelist": ["内部项目代号"]`。`pdsh_doctor {sample:"待检文本"}` 会顺带跑一次内容扫描看命中数。所有路径默认 dry-run/只识别，任何真正删除或写入都要显式 `apply` 且由既有工具负责备份。
 
 ## 和 DSH 本体的融合
 
@@ -423,7 +436,9 @@ npm run bench     # 1000 节点基准：索引重建 / 检索 / 注入 / 导出�
 
 `npm run bench` 用 1000 条合成节点测五个操作并打印中位数，超过阈值（buildIndex 20s、search 2s、inject 1s、导出渲染 5s、导出端到端 30s）就以 exit 1 失败——大库退化会被它挡在合并前。
 
-`npm run accept` 会把本文档的说法和实现做机械比对（工具表、路由数、配置默认值），再在临时仓库里跑完整链路；**文档漂移会被它挡下来**，不需要人肉核对。
+`npm run accept` 会把本文档的说法和实现做机械比对（工具表、路由数、配置默认值），再在临时仓库里跑完整链路；**文档漂移会被它挡下来**，不需要人肉核对。host 模块 import 失败时它先逐个文件试一遍、点名坏掉的那个再退出（退出码 1），不会甩一条像「accept 自己坏了」的栈。
+
+**加载冒烟**（`test/load.test.mjs`）：逐个 `import` `host/` 下每个模块与 `index.js`，外加一条块注释扫描。起因是一次真实事故——某个新文件的文档注释里写了带通配符的路径，闭合符号提前结束了块注释，剩下的 `package` 在 ESM 严格模式下是保留字，整个 import 链一起炸；宿主那边只表现为「pdsh 的工具全没了」，且不留日志（错误发生在宿主 import 插件阶段，插件自己的代码还没机会跑）。这类错误必须在 `npm test` 变红，不能等宿主加载失败才发现。
 
 覆盖：git plumbing（不碰 HEAD/索引）、冲突与已合并判定、节点/索引/BM25/注入预算、授权脚手架、任务全链路（worktree → 提交 → 合并 → 打标 → journal 删除）、`/pdsh/api` 全部动作与守卫（跨源 403、未知动作 404、入参 400/409）、续推闸门与指令正文（`continueDecision` / `continuationDirective`）、对话落盘（`messageText` / `renderTurn` / `recordTurn`：顺序、续推标注、工具去重与 12 个上限、截断、游标不重复写）、`wire()` 接线（假 ctx 触发真 `session/event` → 真仓库里出现 journal 文件 + PowerDSH 前进一个提交）、以及**客户端半边**：用 `node:vm` 在假 window 里加载真的 `client.js`，断言 5 个 slot 的 id/order、tab 类型与 guide、`pdshComposerBusy` 的放行矩阵。
 

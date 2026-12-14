@@ -14,6 +14,8 @@ import {
   continuationDirective,
   detectPromise,
   detectQuestion,
+  nextQuestionStreak,
+  questionPenalty,
   proposalConsent,
   reflectionDirective,
   reflectOnTurn,
@@ -171,6 +173,15 @@ describe('detectQuestion (a question pauses continuation, it does not end the ta
     assert.equal(detectQuestion('```js\nconsole.log(1)\n```\n要我改吗？'), true)
   })
 
+  test('deferring the next step to the human counts even without a question mark', () => {
+    assert.equal(detectQuestion('回一句「做」我按 1 开工；要 2 也告诉我。'), true)
+    assert.equal(detectQuestion('要继续就说一声。'), true)
+    assert.equal(detectQuestion('说声继续，我再往下做。'), true)
+    for (const text of ['回一句收到就结束。', '先这样，我去做下一步。']) {
+      assert.equal(detectQuestion(text), false, `input ${JSON.stringify(text)}`)
+    }
+  })
+
   test('"A 还是 B" in a short closing line is a decision for the human', () => {
     assert.equal(detectQuestion('要继续还是先收尾'), true)
     // ...but not when it is buried in a long paragraph
@@ -292,6 +303,21 @@ describe('reflectOnTurn (反思：没把用户的事办完就不许停)', () => 
     })
     assert.deepEqual(reflect, { unfulfilled: true, why: 'decision-card', forceContinue: false, distill: true })
     assert.equal(continueDecision({ activeTask: task, config: DEFAULT_CONFIG, rounds: 1, askedUser: true, reflect }).why, 'awaiting-user')
+  })
+
+  test('决策卡无限期等待：轮次闸门 / 熔断 / 自检 / 概率都压不住它', () => {
+    const reflect = reflectOnTurn({ tools: ['ask_user_question'], reason: 'completed', config: DEFAULT_CONFIG })
+    // 卡片文案不带问号、askedUser=false 也必须停（靠工具判定，不靠猜文案）。
+    const base = { activeTask: task, config: DEFAULT_CONFIG, rounds: 99, askedUser: false, reflect, decisionCard: true }
+    assert.deepEqual(continueDecision(base), { queue: false, why: 'awaiting-user', decisionCard: true })
+    // reflectMaxRounds 熔断（12 轮）到线也不能把它收掉。
+    assert.equal(continueDecision({ ...base, rounds: 12, reason: 'error' }).why, 'awaiting-user')
+    // 概率说续推、或自检红，也不能抢在用户拍板前排轮次。
+    assert.equal(continueDecision({ ...base, reflect: { ...reflect, score: { p: 0.9, decision: true }, forceContinue: true } }).why, 'awaiting-user')
+    // 只有用户亲手关掉续推（close）才压在它上面。
+    assert.equal(continueDecision({ ...base, continueMode: 'close' }).why, 'session-close')
+    // 没弹决策卡的普通一轮仍旧照常续推（改动没误伤）。
+    assert.equal(continueDecision({ activeTask: task, config: DEFAULT_CONFIG, rounds: 1, reason: 'completed', reflect: { score: { p: 0.8, decision: true } } }).queue, true)
   })
 
   test('an error turn counts as unfinished; a turn the human cancelled does not', () => {
@@ -418,6 +444,34 @@ describe('reflectionDirective (反思续推说什么)', () => {
     assert.doesNotMatch(text, /上下文压力/)
     const hot = reflectionDirective({ root, round: 3, maxRounds: 12, pressure: { ratio: 0.83 } })
     assert.match(hot, /上下文压力：83%/)
+  })
+})
+
+describe('连续提问惩罚 (反复用提问换进度，成本递增)', () => {
+  test('streak: 连续提问加一，动手/决策卡/非提问清零', () => {
+    assert.equal(nextQuestionStreak({ previous: 0, question: true }), 1)
+    assert.equal(nextQuestionStreak({ previous: 2, question: true }), 3)
+    assert.equal(nextQuestionStreak({ previous: 3, question: true, worked: true }), 0)
+    assert.equal(nextQuestionStreak({ previous: 3, question: true, decisionCard: true }), 0)
+    assert.equal(nextQuestionStreak({ previous: 3, question: false }), 0)
+  })
+
+  test('penalty: 第 1 次免罚，之后预算与等级逐级递增并封顶', () => {
+    assert.deepEqual(questionPenalty(1), { penalty: 0, level: 0 })
+    assert.deepEqual(questionPenalty(2), { penalty: 1, level: 2 })
+    assert.deepEqual(questionPenalty(3), { penalty: 2, level: 3 })
+    assert.equal(questionPenalty(99).penalty, 6, '预算惩罚封顶 6')
+    assert.equal(questionPenalty(99).level, 3, '强硬等级封顶 3')
+  })
+
+  test('reflectionDirective 随等级越来越强硬，最高级封死 ask_user_question', () => {
+    const base = { root, round: 2, maxRounds: 12, why: 'question' }
+    assert.doesNotMatch(reflectionDirective({ ...base, penalty: { level: 0 } }), /连续/)
+    assert.match(reflectionDirective({ ...base, penalty: { level: 1 } }), /上一轮你把问题抛了回来/)
+    assert.match(reflectionDirective({ ...base, penalty: { level: 2 } }), /连续两轮/)
+    const hard = reflectionDirective({ ...base, penalty: { level: 3 } })
+    assert.match(hard, /禁止使用 `ask_user_question`/)
+    assert.match(hard, /禁止以任何疑问句收尾/)
   })
 })
 

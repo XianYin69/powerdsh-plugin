@@ -251,6 +251,7 @@ const ORCHESTRATION_POLICY = [
   '- `pdsh_project` 返回的 pressure.ratio > 0.65 时，先委派或先 `pdsh_task_done`，再继续。',
   '- 取记忆先 `pdsh_memory_search` 看摘要，确认要细节才 `pdsh_memory_get`（默认 4000 字符上限）。',
   '- 一轮能做完的小改动不要拆；拆片本身也要花 token。',
+  '- 重大/不可逆/多方案取舍（架构选型、删数据、推远端、花钱路径）默认开对抗会诊：先载入 `decision-council` 技能，把决策写成可判真伪的论断，2-4 个立场各自独立给「建议+论据+何时改主意」并同一轮并行出，列冲突与可证伪性后收敛成唯一推荐（放弃什么/回退办法），高危不可逆节点仍交 `ask_user_question` 拍板。简单二选一或纯知识问答不开会诊，直接自辩。',
   '- 写入类产物一律用中文：`pdsh_task_done` 的节点（标题/摘要/正文/标签）与 `pdsh_journal_note` 的流水都写中文，跟随用户语言；记忆是给人看的，不要写成英文。',
   '- 需要用户拍板时用 `ask_user_question`（带选项的卡片），不要用纯文字提问；宿主会把「提问」当作暂停而不是收尾——纯文字提问会让续推暂停等你回答，答完那轮结束才接上。',
 ].join('\n')
@@ -496,6 +497,7 @@ export function createHandler(ctx, hooks) {
             rebuild: rebuildFlag === '1' || rebuildFlag === 'true',
             // 工具面是「功能不可用」的第一现场：面板点一下体检就能看到哪个工具注册失败了。
             tools: toolReport,
+            sample: rawPick('sample') ?? '',
           })
           return send(res, 200, { ok: true, doctor: report })
         }
@@ -1447,6 +1449,7 @@ export function createTools(ctx) {
           nodes,
           distill,
           writeDedupe: Number(config.writeDedupeThreshold ?? 0.7),
+          requireDistinct: config.requireDistinctNode === true,
         })
         // 顺应：新写的节点如果和现存结论「同一件事、相反说法」，两边都先撤出注入目录，
         // 等 pdsh_memory_accommodate 裁决。绝不静默让两条相反的话同时进上下文——
@@ -2891,6 +2894,7 @@ export function createTools(ctx) {
         properties: {
           root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
           rebuild: { type: 'boolean', description: 'Rebuild the memory index when it drifted from the markdown nodes.' },
+          sample: { type: 'string', description: '可选文本：用它跑一次内容过滤扫描，只在配置开启时给命中位置；不拦截不执行。' },
         },
         required: [],
       },
@@ -2898,7 +2902,7 @@ export function createTools(ctx) {
       execute: async (args, exec) => {
         const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
-        const report = await runDoctor(root, { boot: await readBootInfo(), hydration: true, rebuild: args.rebuild === true, tools: toolReport })
+        const report = await runDoctor(root, { boot: await readBootInfo(), hydration: true, rebuild: args.rebuild === true, tools: toolReport, sample: args.sample ?? '' })
         return JSON.stringify(report, null, 2)
       },
     },
@@ -3022,6 +3026,7 @@ async function refreshGlobalMemory() {
       slim: true,
       maxEntries: Number(config?.injectMaxEntries ?? 40),
       summaryChars: Number(config?.injectSummaryChars ?? 32),
+      filterStale: config?.junkMemoryFilter !== false,
     })
     const { text } = compressText(raw)
     globalMemoryText = text ? `## 全局记忆（跨项目，~/.dsh/powerdsh）\n\n${text}` : ''
@@ -3045,6 +3050,7 @@ async function refreshGlobalMemory() {
       slim: config.injectSlim !== false,
       maxEntries: Number(config.injectMaxEntries ?? 40),
       summaryChars: Number(config.injectSummaryChars ?? 32),
+      filterStale: config.junkMemoryFilter !== false,
     })
     // 确定性收尾压缩：幂等 + 同输入同输出，所以同一批节点不会让注入前缀漂移。
     const { text, stats } = compressText(raw)
@@ -3306,6 +3312,7 @@ const sectionBudget = (memoryText, config = {}, relay = null) => {
  * gets one more turn, with a compact directive, until the round budget runs out.
  */
 const autoRounds = new Map() // sessionId -> { taskId, rounds }
+const questionStreak = new Map() // sessionId -> 连续纯文字提问次数（动手/决策卡清零）
 // 计数去重：同一会话同一任务对「同一次跳过/强制」只记一次。
 // 否则 queued: 14 配 fired: 16，板子看起来像投递链路坏了。
 const lastSkipped = new Map() // sessionId -> [ taskId, why ]
@@ -3584,6 +3591,10 @@ export function detectQuestion(text) {
   // 「要我 A 还是 B」without a question mark is still a question
   if (/^(要不要|是否需要|需要我|要我|是否|能否|可以吗|行吗|可以么|好吗)/.test(last)) return true
   if (/(吗|呢)[。.!！]?$/.test(last)) return true
+  // deferring the next step to the human ("回一句 X 就...") is a question even
+  // without a question mark: they must answer before work can continue.
+  const intake = /^(回(一句|个)?|说(一句|声)?|答(一句|个)?|要(你|我)?)/.test(last)
+  if (intake && /(说一声|告诉我|我(接着|才|再)|我们才|就(继续|开工|做|开始|按|走))/.test(last)) return true
   // a short closing line offering a choice is a decision the human owns
   return last.length <= 40 && /还是/.test(last)
 }
@@ -3628,6 +3639,30 @@ export function detectPromise(text) {
 }
 
 /** 把内部判定码翻成人话——续推指令要说人话。 */
+/**
+ * 连续提问惩罚：反复用文字提问换进度时，成本逐级上升，而不是每轮一样便宜。
+ *
+ * streak = 本次提问是连续第几次（第一次为 1）。返回：
+ * - penalty：额外烧掉的续推预算，逼向熔断、把决策权还给用户；
+ * - level：指令强硬等级，越高越不许敷衍或再抛问题。
+ * 这是一条稳定阶梯（0/0/1/2…），纯函数，可测。
+ */
+export function questionPenalty(streak = 0) {
+  const n = Math.max(0, Number(streak) || 0)
+  if (n < 2) return { penalty: 0, level: 0 }
+  return { penalty: Math.min(n - 1, 6), level: Math.min(n, 3) }
+}
+
+/**
+ * 根据上一轮 streak 与本轮信号算出新 streak：连续提问加一，动手干活或干净完成清零。
+ * pure：给同样的输入永远给同样的输出；调用方负责把结果存进 session 级 Map。
+ */
+export function nextQuestionStreak({ previous = 0, question = false, worked = false, decisionCard = false } = {}) {
+  if (decisionCard) return 0 // 决策卡是"等你拍板"，不算反复提问
+  if (worked) return 0 // 真动手了，惩罚清零
+  return question ? (Math.max(0, Number(previous) || 0) + 1) : 0
+}
+
 export function reflectReasonLabel(why) {
   if (why === 'score') return '判定有活没干完'
   const key = String(why ?? '')
@@ -3699,9 +3734,20 @@ export function reflectOnTurn({ lastAssistant, tools, reason, config, mutated } 
  * so the first job is to ANSWER it itself (search / read / run) instead of
  * handing the same question back to the human.
  */
-export function reflectionDirective({ task, root, round, maxRounds, pressure, why } = {}) {
+export function reflectionDirective({ task, root, round, maxRounds, pressure, why, penalty } = {}) {
+  const p = Number(penalty?.level) || 0
+  // 反复提问的强硬阶梯：第 2 次起不许再用「要不要/是否需要」敷衍，
+  // 第 3 次起封死 ask_user_question 逃生口——必须自己查证、动手、给结论。
+  const escalation = p >= 3
+    ? '你已经连续多轮把问题抛回来。这一轮禁止使用 `ask_user_question`，也禁止以任何疑问句收尾；能查就查、能跑就跑，直接给结论。'
+    : p >= 2
+      ? '你已经连续两轮把问题抛回来。这一轮不许再用「要不要 / 是否需要 / 要我吗」这类问句敷衍——自己拿主意做掉，做完给结论。'
+      : p >= 1
+        ? '上一轮你把问题抛了回来。这一轮先自己回答它，别再问。'
+        : ''
   const lines = [
     `[PowerDSH 反思续推 ${round}/${maxRounds}] 上一轮以「${reflectReasonLabel(why || 'question')}」收尾：这件事没办完，我不打算停下等你回答。`,
+    escalation,
     task ? `任务 ${task.id}：「${task.goal || '（未填写目标）'}」　任务分支：${task.branch}` : '（没有开任务：把刚才那件事接着做完）',
     `项目根：${root}`,
     pressure ? `上下文压力：${Math.round((pressure.ratio || 0) * 100)}%` : '',
@@ -3761,13 +3807,19 @@ export function continueBudget({ previous, taskId, wasAutonomous, maxRounds } = 
  *
  * @returns `{queue: false, why}` for any refusal, `{queue: true, rounds, maxRounds, why}` when a directive should be queued.
  */
-export function continueDecision({ activeTask, config, reason, rounds, askedUser, reflect, lastAssistant, continueMode } = {}) {
+export function continueDecision({ activeTask, config, reason, rounds, askedUser, reflect, lastAssistant, continueMode, decisionCard } = {}) {
   // The session's continuation switch is off: the open task must take the
   // finish route (distill + pdsh_task_done), not wait for a round that will
   // never come. This outranks reflection — a forced continuation would push
   // the task past the decision the user just made.
   if (continueMode === 'close') return { queue: false, why: 'session-close' }
   if (config?.autoContinue === false) return { queue: false, why: 'disabled' }
+  // 决策卡（ask_user_question / computer_ask）是「必须用户拍板」：无限期挂起。
+  // 这一轮弹过卡就不许再排任何续推——不看概率、不看轮次闸门（reflectMaxRounds
+  // 熔断也不会收掉它）、不留「轮次用完」卡片，自检红了也压不住它。任务保持
+  // 打开，等用户亲手回答；没有入队的指令，也就没有 TTL 会把它收尾或丢弃。
+  // （continueMode=close 是用户亲手关的，压在它上面。）
+  if (decisionCard === true) return { queue: false, why: 'awaiting-user', decisionCard: true }
   // 事办完、没有可做的活：普通自动续推也不许再排——否则「无待办事项，结束」
   // 之后还会 1/8 → 2/8 → 3/8 空转。反思路径的 no-work 在 reflectOnTurn 里已经
   // 判过（不强制）；这里兜住非反思的普通续推。
@@ -4188,7 +4240,7 @@ async function reflectDistill({ agent, root, config, reflect, turnMarkdown, task
   }
 }
 
-async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality = null } = {}) {
+async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality = null, decisionCard = false, questionPenalty: qPenalty = { penalty: 0, level: 0 } } = {}) {
   if (!sessionId) return
   const state = await loadState(root)
   if (config.autoContinue === false) {
@@ -4259,14 +4311,17 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
     maxRounds: Number(config?.autoContinueMaxRounds ?? 8),
   })
   const rounds = budget.used
+  // 反复提问额外烧续推预算：连续第 n 次提问多计 (n-1) 轮，更快熔断把决策权还给用户。
+  const chargedRounds = rounds + (Number(qPenalty?.penalty) || 0)
   const decision = continueDecision({
     activeTask: state.activeTask,
     config,
     reason,
-    rounds,
+    rounds: chargedRounds,
     askedUser,
     reflect,
     lastAssistant,
+    decisionCard,
     continueMode: continueModeOf(sessionId),
   })
   // 排了续推就记下当时的概率，等下一轮用「有没有真的动手」校准它。
@@ -4344,6 +4399,7 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
               maxRounds,
               pressure: pressureBySession.get(sessionId),
               why: reflect?.unfulfilled ? reflect.why : undefined,
+              penalty: qPenalty,
             }), qualityDirective(quality)].filter(Boolean).join('\n\n')
           : fresh.activeTask
           ? continuationDirective(fresh.activeTask, root, budget.round, maxRounds, pressureBySession.get(sessionId))
@@ -4429,7 +4485,7 @@ function findAgent(live, sessionId) {
  * A cursor per session keeps one turn from being rendered twice.
  */
 const journalCursor = new Map()
-const journalDebug = { turns: 0, chars: 0, skipped: 0, lastError: '' }
+const journalDebug = { turns: 0, chars: 0, skipped: 0, lastError: '', skipNoSid: 0, skipAgentFallback: 0, skipInactive: 0, skipNoRoot: 0, skipDisabled: 0, skipSubagent: 0 }
 
 /**
  * Harness-injected wrappers that ride inside a user turn but are NOT what the
@@ -4618,6 +4674,7 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
   try {
     if (!isSessionActive(sessionId)) {
       clearAutoTimer(sessionId)
+      journalDebug.skipInactive += 1
       return
     }
     const live = hostCtx ?? {}
@@ -4627,18 +4684,42 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
       root = resolved?.root
       if (root) agentRoots.set(sessionId, root)
     }
-    if (!root) return
+    if (!root) {
+      journalDebug.skipNoRoot += 1
+      return
+    }
     const config = await loadConfig(root)
-    if (!config.enabled) return
+    if (!config.enabled) {
+      journalDebug.skipDisabled += 1
+      return
+    }
     // Subagent sessions are work detail: their dialogue is not the project's
     // memory, and continuing them would queue directives no page can deliver.
-    if (agent?.session?.header?.parentSession) return
+    if (agent?.session?.header?.parentSession) {
+      journalDebug.skipSubagent += 1
+      return
+    }
     pressureBySession.set(sessionId, pressureOf(live, agent?.session))
     // 新的一轮：上一轮的读缓存作废（否则会拿到过期的文件内容）。
     readCache.reset()
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
     const lastAssistant = recorded?.lastAssistant
     const askedUser = detectQuestion(lastAssistant)
+    // 决策卡（ask_user_question / computer_ask）是「必须用户拍板」：以这一轮
+    // 真正调用过的工具为准，而不是靠结尾文案猜。卡片可能不带问号，光看文字会
+    // 把它当普通轮次继续排续推——这里把「用了提问工具」单独记下来。
+    const decisionCard =
+      Array.isArray(recorded?.tools) && recorded.tools.some((name) => ASK_TOOLS.includes(String(name)))
+    // 连续提问惩罚：反复用文字提问换进度，streak 递增；动手干活或决策卡清零。
+    // 用上一轮的 streak 加本轮信号算出新值，纯函数，落 session 级台账。
+    const streak = nextQuestionStreak({
+      previous: questionStreak.get(sessionId) || 0,
+      question: askedUser === true,
+      worked: recorded?.mutated === true,
+      decisionCard,
+    })
+    questionStreak.set(sessionId, streak)
+    const qPenalty = questionPenalty(streak)
     // 峰谷省流记账：本地反事实（输出 token × 压缩率），写本地台账；失败一律 fail-open。
     try {
       const costState = peakState()
@@ -4813,7 +4894,7 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         `pdsh: snapshot ${nowIso()}${state.activeTask ? ` (${state.activeTask.id})` : ''}`,
       )
     }
-    await scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality })
+    await scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality, decisionCard, questionPenalty: qPenalty })
     // 省调用账本：取本轮的计数器差值落进当天，供面板回答"今天省了几次模型调用"。
     try {
       const current = { reflect: reflectDebug, compact: compactDebug, auto: autoDebug }
@@ -4921,7 +5002,6 @@ async function rememberAgent(agent) {
       if (sessionId) agentRoots.set(sessionId, resolved.root)
       await maybeAutoAuthorize(resolved.root)
       await refreshMemory(resolved.root)
-      installAgentContext(agent, resolved.root)
       return
     } catch {
       /* never break agent creation */
@@ -5368,9 +5448,18 @@ export function wire(ctx, config = {}) {
         }
         if (event?.type !== 'turn/end') return
         const sid = session?.id ?? session?.header?.id
-        if (!sid) return
-        const agent = findAgent(child, sid)
-        if (!agent) return
+        if (!sid) {
+          journalDebug.skipNoSid += 1
+          return
+        }
+        let agent = findAgent(child, sid)
+        if (!agent) {
+          // 切模型/换会话后 agent 尚未在 agents 表落位时 findAgent 会失败，
+          // 而 turn/end 事件自带 session —— 用它兜底，否则机制全静默不触发
+          // （用户报的「切模型 pdsh 失效」正是这条无日志的 return）。
+          agent = { session }
+          journalDebug.skipAgentFallback += 1
+        }
         const kind = event?.data?.reason?.kind ?? event?.reason?.kind
         void handleTurnEnd(agent, sid, agentRoots.get(sid), { reason: { kind }, turn: event?.data?.turn })
       }),

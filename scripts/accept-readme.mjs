@@ -44,10 +44,42 @@ const projectIndex = args.indexOf('--project')
 const liveBase = liveIndex >= 0 ? args[liveIndex + 1] : undefined
 const liveProject = projectIndex >= 0 ? args[projectIndex + 1] : undefined
 
-const core = await import(`${here.href}../host/core.js`)
-const project = await import(`${here.href}../host/project.js`)
-const memory = await import(`${here.href}../host/memory.js`)
-const surface = await import(`${here.href}../host/surface.js`)
+/**
+ * 加载前置：任何 host 模块有语法错，这里点名报出来，而不是抛一条像
+ * 「accept 脚本自己坏了」的栈。
+ *
+ * 真实踩过：`host/junk.js` 的文档注释里写了带通配符的路径，闭合符号提前
+ * 结束了块注释，剩下的 `package` 在 ESM 严格模式下是保留字 → 整个 import
+ * 链炸掉，宿主那边只表现为「pdsh 的工具全没了」且不留日志。所以失败时逐个
+ * 文件试 import，把真正坏掉的那个文件打出来。
+ */
+async function loadHost(relative) {
+  try {
+    return await import(`${here.href}../${relative}`)
+  } catch (error) {
+    const first = String(error?.message ?? error).split('\n')[0]
+    console.log(`FAIL  加载 ${relative}  [${first}]`)
+    const names = (await fs.readdir(path.join(root, 'host')).catch(() => [])).filter((name) => name.endsWith('.js')).sort()
+    const broken = []
+    for (const name of names) {
+      try {
+        await import(`${here.href}../host/${name}`)
+      } catch (inner) {
+        broken.push(`host/${name}: ${String(inner?.message ?? inner).split('\n')[0]}`)
+      }
+    }
+    console.log(broken.length
+      ? `真正坏掉的文件：\n${broken.map((line) => `  - ${line}`).join('\n')}`
+      : '单个文件都能加载 → 问题在导入顺序或循环依赖，不在语法。')
+    console.log('\n=== 0 PASS / 1 FAIL ===\n加载失败，后续验收没有执行。')
+    process.exit(1)
+  }
+}
+
+const core = await loadHost('host/core.js')
+const project = await loadHost('host/project.js')
+const memory = await loadHost('host/memory.js')
+const surface = await loadHost('host/surface.js')
 
 const README = await fs.readFile(path.join(root, 'README.md'), 'utf8')
 const results = { pass: 0, fail: 0, failed: [], notes: [] }
@@ -105,6 +137,12 @@ if (routeClaim) {
 const benchScript = await fs.stat(path.join(root, 'scripts', 'bench.mjs')).then(() => true, () => false)
 check(benchScript, 'scripts/bench.mjs 存在')
 check(/npm run bench/.test(README), 'README 提到 npm run bench')
+
+// 加载冒烟必须一直在：它挡的是「某个模块语法错把整条 import 链拖垮」，
+// 删掉它等于把这道防线悄悄撤了（README 里承诺过，所以这里机械比对）。
+const loadTest = await fs.stat(path.join(root, 'test', 'load.test.mjs')).then(() => true, () => false)
+check(loadTest, 'test/load.test.mjs 存在（加载冒烟）')
+check(/加载冒烟/.test(README), 'README 说明了加载冒烟')
 
 // agent 预设：README 讲了这一节，patch 里就真的有那一行，反之亦然。
 // 预设是纯声明，写漏了只有重启后「名单上多一个组不出会话的预设」才发现。

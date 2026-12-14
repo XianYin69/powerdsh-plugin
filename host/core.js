@@ -120,6 +120,9 @@ export const DEFAULT_CONFIG = {
   conflictCheck: true,
   // 写入时查重：新蒸馏的节点与现存节点标题相似度 ≥ 这个值就改写旧节点，不新建（0 = 关）。
   writeDedupeThreshold: 0.7,
+  // 创作闸：收尾必须至少留出一条首次节点（没改写任何旧节点）；纯复述旧结论则拒绝收尾。
+  // 默认关：只在项目显式开启时才强制，避免破坏既有收尾习惯。
+  requireDistinctNode: false,
   // 元认知盲区：把「只有一条 / 长期没新证据 / 旧结论被推翻没替代」的 tag 注入一行。
   blindSpots: true,
   // 超过这么多天没有新证据的 tag 算「可能过时」。
@@ -184,6 +187,17 @@ export const DEFAULT_CONFIG = {
   // Cap what the host-side fetch tool writes back into the context.
   fetchMaxChars: 6000,
   downloadMaxBytes: 50 * 1024 * 1024,
+  // ---- 垃圾信息处理机制（统一配置门面；默认只报告/只识别，不落手）----
+  // 记忆注入去噪：注入目录里带 superseded/conflict/stale/空摘要的节点不进目录，
+  // 只标记不删除（检索仍可召回）。关掉就退回旧行为。
+  junkMemoryFilter: true,
+  junkMinSummaryChars: 8,
+  // 内容垃圾扫描：默认关。开了也只识别、给命中位置，不拦截不执行；外部文本是不可信数据。
+  junkContentFilter: false,
+  junkContentRules: [],
+  junkContentWhitelist: [],
+  // 过程行折叠是 DSH profile 侧开关，这里只做只读观测，不在插件里代改。
+  junkFoldingObserve: true,
 }
 
 // ---------------------------------------------------------------- utilities

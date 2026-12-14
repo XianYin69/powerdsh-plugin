@@ -125,4 +125,40 @@ describe('finishTask 走查重', () => {
     assert.equal(second.rewritten.length, 1, '第二次改写了已有的那条')
     assert.equal((await loadIndex(root)).length, 1, '节点数没有涨')
   })
+
+  test('创作闸开启：纯复述旧结论被拒，任务不关；首次节点放行', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'dedupe-gate' })
+    await authorizeProject(root)
+    const statePath = path.join(root, '.pdsh', 'state.json')
+    const arm = async () =>
+      fs.writeFile(
+        statePath,
+        JSON.stringify({ activeTask: { id: 'task-001', goal: 'g', branch: 'PowerDSH-task-001' }, taskSeq: 1, lastCommit: null, warnings: [] }),
+        'utf8',
+      )
+    const old = { title: 'Windows 下跑测试要用 pwsh', summary: '走 pwsh', body: '走 pwsh\n', tags: ['windows'] }
+
+    await arm()
+    await finishTask(root, { summary: '第一次', nodes: [old], merge: false, commitWorktree: false })
+
+    // 同一件事再收尾：闸门挡住，任务还在，节点数没动
+    await arm()
+    const blocked = await finishTask(root, {
+      summary: '复述', nodes: [old], merge: false, commitWorktree: false, requireDistinct: true,
+    })
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.reason, 'no-distinct-node')
+    assert.ok((await loadIndex(root)).length >= 1)
+    assert.ok((await fs.readFile(statePath, 'utf8')).includes('task-001'), '任务没有被关闭')
+
+    // 补一条首次结论：放行
+    const fresh = { title: '新发现的独立规律', summary: '首次', body: '首次得出\n', tags: ['new'] }
+    await arm()
+    const passed = await finishTask(root, {
+      summary: '带新结论', nodes: [old, fresh], merge: false, commitWorktree: false, requireDistinct: true,
+    })
+    assert.equal(passed.ok, true)
+    assert.equal(passed.distinct, 1)
+  })
 })

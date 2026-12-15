@@ -291,7 +291,7 @@ const EXEC_POLICY = [
   '## 执行（pdsh_run）',
   '- 要跑命令就用 `pdsh_run`：默认解释器按平台选（Linux/macOS 用 bash，Windows 用 PowerShell），也能 `shell=node` / `shell=python` / `shell=sh`；返回 stdout / stderr / 退出码，没有 JSON 信封。',
   '- 一次调用里把相关的几步串起来跑（cd、构建、测试），别一条命令一次往返。',
-  '- 单流输出上限 200000 字符、默认超时 120 秒（合法 0.5–10 分钟）；要完整输出就重定向到文件再按段读，长任务显式传 `timeoutMs`。',
+  '- 单流输出上限 200000 字符、默认超时 120 秒，这也是上限（合法 0.5–2 分钟）：只能往下调，不能往上拉；要完整输出就重定向到文件再按段读，跑得久的活自己丢后台。',
   '- 同一命令短时间反复执行、或连续失败/超时达阈值会被跳出护栏拒绝——命中就换思路（改命令/换 shell/先诊断），别原样重试。',
 ].join('\n')
 
@@ -2391,7 +2391,7 @@ export function createTools(ctx) {
     {
       name: 'pdsh_hot_reload',
       description:
-        '本地热刷新开关：查看或修改当前 profile 的 hmr.root（是否包含本插件目录），写入前备份 profile 的 package.json。打开并重启一次后，host/ 改动由宿主热刷新；不支持时仍回退为重启。',
+        '本地热刷新开关：查看或修改当前 profile 的 cordis.patch.yml 里 hmr 条目的 config.root（是否包含本插件目录），写入前备份。写的是 patch——package.json 的 dsh.hmr 没有任何代码读，写那里会「看着开了其实没开」。打开后 host/ 改动由宿主热刷新；宿主不支持模块替换时仍需重启。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -3147,7 +3147,7 @@ export function createTools(ctx) {
           code: { type: 'string', description: '要执行的代码正文。多行直接换行，不需要自己转义引号。' },
           shell: { type: 'string', description: `解释器：${SHELL_NAMES.join(' | ')}；默认 ${DEFAULT_SHELL}（Windows 是 pwsh，其余 bash）。` },
           cwd: { type: 'string', description: '工作目录，默认当前项目根。' },
-          timeoutMs: { type: 'number', description: '超时毫秒数，默认 120000（跑代码）/ 15000（browser）；合法区间 500–600000，超界按边界执行并标注。超时会结束进程组并在结果里标注。' },
+          timeoutMs: { type: 'number', description: '超时毫秒数，默认 120000（跑代码）/ 15000（browser）；合法区间 500–120000（120000 即上限，超界按边界执行并标注）。超时会结束进程组并在结果里标注。' },
           persist: { type: 'boolean', description: '默认 true：本会话里 cd 到的目录与被改过的环境变量带到下一次调用。false = 干净的一次性执行并清掉已有状态。' },
           browser: {
             type: 'object',

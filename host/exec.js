@@ -14,7 +14,11 @@ export const MAX_CAPTURE = 200_000
 export const DEFAULT_TIMEOUT = 120_000
 /** 单次命令超时的合法区间。太短没意义（spawn 本身就要几十毫秒），太长等于挂住不返回。 */
 export const MIN_TIMEOUT = 500
-export const MAX_TIMEOUT = 600_000
+/**
+ * 上限钉在默认值上：调用方能把等待缩短，但不能把它拉长到挂住对话。
+ * 真的需要跑更久的活，应该自带后台/重定向方案，而不是伸手要一个 10 分钟的静默。
+ */
+export const MAX_TIMEOUT = 120_000
 
 /**
  * 把调用方给的 timeoutMs 收敛到 [MIN_TIMEOUT, MAX_TIMEOUT]。

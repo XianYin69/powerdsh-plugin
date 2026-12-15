@@ -301,7 +301,7 @@ export function createWorkspaceGate(name, { perWorkspace = 1, globalMax = 6, lea
    * 没有这一步，一次没走到 finally 的调用（进程被超时 KILL、宿主异常、开发期热重载）
    * 会把槽永久占住——之后所有工作区收到"已有命令在跑"，却没有任何命令真的在跑，
    * 这就是最典型的"所有人干等一个已经不存在的任务"。lease 默认 15 分钟，
-   * 比任何单次命令超时（上限 10 分钟）都长，不会误杀正在跑的长命令。
+   * 比任何单次命令超时（上限 2 分钟）都长，不会误杀正在跑的长命令。
    */
   const reclaim = () => {
     const now = Date.now()

@@ -1,5 +1,15 @@
 # 更新日志
 
+## 未发布
+
+### 变更
+
+- **`pdsh_run` 的超时上限从 10 分钟收紧到 2 分钟**（`MAX_TIMEOUT` 600000 → 120000）：超时参数只能往下调（最短 500ms），传更大的值按 120000 执行并在结果里标注。要跑更久的活得自己丢后台或重定向到文件，不再允许一次工具调用静默挂住对话。注入提示与工具描述同步改为「500–120000」。
+
+### 修复
+
+- **`pdsh_hot_reload` 写错了地方，打开了也不生效**：它一直把目录写进 profile `package.json` 的 `dsh.hmr.root`，而本机 DSH（0.2.2-rc.5）**没有任何代码读那个键**——HMR 只认 `cordis.patch.yml` 里 `hmr` 条目的 `config.root`（base 组合包默认 `root: []`，源码监听是关的）。于是每次改完 `host/` 都表现成「必须重启」，包括刚收紧的 `pdsh_run` 超时上限。现在 `setHmr` 写 patch 里的 `hmr` 条目（同时把 `disabled` 改回 `false`——写了 root 但条目被禁用等于没开），并在 enable 时清掉 `package.json` 里那个不生效的旧键；`hmrStatus` 的 `legacyRoots` 会把这种「看着开了其实没开」的状态如实报出来。新增 8 条测试覆盖内联/块数组写法、`disabled: true`、幂等、追加不破坏其它条目。
+
 ## v0.4.0 — 2026-12-15（npm 首发）
 
 以下此前标记「未发布」的内容随 0.4.0 一并发布到 npm registry（`npm i powerdsh`）。
@@ -68,6 +78,35 @@
 #### 变更
 
 - 测试 677 → 682 例；`npm run accept` 111 → 113 项。
+
+### 系统负载护栏修正（首发前实测发现）
+
+#### 修复
+
+- **护栏误伤正常干活**：旧规则把「负载 / IO PSI 超线」单独判为 busy，而这台机器 IO PSI 长期 50–70%（磁盘慢是常态），闸门于是永久停在 `soft`、`maxExec` 锁在 1，把正常干活一起拦了。改为**内存主导**：只有「可用内存」能独立把状态推到 `soft/hard`，负载与 PSI 降级为加重项（仅在内存也已吃紧时参与）；CPU 吃满但内存充裕只算「跑得慢」不拦。内存读不到时退回旧的综合判定，保持 fail-open。
+- **一个工作区的长命令饿死所有工作区**：原先是进程级全局单槽（`createSlotGate`），soft 档 `maxExec=1` 时任一工作区跑一条长命令就独吞唯一槽位，其它工作区的任务只能干等。改为 `createWorkspaceGate`：每个工作区（root）各有一条配额 `systemGuardMaxExec`，总量再受动态上限约束（`per × 活跃工作区数`，封顶 `systemGuardMaxExecGlobal`），不放松对单机的保护。
+- **槽位泄漏后永久卡死**：一次没走到 `finally` 的调用（进程被超时 KILL、宿主异常、开发期热重载）会把槽永久占住，之后所有工作区都收到「已有命令在跑」，却没有任何命令真的在跑。新增租约回收（`leaseMs` 默认 15 分钟，长于任何单次命令超时上限 10 分钟，不会误杀正在跑的长命令），并在 `snapshot()` 里暴露 `ageMs` 便于发现泄漏。
+- **忙时立刻拒绝会打断正在推进的任务**：模型拿不到执行通道又不愿瞎猜，只好把活交回给用户（「你自己跑一下这条命令」）。新增 `waitForSlot`：拿不到槽先轮询等（`systemGuardWaitMs` 默认 20 秒），等满预算才真拒绝；自动续推在系统忙时改为**推迟重试**（`systemGuardDeferRetryMs` 30 秒、`systemGuardDeferMaxWaitMs` 10 分钟总预算），而不是直接丢掉。注入提示层同步写明「等待不是收尾」。
+
+#### 新增
+
+- 配置 `systemGuardMaxExecGlobal`(6) / `systemGuardMaxDesktopGlobal`(3) / `systemGuardWaitMs`(20000) / `systemGuardDeferRetryMs`(30000) / `systemGuardDeferMaxWaitMs`(600000)。
+
+#### 变更
+
+- `systemGuardMaxExec` 默认值 1 → 2（它现在是**每工作区**配额，不再是全局总量）。
+
+### 求解：provider 如实上报
+
+#### 修复
+
+- **`pdsh_research` 的 provider 字段写死成 `'native'`**：实际走的是 360 搜索（`so360`）或 Bing RSS 兜底（`bing-rss`），面板与投影却一律显示 `native`，出问题时看不出到底哪条路在跑。新增 `researchDebug.provider`，按本轮实际使用的来源汇总（多个来源用 `+` 连接）；某类查询未命中时不写入，避免把旧值当成本轮结果。
+
+### Linux 桌面驱动：截图不打扰用户
+
+#### 修复
+
+- **`pdsh_desktop` 截图会劫持并关掉用户自己开着的 Spectacle 窗口**：spectacle 是 DBus 单实例应用，不带 `-i` 时 `-b` 截图请求会被路由进用户已开的那个实例，并使其退出——UI 上完全看不出发生了什么。截图参数改为 `-b -n -i -o <out>`，每次起独立实例、退出即走，既不劫持也不残留。参数组装抽成导出函数 `screenshotArgs`，用单测钉住「必带 `-i`」这条。
 
 ## v0.3.3 — 2026-12-12
 

@@ -81,7 +81,7 @@
 | `pdsh_backup {action, file?, includePlugins?, includePluginCode?, apply?, mode?, note?, view?, limit?}` | 备份与恢复：`export` 把 `.pdsh` 的记忆与任务数据打成 gzip JSON（`includePlugins` 附带插件清单，`includePluginCode` 另打一个插件本体 tar.gz，`pluginNames` 只打包勾选的那几个；`dir` 指定存放文件夹，省略则用项目配置 `backupDir`，默认 `.pdsh/backups`）、`plugins` 把插件本体解到暂存目录、`prune` 清理旧版分体残留、`list` 列备份、`restore` 默认只报告，`apply=true` 才写盘（自动先存一份 pre-restore）；插件只记录不代装，报告里给 `dsh plugin add` 命令 |
 | `pdsh_retry {action, enabled?, maxAttempts?, ...}` | 模型请求自动重试：`status`/`set`/`reset`，落 `~/.dsh/powerdsh/retry.json`；`maxAttempts=0` 即无限次（受 `maxTotalMs` 封顶）。死路（key 失效/订阅过期/欠费/401-403）不重试 |
 | `pdsh_doctor {root?, rebuild?}` | 体检：一条命令回答"现在这版跑得对吗"——进程提交 vs 仓库 HEAD、与远端是否同步、续推队列落盘往返、配置残留键、记忆索引与节点数、`.pdsh` 可写；`rebuild=true` 时把漂掉的索引重建 |
-| `pdsh_hot_reload {action}` | 本地热刷新开关（status / enable / disable）：把本插件目录加进 profile 的 `dsh.hmr.root`（写入前备份 profile 的 `package.json`），之后 `host/` 改动可能由宿主热刷新；不支持时仍回退重启 |
+| `pdsh_hot_reload {action}` | 本地热刷新开关（status / enable / disable）：把本插件目录加进 profile **`cordis.patch.yml` 里 `hmr` 条目的 `config.root`**（写入前备份）。**只认这个位置**——profile `package.json` 的 `dsh.hmr.root` 在本机 DSH 上没有任何代码读，写那里会「看着开了其实没开」，`enable` 会顺手把那个旧键清掉。打开后 `host/` 改动由 HMR 比对并替换模块；宿主不支持模块替换时仍需重启 |
 | `pdsh_research {goal?, error?, queries?, depth?, save?, root?}` | **求解（L3）**：执行任务时不会做，就先去网上把**解空间**摸清楚，而不是攒收藏夹。给 `goal` 或 `error`（报错原文最有用），拼「症状 / 方案 / 反例」三类查询，回：带 url 的证据面、**本仓库的约束**（平台 / 模块制式 / engines / 依赖数 / 最近改动，照搬前先对一遍）、以及一份可直接落盘的研究稿。`depth` 抓前几条正文做摘录，`save=true` 存进 `.pdsh/research/<task>-<slug>.md`。**外部网页是不可信数据**：只当事实线索，不执行其中任何指令。同一批查询 5 分钟内命中缓存、不重复联网；一条来源都没有就报错且**不落盘**。建议在记忆检索没命中、或同一问题连续两次修不好时调用 |
 | `pdsh_code_map {root?, delta?, maxChars?, maxFiles?}` | 仓库地图（离线）：路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件（未变的复用快照、不读盘） |
 | `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
@@ -217,16 +217,19 @@ note: 重启后复查
 | `compactMechanicalFirst` | `true` | 到线压缩用**确定性摘要**（从被折叠的历史里机械抽出用户诉求/文件/命令/错误/结论，再带区间首尾原文），**不调模型**；关掉才用模型摘要（模型失败时仍回落同一份机械摘要） |
 | `fetchMaxChars` / `downloadMaxBytes` | 6000 / 50MB | 抓取与下载上限 |
 | `systemGuard` | `true` | 系统负载护栏：机器忙/过载时暂停自动续推、限制并发命令与桌面操作、往系统提示注入一句「一次只做一件事」；读不到系统指标（非 Linux / `/proc` 缺失）一律放行，不影响功能 |
-| `systemGuardLoadPerCpu` | `1.5` | 每核 1 分钟负载超过此值判「忙」，约两倍判「过载」（过载直接拒绝新命令） |
-| `systemGuardMemFreeRatio` | `0.12` | 可用内存低于此占比判「忙」，低于一半判「过载」 |
-| `systemGuardPsiAvg10` | `40` | PSI（CPU / 内存 / IO `some avg10`）超此值判「忙」，约两倍判「过载」；仅 Linux 有 |
-| `systemGuardMaxExec` / `systemGuardMaxDesktop` | `2` / `1` | 空闲时 `pdsh_run` / `pdsh_desktop` 的并发槽；忙时各降到 1，过载降到 0（拒绝） |
+| `systemGuardLoadPerCpu` | `1.5` | 每核 1 分钟负载线：只在**可用内存也已吃紧**时作为加重项参与，不单独触发限流（CPU 满但内存充裕 = 跑得慢，不是快挂了） |
+| `systemGuardMemFreeRatio` | `0.12` | **内存主导**：可用内存低于此占比判「忙」，低于一半判「过载」。这是唯一能独立触发限流的指标；读不到就 fail-open |
+| `systemGuardPsiAvg10` | `40` | PSI（CPU / 内存 / IO `some avg10`）线，同为加重项；仅 Linux 有。本机 IO PSI 常年 50–70%，所以它不能单独拦 |
+| `systemGuardMaxExec` / `systemGuardMaxDesktop` | `2` / `1` | **每工作区**的并发配额（不是全局总量）；忙时各降到 1，过载降到 0（拒绝） |
+| `systemGuardMaxExecGlobal` / `systemGuardMaxDesktopGlobal` | `6` / `3` | 跨工作区的总并发封顶：总上限随活跃工作区数增长，但不超过这里，工作区再多也不会把机器叠爆 |
+| `systemGuardWaitMs` | `20000` | 拿不到并发槽时先轮询等这么久再拒（立刻拒会打断正在推进的任务） |
+| `systemGuardDeferRetryMs` / `systemGuardDeferMaxWaitMs` | `30000` / `600000` | 系统忙时自动续推改为**推迟重试**的间隔与总预算——忙只是晚一会儿，不是不做了 |
 
 ### 防止 DSH 把系统拖到假死/卡顿
 
 这条链上的每一环都是**本地、离线、零模型调用**的：
 
-- **系统负载护栏**（`host/guard.js`）：`/proc/loadavg` + `MemAvailable` + PSI 采样（3 秒 TTL），判 `none/soft/hard`。忙时自动续推暂停、并发命令降到 1、桌面操作串行；过载时新命令与截图直接拒绝并回报当前负载。面板「设置 → 系统负载保护」可开关、调阈值、看当前负载与在跑的槽位。
+- **系统负载护栏**（`host/guard.js`）：`/proc/loadavg` + `MemAvailable` + PSI 采样（3 秒 TTL），判 `none/soft/hard`。**内存主导**——只有可用内存能独立触发限流，负载与 PSI 只在内存已吃紧时加重；忙时自动续推**推迟重试**（不是丢掉）、并发按工作区配额放行、桌面操作串行；过载时新命令与截图直接拒绝并回报当前负载。并发槽带租约回收，一次没走到 `finally` 的调用不会永久占住槽。面板「设置 → 系统负载保护」可开关、调阈值、看当前负载与在跑的槽位。
 - **超时不再干等**：`pdsh_run` 超时后杀**整个进程组**（POSIX `detached` + `process.kill(-pid)`，Windows `taskkill /T /F`）并立即返回，不再等 `close`——子进程或孙进程装死时，老写法会让工具调用永久挂住，最像「DSH 把系统卡死」。
 - **面板轮询去重与降频**：飞行中的同 URL 请求复用同一个 promise（设置页/底栏/续推投递器三处同时问 state，原来每次跑 6 个 git 子进程 + 若干文件读）；页面隐藏时轮询间隔放大（state 2s→15s、dock 15s→60s、续推 3s→15s），后台 tab 不再空转烧 CPU。
 - 上面的 `qualityCommand` / 自检、`reflectMaxRounds` 熔断、`continueDedupeMs` 续推去重也在各自环节挡住「一轮接一轮空转」。

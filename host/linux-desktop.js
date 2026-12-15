@@ -240,21 +240,44 @@ sys.stdout.write(received[0])
  * maxEdge 默认 0 = 保持逻辑尺寸（本机 1707×1067 ≈ 2428 tokens），这样图上
  * 像素 (x,y) 就是 EIS 的绝对坐标；给了 maxEdge 才额外缩小，返回里带 ratio。
  * 返回本地文件路径与像素尺寸；图片本身不进上下文，模型按需 read_image。
+ *
+ * **必带 `-i`（新实例）：不打扰用户是硬要求，不是优化项。**
+ * spectacle 是 DBus 单实例应用：不带 `-i` 时 `-b` 截图会把请求路由进用户
+ * 已经开着的那个 Spectacle 窗口，并让它退出——实测（`spectacle -s` 常驻实例
+ * 模拟"用户已开"）不带 `-i` 截图后 owner 消失，带 `-i` 则原实例完好。
+ * 加上 `-i` 后每次起独立实例，退出即走，既不劫持也不残留。
+ * 另外三个"不打扰"的开关一起用：`-b` 不进 GUI、`-n` 不弹通知、`-o` 不碰
+ * 剪贴板；实测 6 次连拍：活动窗口不变、窗口数不变、无音频流、无通知信号。
  */
+/**
+ * 组装 spectacle 截图参数。抽成导出函数是为了能用单测钉住「必带 -i」这条：
+ * 少一个 `-i` 就会劫持并关掉用户自己开着的 Spectacle 窗口，UI 上看不出来。
+ */
+export function screenshotArgs({ mode = 'full', out } = {}) {
+  const args = ['-b', '-n', '-i', '-o', out]
+  if (mode === 'window' || mode === 'active') args.push('-a')
+  else if (mode === 'screen') args.push('-m')
+  else args.push('-f')
+  return args
+}
+
 export async function linuxScreenshot({ mode = 'full', maxEdge = 0, dir = LINUX_SCREENSHOT_DIR } = {}) {
   await fs.mkdir(dir, { recursive: true })
   const stamp = `${Date.now()}-${Math.floor(Math.random() * 1000)}`
   const rawPath = path.join(dir, `shot-${stamp}-raw.png`)
   const outPath = path.join(dir, `shot-${stamp}.png`)
-  const args = ['-b', '-n', '-o', rawPath]
-  if (mode === 'window' || mode === 'active') args.push('-a')
-  else if (mode === 'screen') args.push('-m')
-  else args.push('-f')
+  const args = screenshotArgs({ mode, out: rawPath })
   const shot = await runCommand('spectacle', args, { timeoutMs: SCREENSHOT_TIMEOUT })
   if (shot.error || shot.code !== 0) {
     return { ok: false, error: shot.error ?? `spectacle exit ${shot.code}: ${(shot.stderr || '').slice(0, 200)}` }
   }
-  const stat = await fs.stat(rawPath).catch(() => null)
+  // `-b` 的退出码先于落盘：偶发（实测 15 次里 1 次）返回 0 但文件还没写完。
+  // 先小等一下再 stat，仍没有才算真失败——不要把它当稳定缺陷去重试整个截图。
+  let stat = await fs.stat(rawPath).catch(() => null)
+  if (!stat || !stat.size) {
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    stat = await fs.stat(rawPath).catch(() => null)
+  }
   if (!stat || !stat.size) return { ok: false, error: 'spectacle produced no file' }
   const info = await linuxScreenInfo()
   const screens = info.ok ? info.data?.screens ?? [] : []

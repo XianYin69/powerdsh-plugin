@@ -18,6 +18,7 @@ import {
   linuxInput,
   pickWindow,
   runDriver,
+  screenshotArgs,
 } from '../host/linux-desktop.js'
 
 test('pickWindow: id exact, title/class substring, prefers non-minimized', () => {
@@ -71,6 +72,24 @@ test('runDriver: a fake driver returns parsed JSON; bad output and timeout degra
   const missing = await runDriver({ driver: good, request: { op: 'probe' }, python: 'definitely-not-a-python' })
   assert.equal(missing.ok, false)
   assert.match(missing.error, /ENOENT|no python/)
+})
+
+test('screenshot 参数：必带 -i（不劫持用户已开的 Spectacle）+ -b/-n（不进 GUI、不弹通知）', () => {
+  // 回归：spectacle 是 DBus 单实例应用。不带 -i 时 -b 截图会把请求送进用户
+  // 已经开着的那个窗口并让它退出——实机验证（spectacle -s 模拟"用户已开"）：
+  // 不带 -i 截图后 owner 消失，带 -i 则原实例完好。这条不许退。
+  for (const mode of ['full', 'screen', 'active', 'window']) {
+    const args = screenshotArgs({ mode, out: '/tmp/x.png' })
+    assert.ok(args.includes('-i'), `${mode}: 必须带 -i`)
+    assert.ok(args.includes('-b'), `${mode}: 后台模式，不进 GUI`)
+    assert.ok(args.includes('-n'), `${mode}: 不弹通知`)
+    assert.ok(args.includes('-o'), `${mode}: 写文件而不是剪贴板`)
+    assert.equal(args[args.indexOf('-o') + 1], '/tmp/x.png')
+  }
+  assert.ok(screenshotArgs({ mode: 'full', out: 'x' }).includes('-f'))
+  assert.ok(screenshotArgs({ mode: 'screen', out: 'x' }).includes('-m'))
+  assert.ok(screenshotArgs({ mode: 'active', out: 'x' }).includes('-a'))
+  assert.ok(screenshotArgs({ mode: 'window', out: 'x' }).includes('-a'))
 })
 
 test('probe summary names only the capabilities that exist', () => {

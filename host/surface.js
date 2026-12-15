@@ -128,6 +128,7 @@ import {
   guardLine,
   guardPromptSection,
   sampleSystem,
+  waitForSlot,
 } from './guard.js'
 import {
   linuxA11y,
@@ -275,6 +276,7 @@ const ORCHESTRATION_POLICY = [
   '- 重大/不可逆/多方案取舍（架构选型、删数据、推远端、花钱路径）默认开对抗会诊：先载入 `decision-council` 技能，把决策写成可判真伪的论断，2-4 个立场各自独立给「建议+论据+何时改主意」并同一轮并行出，列冲突与可证伪性后收敛成唯一推荐（放弃什么/回退办法），高危不可逆节点仍交 `ask_user_question` 拍板。简单二选一或纯知识问答不开会诊，直接自辩。',
   '- 写入类产物一律用中文：`pdsh_task_done` 的节点（标题/摘要/正文/标签）与 `pdsh_journal_note` 的流水都写中文，跟随用户语言；记忆是给人看的，不要写成英文。',
   '- 需要用户拍板时用 `ask_user_question`（带选项的卡片），不要用纯文字提问；宿主会把「提问」当作暂停而不是收尾——纯文字提问会让续推暂停等你回答，答完那轮结束才接上。',
+  '- **等待不是收尾**：命令被护栏拒绝、或要等一会儿才有空位时，不要停下来把活交回给用户（别让他自己写代码、自己开终端）。换用不占并发的步骤继续推进（读代码/`pdsh_code_map`/`pdsh_code_slice`/`pdsh_memory_search`/`pdsh_fetch`），或把命令拆小重试；只有确实需要用户决策时才用 `ask_user_question`。',
 ].join('\n')
 
 /**
@@ -2863,7 +2865,7 @@ export function createTools(ctx) {
         if (guardedAction) {
           const g = await currentGuard()
           deskSlot = `${exec?.agent?.session?.id ?? 'anon'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-          const ticket = g.enabled ? desktopGate.tryAcquire(deskSlot, root ?? 'default') : { ok: true }
+          const ticket = g.enabled ? await waitForSlot(desktopGate, deskSlot, root ?? 'default', { timeoutMs: guardConfigured.systemGuardWaitMs, pollMs: 250 }) : { ok: true }
           if (!ticket.ok) {
             deskSlot = null
             const who = desktopGate.snapshot().workspaces ?? {}
@@ -2872,8 +2874,8 @@ export function createTools(ctx) {
               action,
               overloaded: true,
               error: ticket.reason === 'workspace'
-                ? `[系统负载保护] ${guardLine(g)}；本工作区已有 ${who[root] ?? 0} 个桌面操作在跑（上限 ${desktopGate.perWorkspace}），请等它结束再试。`
-                : `[系统负载保护] ${guardLine(g)}；全局桌面操作已满（${desktopGate.size}/${ticket.limit}），等别的任务收掉一条再试。`,
+                ? `[系统负载保护] ${guardLine(g)}；本工作区已有 ${who[root] ?? 0} 个桌面操作在跑（上限 ${desktopGate.perWorkspace}）。不要停下来让用户自己操作，先做不需要桌面的步骤（读文本/代码）或用 pdsh_computer 复核预算。`
+                : `[系统负载保护] ${guardLine(g)}；全局桌面操作已满（${desktopGate.size}/${ticket.limit}）。不要停下来让用户自己操作，先做不需要桌面的步骤，稍后再试。`,
             })
           }
         }
@@ -3186,7 +3188,7 @@ export function createTools(ctx) {
         // 并且不再让所有人共用一个 1 格的总闸（那会让一个工作区的长命令饿死其它工作区）。
         const slot = `${guardKey}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
         const workspace = cwd
-        const ticket = guard.enabled ? execGate.tryAcquire(slot, workspace) : { ok: true }
+        const ticket = guard.enabled ? await waitForSlot(execGate, slot, workspace, { timeoutMs: guardConfigured.systemGuardWaitMs, pollMs: 250 }) : { ok: true }
         if (!ticket.ok) {
           const limit = ticket.reason === 'workspace' ? execGate.perWorkspace : ticket.limit
           const holders = execGate.snapshot()
@@ -3194,8 +3196,9 @@ export function createTools(ctx) {
           return [
             `[系统负载保护：暂不执行] ${guardLine(guard)}`,
             ticket.reason === 'workspace'
-              ? `本工作区已有 ${mine} 条命令在跑（上限 ${limit}）；等它结束，或只做只读的小步骤。`
-              : `全局并发已满（${holders.active}/${limit}，跨 ${Object.keys(holders.workspaces ?? {}).length} 个工作区）；等别的任务收掉一条再试。`,
+              ? `本工作区已有 ${mine} 条命令在跑（上限 ${limit}）；已等待 ${Math.round((guardConfigured.systemGuardWaitMs ?? 20000) / 1000)}s 仍无空位。`
+              : `全局并发已满（${holders.active}/${limit}，跨 ${Object.keys(holders.workspaces ?? {}).length} 个工作区）；已等待 ${Math.round((guardConfigured.systemGuardWaitMs ?? 20000) / 1000)}s 仍无空位。`,
+            '不要因此把活交回给用户，也不要让他自己开终端：继续用不占并发槽的步骤推进（读代码、pdsh_code_map/code_slice、pdsh_memory_search、pdsh_fetch 等），或把这条命令拆小、稍后再试。',
           ].join('\n')
         }
         try {
@@ -3638,12 +3641,16 @@ const questionStreak = new Map() // sessionId -> 连续纯文字提问次数（�
 const lastSkipped = new Map() // sessionId -> [ taskId, why ]
 const lastForced = new Map() // sessionId -> [ taskId, why ]
 const autoTimers = new Map() // sessionId -> timer
+// 系统忙时被推迟的续推：sessionId -> { since, tries }。用 since 判等待预算，
+// 避免机器长期偏忙时无限重试（那是另一形式的卡死）。
+const deferState = new Map()
 const pressureBySession = new Map()
 const autoDebug = {
   scheduled: 0,
   queued: 0,
   fired: 0,
   skipped: 0,
+  deferred: 0,
   errors: 0,
   lastReason: '',
   lastError: '',
@@ -4563,14 +4570,39 @@ async function reflectDistill({ agent, root, config, reflect, turnMarkdown, task
 async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality = null, decisionCard = false, questionPenalty: qPenalty = { penalty: 0, level: 0 } } = {}) {
   if (!sessionId) return
   const state = await loadState(root)
-  // 系统忙时暂停自动续推：续推是"机器空闲时自己找活干"，机器正卡的时候再排队
-  // 只会叠更多轮模型调用与工具进程。任务保持打开，负载回落后用户说一句"继续"即可。
+  // 系统忙时**推迟**而不是丢掉续推。
+  //
+  // 旧写法是直接 return：任务留在打开状态，却没有任何东西会在机器回落后接住它，
+  // 于是这一轮就这么结束，工作被交回给用户手工做（"让我自己写代码、自己开终端"）。
+  // 现在改成定时重试：忙只是"晚一会儿"，不是"不做了"。只有真有打开的任务才重试
+  // ——没有任务就没有"必须做完的事"，没必要为它反复烧轮次。
   const guard = await currentGuard()
   if (guard.enabled && guard.deferAutonomous) {
+    const waiting = deferState.get(sessionId) ?? { since: Date.now(), tries: 0 }
+    const retryMs = Math.max(1000, Number(config.systemGuardDeferRetryMs ?? 30000))
+    const maxWaitMs = Math.max(retryMs, Number(config.systemGuardDeferMaxWaitMs ?? 600000))
+    const waited = Date.now() - waiting.since
+    if (state.activeTask && waited < maxWaitMs) {
+      waiting.tries += 1
+      deferState.set(sessionId, waiting)
+      autoDebug.deferred += 1
+      autoDebug.lastReason = `deferred:${guard.level}:${waiting.tries}`
+      clearAutoTimer(sessionId)
+      const timer = setTimeout(() => {
+        autoTimers.delete(sessionId)
+        void scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality, decisionCard, questionPenalty: qPenalty })
+      }, retryMs)
+      timer.unref?.()
+      autoTimers.set(sessionId, timer)
+      return
+    }
+    // 等了超过预算：不再拖（避免永久挂着烧钱），但要如实说明是"因系统忙放弃"。
+    deferState.delete(sessionId)
     autoDebug.skipped += 1
     autoDebug.lastReason = `system-busy:${guard.level}`
     return
   }
+  deferState.delete(sessionId)
   if (config.autoContinue === false) {
     autoDebug.skipped += 1
     autoDebug.lastReason = 'disabled'

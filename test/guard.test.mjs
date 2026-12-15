@@ -12,6 +12,7 @@ import {
   parseMemInfo,
   parsePsi,
   sampleSystem,
+  waitForSlot,
 } from '../host/guard.js'
 
 const idle = {
@@ -173,6 +174,28 @@ test('createWorkspaceGate：租约过期自动回收，陈旧槽不再让所有�
   } finally {
     Date.now = realNow
   }
+})
+
+test('waitForSlot：忙时先等待而不是立刻拒绝，槽一空就拿到', async () => {
+  const gate = createWorkspaceGate('exec', { perWorkspace: 1, globalMax: 6 })
+  assert.equal(gate.tryAcquire('busy', '/ws/a').ok, true)
+  let polls = 0
+  // 模拟"等了两次之后那个命令结束了"
+  const sleep = async () => {
+    polls += 1
+    if (polls === 2) gate.release('busy')
+  }
+  const ticket = await waitForSlot(gate, 'mine', '/ws/a', { timeoutMs: 10_000, pollMs: 1, sleep })
+  assert.equal(ticket.ok, true, '槽空出来就该拿到，而不是把忙丢回给调用方')
+  assert.equal(polls, 2)
+})
+
+test('waitForSlot：等满预算仍无空位才拒绝，并带上是哪种满', async () => {
+  const gate = createWorkspaceGate('exec', { perWorkspace: 1, globalMax: 1 })
+  assert.equal(gate.tryAcquire('busy', '/ws/a').ok, true)
+  const ticket = await waitForSlot(gate, 'mine', '/ws/b', { timeoutMs: 0, pollMs: 1, sleep: async () => {} })
+  assert.equal(ticket.ok, false)
+  assert.ok(['workspace', 'global'].includes(ticket.reason))
 })
 
 test('createSlotGate 限额、拒绝、释放与快照年龄', () => {

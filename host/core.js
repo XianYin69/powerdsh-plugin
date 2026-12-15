@@ -213,6 +213,11 @@ export const DEFAULT_CONFIG = {
   systemGuardMaxDesktop: 1,
   systemGuardMaxExecGlobal: 6,
   systemGuardMaxDesktopGlobal: 3,
+  // 拿不到并发槽时先等一会儿再拒（立刻拒会打断正在推进的任务，模型只好把活交回给用户）。
+  systemGuardWaitMs: 20000,
+  // 系统忙时续推改为"推迟重试"，而不是丢掉：忙只是晚一会儿，不是不做了。
+  systemGuardDeferRetryMs: 30000,
+  systemGuardDeferMaxWaitMs: 600000,
   systemGuardSampleTtlMs: 3000,
   // ---- pdsh_run 跳出护栏（防对话反复执行同一条命令/连续失败卡在原地）----
   execLoopGuard: true,

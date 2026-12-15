@@ -26,6 +26,11 @@ export const DEFAULT_GUARD_CONFIG = Object.freeze({
   // 跨工作区的总并发封顶：工作区再多也不会把机器叠爆。
   systemGuardMaxExecGlobal: 6,
   systemGuardMaxDesktopGlobal: 3,
+  // 拿不到槽时先等一会儿（而不是立刻把"忙"丢回给模型，那会打断正在推进的任务）。
+  systemGuardWaitMs: 20_000,
+  // 系统忙时续推的推迟重试间隔与总预算：忙只是"晚一会儿"，不是"不做了"。
+  systemGuardDeferRetryMs: 30_000,
+  systemGuardDeferMaxWaitMs: 600_000,
   systemGuardSampleTtlMs: 3000,
 })
 
@@ -189,12 +194,14 @@ export function guardPromptSection(assessment) {
   if (assessment.level === 'hard') {
     return [
       '## 系统负载保护',
-      `当前机器内存吃紧（${assessment.reasons.join('、') || '系统繁忙'}）。**不要**发起新的长命令、批量测试、截图或子智能体；先停下等内存回落，或只做本地只读的小步骤。`,
+      `当前机器内存吃紧（${assessment.reasons.join('、') || '系统繁忙'}）。别发起新的长命令、批量测试、截图或子智能体。`,
+      '**但不要把活交回给用户**：继续用不占并发的步骤推进（读代码、pdsh_code_map / code_slice、pdsh_memory_search、pdsh_fetch），或把命令拆小；只有确实需要用户决策时才问他。',
     ].join('\n')
   }
   return [
     '## 系统负载保护',
-    `当前可用内存偏低（${assessment.reasons.join('、') || '系统繁忙'}）。一次只做一件事：不要并发多条 pdsh_run、不要连续截图、不要跑整仓测试；必须跑长命令时先用 pdsh_run 单条串行。`,
+    `当前可用内存偏低（${assessment.reasons.join('、') || '系统繁忙'}）。一次只做一件事：不要并发多条 pdsh_run、不要连续截图、不要跑整仓测试；长命令单条串行跑。`,
+    '**忙只影响节奏，不影响你继续推进**：不要因为要等就停下来让用户自己写代码或自己开终端。',
   ].join('\n')
 }
 
@@ -207,6 +214,26 @@ export function guardLine(assessment) {
   const mem = s.memRatio === null || s.memRatio === undefined ? '?' : (s.memRatio * 100).toFixed(0) + '%'
   const tail = assessment.reasons.length ? ` · ${assessment.reasons.join('、')}` : ''
   return `${assessment.level} · 负载 ${load}/核 · 可用内存 ${mem}${tail}`
+}
+
+/**
+ * 等一个并发槽，而不是立刻把「忙」丢回去。
+ *
+ * 立刻拒绝的后果不是"省了资源"，而是**打断了正在推进的任务**：模型拿不到执行通道，
+ * 又不想瞎猜，只好把活交回给用户（"你自己跑一下这条命令"）。忙是暂时的，
+ * 短暂等待通常就能拿到槽；只有等满预算才真拒绝。
+ * sleep 可注入，测试不用真的等。
+ */
+export async function waitForSlot(gate, slot, workspace, { timeoutMs = 20_000, pollMs = 250, sleep } = {}) {
+  const budget = Math.max(0, Number(timeoutMs) || 0)
+  const pause = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+  const deadline = Date.now() + budget
+  for (;;) {
+    const ticket = gate.tryAcquire(slot, workspace)
+    if (ticket.ok) return ticket
+    if (Date.now() >= deadline) return ticket
+    await pause(Math.min(pollMs, Math.max(1, deadline - Date.now())))
+  }
 }
 
 /**

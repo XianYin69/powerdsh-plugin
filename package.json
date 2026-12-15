@@ -1,8 +1,28 @@
 {
   "name": "powerdsh",
-  "version": "0.3.3",
-  "private": true,
+  "version": "0.4.0",
   "description": "PowerDSH: project-scoped long-horizon workbench — git-snapshotted tasks, distilled markdown memory with a browsable index.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/XianYin69/powerdsh-plugin.git"
+  },
+  "homepage": "https://github.com/XianYin69/powerdsh-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/XianYin69/powerdsh-plugin/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "agent",
+    "memory",
+    "workbench"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "engines": {
     "node": ">=20"
@@ -27,6 +47,8 @@
     "locale/*.json",
     "docs",
     "icon.svg",
+    "CHANGELOG.md",
+    "README_EN.md",
     "host/linux-desktop.py",
     "host/linux-desktop-input.py"
   ],

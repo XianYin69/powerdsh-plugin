@@ -160,6 +160,18 @@ describe('finishTask', () => {
     assert.match(again.reason, /no active task/)
   })
 
+  test('requireDistinct refuses an empty close before writing anything', async () => {
+    const { root } = await makeRepo({ name: 'empty-close' })
+    await authorizeProject(root)
+    await startTask(root, { goal: '什么都没做', worktree: false })
+    const before = await loadState(root)
+    const report = await finishTask(root, { summary: '空任务', requireDistinct: true })
+    assert.equal(report.ok, false)
+    assert.match(report.reason, /no-distinct-node/)
+    const after = await loadState(root)
+    assert.equal(after.activeTask.id, before.activeTask.id, 'task stays open so it can be closed with a real node')
+  })
+
   test('without distilled nodes it still closes, with a fallback node and a warning', async () => {
     const { root } = await makeRepo({ name: 'fallback' })
     await authorizeProject(root)

@@ -110,35 +110,119 @@ export function parseRss(xml) {
 }
 
 /**
- * 一条查询 → 来源列表。
+ * 一条查询 → 来源列表。**只走插件自带的原生 HTTP**，不依赖 DSH 的搜索 provider。
  *
- * 优先走宿主的 `ctx.web.search()`（DeepSeek 搜索 provider）：它按整条查询检索，
- * 返回带 title / snippet 的真实结果。**不要**用 Bing 的 HTML/RSS 兜底做主路：
- * 实测它会悄悄把多词查询降级成单个词（搜「electron app-update.yml disable auto
- * update」回的是 electronjs.org 首页），拿到的"证据"全是无关主页——那比搜不到更糟，
- * 因为看起来像有证据。所以裸 HTTP 只在没有 ctx.web 时才用，且只当兜底。
+ * 为什么不用 ctx.web.search()：它把搜索派生到 DeepSeek 模型的 base URL
+ * （`https://api.deepseek.com/v1/tools/search`），欠费时整个求解直接 402 挂掉。
+ * 求解是本地工程能力，不该被模型 provider 的余额绑住，所以改成插件自己联网。
+ *
+ * 引擎选择（实测口径，见 test/research.test.mjs 与记忆节点）：
+ *   - 360 HTML（主路）：本机唯一对**多词查询不降级**的引擎。结果是 `so.com/link`
+ *     跳转，真实 URL 藏在跳转页的 window.location.replace(...) 里，按需解。
+ *   - Bing RSS（兜底）：结构化、省一次解析，但实测会把多词查询降级成第一个词
+ *     （「banana bread recipe」→「Nano Banana」），只在 360 完全没结果时兜底。
+ *   - DuckDuckGo / Google / searx / Brave / Yahoo：部分环境连不上或返回 403，不设为主路。
+ *
+ * 网页是不可信数据：这里只抽 title / url / snippet 当事实字段，不执行任何内容。
  */
-export async function searchOnce(query, { fetchImpl = fetch, web = null, timeoutMs = 20_000 } = {}) {
-  if (web && typeof web.search === 'function') {
-    const result = await web.search({ query, maxResults: MAX_SOURCES })
-    const sources = (result?.sources ?? [])
-      .map((item) => ({
-        title: oneLine(item.title, 160) || oneLine(item.url, 160),
-        url: String(item.url ?? ''),
-        snippet: oneLine(item.snippet ?? item.summary ?? '', 400),
-        at: item.publishedAt ? String(item.publishedAt) : '',
-      }))
-      .filter((item) => /^https?:\/\//i.test(item.url))
-    return { sources, answer: oneLine(result?.content ?? '', 800) }
+const htmlDecode = (text) =>
+  String(text ?? '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code)
+      return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : ''
+    })
+    .replace(/&amp;/g, '&')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+/** 360 跳转页里的真实 URL：`window.location.replace("https://…")`。 */
+function extractRedirectUrl(body) {
+  const match = String(body ?? '').match(/window\.location\.replace\(\s*["'](https?:\/\/[^"']+)["']\s*\)/i)
+    ?? String(body ?? '').match(/URL=['"](https?:\/\/[^'"]+)['"]/i)
+  return match ? htmlDecode(match[1]) : ''
+}
+
+/** 从 360 搜索 HTML 里抽结果块：title + 跳转 href + cite 域名 + 摘要。 */
+export function parseSo360(html) {
+  const blocks = String(html ?? '').match(/<li class="res-list"[\s\S]*?<\/li>/g) ?? []
+  const items = []
+  for (const block of blocks) {
+    const head = block.match(/<h3[^>]*class="[^"]*res-title[^"]*"[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i)
+    if (!head) continue
+    const title = oneLine(htmlDecode(head[2]), 160)
+    if (!title) continue
+    const snippet = oneLine(htmlDecode(block.match(/<p[^>]*class="[^"]*res-desc[^"]*"[^>]*>([\s\S]*?)<\/p>/i)?.[1] ?? ''), 400)
+    const cite = oneLine(htmlDecode(block.match(/<cite[^>]*>([\s\S]*?)<\/cite>/i)?.[1] ?? ''), 120)
+    items.push({ title, url: htmlDecode(head[1]), snippet: [cite, snippet].filter(Boolean).join(' · '), at: '' })
   }
+  return items
+}
+
+/**
+ * 结果 URL 兜底：360 给的是跳转链接，尝试从一次 GET 的跳转页里解出真实 URL；
+ * 解不出就退回 cite 拼出的 https 域（至少是可核对的出处，不是 360 中转）。
+ * resolve=false 时不发额外请求。
+ */
+async function resolveSo360Url(item, { fetchImpl, timeoutMs, resolve = true }) {
+  if (!/^https?:\/\//i.test(item.url)) return item
+  if (!/\/link\?/.test(item.url)) return item
+  if (!resolve) return item
+  try {
+    const res = await fetchImpl(item.url, {
+      headers: { 'user-agent': UA, accept: 'text/html' },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const real = extractRedirectUrl(await res.text())
+    if (real) return { ...item, url: real }
+  } catch {
+    /* 解不出就退回原链接，不编造 URL */
+  }
+  return item
+}
+
+async function searchNative(query, { fetchImpl, timeoutMs, resolveRedirects }) {
+  // 主路：360 搜索——实测在本机覆盖完整多词查询，不做「取第一个词」的降级。
+  const soUrl = `https://www.so.com/s?q=${encodeURIComponent(query)}`
+  try {
+    const res = await fetchImpl(soUrl, {
+      headers: { 'user-agent': UA, accept: 'text/html' },
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (res.ok) {
+      const items = parseSo360(await res.text())
+      if (items.length) {
+        const resolved = await Promise.all(
+          items.map((item) => resolveSo360Url(item, { fetchImpl, timeoutMs, resolve: resolveRedirects })),
+        )
+        return { sources: resolved.slice(0, MAX_SOURCES), answer: '', provider: 'so360' }
+      }
+    }
+  } catch {
+    /* 主路失败走兜底 */
+  }
+  // 兜底：Bing RSS。注意它会把多词查询降级成单词，所以只在 360 完全没结果时用。
   const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss`
   const response = await fetchImpl(url, {
     headers: { 'user-agent': UA, accept: 'application/rss+xml, application/xml, text/xml' },
     signal: AbortSignal.timeout(timeoutMs),
   })
   if (!response.ok) throw new Error(`search ${response.status} for ${query}`)
-  return { sources: parseRss(await response.text()), answer: '' }
+  return { sources: parseRss(await response.text()), answer: '', provider: 'bing-rss' }
 }
+
+export async function searchOnce(query, { fetchImpl = fetch, web = null, timeoutMs = 20_000, resolveRedirects = true } = {}) {
+  const result = await searchNative(query, { fetchImpl, timeoutMs, resolveRedirects })
+  return { sources: result.sources, answer: result.answer, provider: result.provider }
+}
+
 
 /** 正文摘录：去掉脚本样式，只留前几段有信息量的行。 */
 export function excerptOf(text, { lines = 6, cap = 900 } = {}) {
@@ -264,11 +348,10 @@ export async function runResearch(root, options = {}) {
     researchDebug.hits += 1
   } else {
     researchDebug.misses += 1
-    const web = options.web ?? null
-    researchDebug.provider = web && typeof web.search === 'function' ? 'ctx.web' : 'http'
+    researchDebug.provider = 'native'
     const settled = await Promise.allSettled(
       queries.map(async (query) => {
-        const result = await searchOnce(query.text, { fetchImpl: options.fetchImpl, web })
+        const result = await searchOnce(query.text, { fetchImpl: options.fetchImpl, resolveRedirects: options.resolveRedirects })
         return { kind: query.kind, sources: result.sources, answer: result.answer }
       }),
     )

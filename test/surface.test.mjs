@@ -365,6 +365,25 @@ describe('continue.mode / continue.consent (the "是否续推？" button)', () =
   })
 })
 
+describe('pdsh_distill (project memory without a task)', () => {
+  test('writes a node with no active task, then rewrites it on the same title', async () => {
+    const { root } = await makeRepo({ name: 'distill-tool' })
+    await authorizeProject(root)
+    const tool = createTools({ logger: { warn() {} } }).find((item) => item.name === 'pdsh_distill')
+    assert.ok(tool, 'pdsh_distill is exposed')
+
+    const first = JSON.parse(await tool.execute({ title: '蒸馏不必先开任务', summary: '项目级入口', body: '细节', tags: ['记忆'], root }, {}))
+    assert.equal(first.ok, true)
+    assert.equal(first.action, 'created')
+    assert.ok(await fs.stat(first.file))
+
+    const again = JSON.parse(await tool.execute({ title: '蒸馏不必先开任务', summary: '更新后的摘要', body: '新证据', root }, {}))
+    assert.equal(again.ok, true)
+    assert.equal(again.id, first.id, 'same title rewrites instead of creating a second node')
+    assert.equal(again.action, 'rewrote')
+  })
+})
+
 describe('pdsh_project pause/resume (the "I am done" exit)', () => {
   test('pause turns the session-scoped loop off and resume turns it back on', async () => {
     const { root } = await makeRepo({ name: 'pause' })

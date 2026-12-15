@@ -1,5 +1,46 @@
 # 更新日志
 
+## 未发布 — 防止 DSH 把系统拖到假死/卡顿
+
+### 新增
+
+- **系统负载护栏**（`host/guard.js`，默认开）：采样 `/proc/loadavg` + `MemAvailable` + PSI（3 秒 TTL），判 `none/soft/hard`。忙时暂停自动续推、`pdsh_run` 并发降到 1、桌面操作串行；过载时新命令与截图直接拒绝并回报当前负载。读不到指标一律放行（fail-open），非 Linux 退化为 `os.loadavg()`。注入段只在忙/过载时说一句，空闲零 token。配置 `systemGuard` / `systemGuardLoadPerCpu`(1.5) / `systemGuardMemFreeRatio`(0.12) / `systemGuardPsiAvg10`(40) / `systemGuardMaxExec`(2) / `systemGuardMaxDesktop`(1)；面板「设置 → 系统负载保护」可开关、调阈值、看当前负载与在跑的槽位。
+- 测试 `test/guard.test.mjs` 9 例（解析、三档判定、fail-open、关掉、槽位限额与快照、投影行）。
+
+### 修复
+
+- **`pdsh_run` 超时后可能永久挂住**：老写法只给直接子进程发 SIGTERM 再干等 `close`，孙进程（包装脚本起的 npm/node）装死时整个工具调用不返回。改为 POSIX `detached` + 超时 `process.kill(-pid)` 杀整个进程组并补 SIGKILL、超时**立即**返回；Windows 沿用 `taskkill /T /F`。
+- **开着面板就卡**：飞行中的同 URL `apiGet` 复用同一个 promise（设置页/底栏/续推投递器三处同时问 state，原来每次跑 6 个 git 子进程 + 若干文件读并各解析一遍 JSON）；页面隐藏时轮询降频（state 2s→15s、dock 15s→60s、续推 3s→15s）。
+
+### 变更
+
+- 测试 703 → 712 例（711 过 1 跳过），`npm run accept` 113 → 116 项；新注入段 `powerdsh:system-guard` 进接线断言。
+
+## 未发布 — Linux 桌面驱动（pdsh_desktop）
+
+### 新增
+
+- **Linux computer use 驱动**：新增 `pdsh_desktop` 工具（第 32 个工具）+ `host/linux-desktop.js`（Node 调度）+ `host/linux-desktop.py`（只读：probe/windows/a11y）+ `host/linux-desktop-input.py`（写：KWin EIS + libei 输入、KWin scripting 窗口操作）。KDE Wayland 环境验证：KWin 窗口列表、AT-SPI 控件树、spectacle 截图、EIS 指针/点击/按键全部可用，无需 root、无需 uinput。
+- **写操作闸门**：`click/key/type/scroll/drag/pointer/activate/close/minimize` 必须 `confirm:true`，否则回 `needsConfirm`；不依赖宿主审批（danger-full-access 下审批会被拒）。截图与 a11y 读记账进 `.pdsh/computer.json`，与 `pdsh_computer` 同一本台账。
+- **注入提示**：Linux 上检测到 KWin/EIS/AT-SPI/spectacle 时，`powerdsh:computer` 段追加一行 Linux 驱动摘要（约 100 tokens）；面板投影 `/state.computer` 增加 `linux` 能力字段。
+- 测试：新增 `test/linux-desktop.test.mjs` 5 例（pickWindow、confirm 闸门、读写集合、假驱动协议/坏输出/超时/缺解释器、能力摘要）；工具数断言 31 → 32。
+
+## 未发布 — pdsh_run 原生 bash
+
+### 修复
+
+- **Linux/macOS 上 `pdsh_run` 直接不可用**：默认解释器固定 `pwsh`，而这两类机器通常没装；`spawn pwsh ENOENT` 又没有 POSIX 回退，工具表现为「什么命令都跑不了」。默认解释器改为按平台选择（新常量 `DEFAULT_SHELL`：Windows 用 `pwsh`，其余用 `bash`），并新增 `shell=bash` / `shell=sh`。
+- **`shell=python` 在 Debian/Ubuntu 上失败**：这些发行版通常只有 `python3` 没有 `python`，而回退候选只有 `python` / `py`。`python3` 已加入 `PYTHON_CANDIDATES` 回退链。
+
+### 新增
+
+- **bash 的持久会话（persist）**：与 PowerShell 同一约定——包装脚本（`wrapBash`）先快照环境再回放上次的目录与被改过的环境变量，跑完代码后用标记行 + `__PDSH_CWD__` + `__PDSH_ENV__<名字>\t<base64 值>` 回传差值（bash 手拼 JSON 太易错，base64 一行放任意 UTF-8；Node 侧 `extractBashState` 解码）。环境差值由 bash 自己用 `declare -A` 对比，bash 4+ 起可用；老 bash（如 macOS 自带 3.2）自动降级为只回目录。`sh` 是一次性逃生通道（dash 上没有这些扩展），不做状态回放。
+- 测试：bash/sh 的 argv 直传、默认解释器按平台选、`wrapBash` 结构、`extractBashState` 解码与坏行不炸、跨调用 persist（环境变量 / cd / 中文目录 / 含引号换行 tab 的值）、一次性执行不泄漏状态。
+
+### 变更
+
+- 测试 683 → 698 例；`npm run accept` 保持 113 项。
+
 ## 未发布 — 加载期防护
 
 ### 修复

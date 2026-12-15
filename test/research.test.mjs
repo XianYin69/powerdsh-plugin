@@ -22,6 +22,7 @@ import {
   localFacts,
   mergeSources,
   parseRss,
+  parseSo360,
   renderResearch,
   resetResearchCache,
   runResearch,
@@ -189,66 +190,76 @@ describe('失败不写半条', () => {
   })
 })
 
-describe('检索通道：优先宿主 ctx.web，裸 HTTP 只当兜底', () => {
-  test('给了 ctx.web 就用它：整条查询检索，不走 HTTP', async () => {
-    const { root } = await makeRepo({ name: 'research-web' })
-    resetResearchCache()
-    const calls = []
-    const web = {
-      search: async (request) => {
-        calls.push(request.query)
-        return {
-          content: '整体结论：用 inherit 而不是 pipe',
-          sources: [{ title: 'Issue #1', url: 'https://github.com/x/y/issues/1', snippet: 'spawn EPERM 的成因' }],
-        }
-      },
-    }
-    const fetchImpl = async () => {
-      throw new Error('不该走 HTTP')
-    }
-    const result = await runResearch(root, { goal: 'spawn EPERM', web, fetchImpl })
-    assert.equal(result.ok, true)
-    assert.equal(result.provider, 'ctx.web')
-    assert.equal(calls.length, 3, '三类查询各查一次')
-    assert.equal(result.sources[0].url, 'https://github.com/x/y/issues/1')
-    assert.ok(result.answers.length >= 1, 'provider 的总结要带回来')
-    assert.match(result.markdown, /检索器给的总结/)
-  })
+describe('检索通道：只用插件自带原生 HTTP，不碰 ctx.web', () => {
+  /** 360 搜索结果 HTML：真实 URL 走 /link 跳转，测试里用 resolveRedirects=false 关掉跳转解析。 */
+  const so360 = (items) =>
+    `<ul class="result">${items
+      .map(
+        (item) =>
+          `<li class="res-list"><h3 class="res-title"><a href="${
+            item.href ?? item.url
+          }">${item.title ?? 't'}</a></h3><p class="res-desc">${item.snippet ?? ''}</p></li>`,
+      )
+      .join('')}</ul>`
 
-  test('没有 ctx.web 才退回裸 HTTP', async () => {
-    const { root } = await makeRepo({ name: 'research-http' })
+  test('即使传了 ctx.web 也完全不调用它，只走原生 HTTP', async () => {
+    const { root } = await makeRepo({ name: 'research-native-1' })
     resetResearchCache()
-    // goal 是拉丁文，后缀是英文的 error / how to fix / pitfall。
-    const fetchImpl = fakeFetch([['how to fix', [{ title: 't', link: 'https://example.com/a' }]]])
-    const result = await runResearch(root, { goal: 'spawn EPERM', fetchImpl })
-    assert.equal(result.provider, 'http')
-    // 三条查询都走 HTTP；假 fetch 对没命中的查询回空 RSS，所以只要 >0 就说明没走 provider。
-    assert.equal(fetchImpl.calls.length, 3)
-  })
-
-  test('provider 抛错时如实回报，不编来源', async () => {
-    const { root } = await makeRepo({ name: 'research-web-fail' })
-    resetResearchCache()
+    let webCalls = 0
     const web = {
       search: async () => {
-        throw new Error('WEB_PROVIDER_UNAVAILABLE')
+        webCalls += 1
+        throw new Error('不该调用 ctx.web')
       },
     }
-    const result = await runResearch(root, { goal: 'spawn EPERM', web })
-    assert.equal(result.ok, false)
-    assert.match(result.reason, /没有抓到任何来源/)
-    assert.ok(result.failures.some((item) => /WEB_PROVIDER_UNAVAILABLE/.test(item)))
+    const fetchImpl = async (url) => ({
+      ok: true,
+      status: 200,
+      text: async () => so360([{ url: 'https://example.com/a', snippet: 'raw' }]),
+      url,
+    })
+    const result = await runResearch(root, { goal: 'spawn EPERM', web, fetchImpl, resolveRedirects: false })
+    assert.equal(result.ok, true)
+    assert.equal(webCalls, 0, 'ctx.web 一次都不能调用')
+    assert.equal(result.provider, 'native')
+    assert.equal(result.sources[0].url, 'https://example.com/a')
   })
 
-  test('provider 返回的 url 不是 http(s) 就丢掉', async () => {
-    const { root } = await makeRepo({ name: 'research-web-badurl' })
+  test('360 没有结果时退回 Bing RSS', async () => {
+    const { root } = await makeRepo({ name: 'research-native-2' })
     resetResearchCache()
-    const web = {
-      search: async () => ({ sources: [{ title: '坏', url: 'javascript:alert(1)' }, { title: '好', url: 'https://ok.example/x' }] }),
+    const fetchImpl = fakeFetch([['how to fix', [{ title: 't', link: 'https://example.com/bing' }]]])
+    const result = await runResearch(root, { goal: 'spawn EPERM', fetchImpl })
+    assert.equal(result.provider, 'native')
+    assert.ok(result.sources.some((item) => item.url === 'https://example.com/bing'))
+  })
+
+  test('原生搜索全失败时如实回报，不编来源', async () => {
+    const { root } = await makeRepo({ name: 'research-native-3' })
+    resetResearchCache()
+    const fetchImpl = async () => {
+      throw new Error('NETWORK_DOWN')
     }
-    const result = await runResearch(root, { goal: 'x', web })
-    assert.equal(result.ok, true)
-    assert.deepEqual(result.sources.map((item) => item.url), ['https://ok.example/x'])
+    const result = await runResearch(root, { goal: 'spawn EPERM', fetchImpl })
+    assert.equal(result.ok, false)
+    assert.match(result.reason, /没有抓到任何来源/)
+    assert.ok(result.failures.every((item) => /NETWORK_DOWN/.test(item)))
+  })
+})
+
+describe('360 HTML 解析', () => {
+  test('抽出真实 URL / title / cite，并跳过无链接的结果块', () => {
+    const items = parseSo360(
+      `<ul class="result">
+        <li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=abc">标题 &amp; 一</a></h3><cite>blog.csdn.net</cite><p class="res-desc">摘要 &lt;b&gt;ok&lt;/b&gt;</p></li>
+        <li class="res-list"><span>没有标题链接</span></li>
+      </ul>`,
+    )
+    assert.equal(items.length, 1)
+    assert.equal(items[0].title, '标题 & 一')
+    assert.equal(items[0].url, 'https://www.so.com/link?m=abc')
+    assert.match(items[0].snippet, /blog\.csdn\.net/)
+    assert.match(items[0].snippet, /摘要/)
   })
 })
 

@@ -329,20 +329,31 @@ export function computerPromptSection(ledger, { now = Date.now(), windowMs = DES
 }
 
 /** 装了桌面插件、但这段会话还没开桌面任务时的短提示（约 100 tokens）。 */
-export function computerCapabilitySection(plugin, ledger, { now = Date.now() } = {}) {
-  if (!plugin?.installed) return ''
+export function computerCapabilitySection(plugin, ledger, { now = Date.now(), linux = null } = {}) {
+  if (!plugin?.installed && !linux) return ''
   if (desktopRecent(ledger, now)) return computerPromptSection(ledger, { now })
-  return [
-    '这台机器装了桌面自动化（' + COMPUTER_PLUGIN + '，' + COMPUTER_REPO + '）。',
-    '- 截图按像素计费（' + DEFAULT_SCREEN.width + '×' + DEFAULT_SCREEN.height + ' ≈ ' + screenshotTokens() + ' tokens/张）：先读 UIA/OCR 文本，再决定要不要截图；同一画面不重截。',
-    '- 要开一段桌面任务，先用 pdsh_computer {action:"plan", goal:"…"} 立预算；发送/支付/删除等不可逆动作前用 computer_ask 停下等人。',
-  ].join('\n')
+  const lines = []
+  if (linux) {
+    lines.push(
+      '这台机器是 Linux 桌面，PowerDSH 自带驱动（pdsh_desktop）：' + (linux.summary || 'KWin + EIS/libei + AT-SPI + spectacle') + '。',
+      '- 先读文本（a11y 控件树）再截图；写操作（click/key/type/scroll/drag/activate/close）必须带 confirm:true，发送/支付/删除/登录前先问人。',
+      '- 坐标是 KWin 逻辑像素：screenshot 默认就是这个尺寸（1:1），图上 (x,y) 即点击坐标。',
+    )
+  }
+  if (plugin?.installed) {
+    lines.push(
+      '这台机器装了桌面自动化（' + COMPUTER_PLUGIN + '，' + COMPUTER_REPO + '）。',
+      '- 截图按像素计费（' + DEFAULT_SCREEN.width + '×' + DEFAULT_SCREEN.height + ' ≈ ' + screenshotTokens() + ' tokens/张）：先读 UIA/OCR 文本，再决定要不要截图；同一画面不重截。',
+      '- 要开一段桌面任务，先用 pdsh_computer {action:"plan", goal:"…"} 立预算；发送/支付/删除等不可逆动作前用 computer_ask 停下等人。',
+    )
+  }
+  return lines.join('\n')
 }
 
 /** 这段建议直接写进工具返回，让 agent 读完就知道下一步。 */
-export function desktopAdvice(summary, plugin) {
-  if (!plugin?.installed) {
-    return '没装 ' + COMPUTER_PLUGIN + '：先用 dsh plugin add 装上（仓库 ' + COMPUTER_REPO + '），再回来开桌面任务。'
+export function desktopAdvice(summary, plugin, { linux = null } = {}) {
+  if (!plugin?.installed && !linux) {
+    return '没装 ' + COMPUTER_PLUGIN + '：先用 dsh plugin add 装上（仓库 ' + COMPUTER_REPO + '）；Linux 上可以直接用自带的 pdsh_desktop。'
   }
   if (summary.remaining <= 0) {
     return '截图预算用完了（' + summary.used + '/' + summary.budget + '）：先问用户要不要继续，一张 ≈ ' + summary.perShot + ' tokens。'
@@ -352,6 +363,9 @@ export function desktopAdvice(summary, plugin) {
   }
   if (summary.textOps || summary.used) {
     return '已花：文 ' + (summary.textOps || 0) + ' 次 / 图 ' + summary.used + ' 张（≈ ' + summary.tokens + ' tok）；能读文本就别补截图。'
+  }
+  if (linux) {
+    return 'Linux 桌面：先 pdsh_desktop {action:"windows"} / a11y 定位，再带 confirm 写操作；截图默认逻辑 1:1。'
   }
   return '先读文本再截图；整段循环交给子智能体，主线只收结论。'
 }

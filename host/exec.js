@@ -12,6 +12,23 @@ import { StringDecoder } from 'node:string_decoder'
 /** 每个流最多留这么多字符，超出截断并在结果里说明。 */
 export const MAX_CAPTURE = 200_000
 export const DEFAULT_TIMEOUT = 120_000
+/** 单次命令超时的合法区间。太短没意义（spawn 本身就要几十毫秒），太长等于挂住不返回。 */
+export const MIN_TIMEOUT = 500
+export const MAX_TIMEOUT = 600_000
+
+/**
+ * 把调用方给的 timeoutMs 收敛到 [MIN_TIMEOUT, MAX_TIMEOUT]。
+ *
+ * 旧代码 `Math.max(500, Number(v) || DEFAULT)` 有两个坑：传 0/负数/NaN 会静默
+ * 回落到 120s（调用方以为自己设了 0 秒，实际等了两分钟）；传 1e9 会真的挂 11 天。
+ * 这里一律显式归一并回传 adjusted，方便在结果里如实标出"你要的值被改成了多少"。
+ */
+export function clampTimeout(value, fallback = DEFAULT_TIMEOUT) {
+  const raw = Number(value)
+  const valid = Number.isFinite(raw) && raw > 0 ? raw : fallback
+  const adjusted = Math.min(MAX_TIMEOUT, Math.max(MIN_TIMEOUT, valid))
+  return { timeoutMs: Math.round(adjusted), adjusted: adjusted !== valid }
+}
 
 /**
  * PowerShell 前置：把控制台输出编码钉成 UTF-8。
@@ -65,6 +82,11 @@ export const SHELLS = {
     command: 'powershell',
     args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-Command', `${PS_PRELUDE}\n${code}`],
   }),
+  // bash 是 Linux/macOS 的原生 shell：`-c` 走 argv 直传，多行、引号、中文都不用转义。
+  // 非交互的 -c 本来就不读 rc 文件，--noprofile/--norc 是把 BASH_ENV 这类旁路也钉死。
+  bash: (code) => ({ command: 'bash', args: ['--noprofile', '--norc', '-c', String(code ?? '')] }),
+  // POSIX sh（Ubuntu 上是 dash）：一次性逃生通道，不做状态回放（dash 没有 bash 的扩展）。
+  sh: (code) => ({ command: 'sh', args: ['-c', String(code ?? '')] }),
   // node/python 自己按 UTF-8 写；python 在中文 Windows 上默认按 GBK 写 stdout，
   // 不钉就会 UnicodeEncodeError（连 '✓' 都打不出来）。
   node: (code) => ({ command: process.execPath, args: ['-e', String(code ?? '')] }),
@@ -73,8 +95,17 @@ export const SHELLS = {
 
 export const SHELL_NAMES = Object.keys(SHELLS)
 
-/** python 解释器名：Windows 上有些安装只有 `py` 启动器。 */
-export const PYTHON_CANDIDATES = ['python', 'py']
+/**
+ * 默认解释器按平台走：Windows 用 pwsh，其余用 bash。
+ *
+ * 固定默认 pwsh 的代价在 Linux/macOS 上是致命的：机器上没装 pwsh，`spawn pwsh ENOENT`
+ * 又没有 POSIX 回退，pdsh_run 表现为「什么命令都跑不了」。原生 shell 在哪类机器上都
+ * 装着（Windows 有 PowerShell 5.1 起步，Linux/macOS 有 bash）。
+ */
+export const DEFAULT_SHELL = process.platform === 'win32' ? 'pwsh' : 'bash'
+
+/** python 解释器名：Windows 上有些安装只有 `py` 启动器；Debian/Ubuntu 只有 `python3`。 */
+export const PYTHON_CANDIDATES = ['python', 'py', 'python3']
 
 /** 截断是显式契约：调用方必须能从结果里看出「少了东西」。 */
 export function truncate(text, cap = MAX_CAPTURE) {
@@ -92,6 +123,9 @@ export function formatExec(result) {
   if (err.text.trim()) lines.push('--- stderr ---', err.text.replace(/\s+$/, ''))
   if (out.truncated || err.truncated) lines.push(`[已截断：每个流只保留前 ${MAX_CAPTURE} 字符；要完整输出请重定向到文件再读]`)
   if (result.timedOut) lines.push(`[超时 ${result.timeoutMs}ms：进程已结束]`)
+  if (result.adjustedTimeout) {
+    lines.push(`[超时参数 ${result.requestedTimeoutMs}ms 超出 ${MIN_TIMEOUT}–${MAX_TIMEOUT}ms，已按 ${result.timeoutMs}ms 执行]`)
+  }
   if (result.error) lines.push(`[执行失败：${result.error}]`)
   return lines.join('\n')
 }
@@ -150,9 +184,22 @@ export function cleanNoise(text) {
 
 function collect(child, state, timerMs, onDone) {
   const started = Date.now()
+  let done = false
+  const finish = (code) => {
+    if (done) return
+    done = true
+    clearTimeout(timer)
+    flush()
+    state.code = code
+    state.durationMs = Date.now() - started
+    onDone(state)
+  }
   const timer = setTimeout(() => {
     state.timedOut = true
+    // 超时必须立刻返回：只 SIGTERM 再干等 close，子进程（或它的子孙）装死时
+    // 会让整个工具调用永久挂住——这就是最像"DSH 把系统卡死"的一条路径。
     killTree(child)
+    finish(null)
   }, timerMs)
   // 必须用 StringDecoder：多字节字符被 chunk 边界切断时，逐块 toString()
   // 会在接缝处留下 U+FFFD（实测 12 万汉字能出 10 个）。
@@ -172,13 +219,7 @@ function collect(child, state, timerMs, onDone) {
   child.on('error', (error) => {
     state.error = error?.message ?? String(error)
   })
-  child.on('close', (code) => {
-    clearTimeout(timer)
-    flush()
-    state.code = code
-    state.durationMs = Date.now() - started
-    onDone(state)
-  })
+  child.on('close', (code) => finish(code))
 }
 
 /**
@@ -191,7 +232,22 @@ function killTree(child) {
       spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {})
       return
     }
-    child.kill()
+    // POSIX：detached 让子进程当组长，杀 -pid 就是杀整个进程组——包装脚本起的
+    // npm/node 孙进程也在这组里，只 kill 直接子进程会把它们留下继续吃 CPU。
+    // 先 TERM 给孙进程清理机会；忽略 TERM 的（trap '' TERM）200ms 后 KILL 兜底。
+    // 这个定时器不能 unref：否则调用方一 resolve 就 process.exit，KILL 还没发。
+    try {
+      process.kill(-child.pid, 'SIGTERM')
+    } catch {
+      child.kill()
+    }
+    setTimeout(() => {
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        try { child.kill('SIGKILL') } catch { /* already gone */ }
+      }
+    }, 200)
   } catch {
     /* already gone */
   }
@@ -210,7 +266,20 @@ function cwdProblem(cwd) {
 
 function spawnCollect(command, args, { cwd, timeoutMs, env, shell }) {
   return new Promise((resolve) => {
-    const state = { shell, stdout: '', stderr: '', code: null, timedOut: false, error: null, durationMs: 0, timeoutMs }
+    const clamped = clampTimeout(timeoutMs)
+    const effectiveTimeout = clamped.timeoutMs
+    const state = {
+      shell,
+      stdout: '',
+      stderr: '',
+      code: null,
+      timedOut: false,
+      error: null,
+      durationMs: 0,
+      timeoutMs: effectiveTimeout,
+      adjustedTimeout: clamped.adjusted,
+      requestedTimeoutMs: timeoutMs,
+    }
     const problem = cwdProblem(cwd)
     if (problem) {
       resolve({ ...state, error: problem })
@@ -218,12 +287,19 @@ function spawnCollect(command, args, { cwd, timeoutMs, env, shell }) {
     }
     let child
     try {
-      child = spawn(command, args, { cwd, env: env ?? process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      child = spawn(command, args, {
+        cwd,
+        env: env ?? process.env,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        // POSIX 下自己当组长：超时用 process.kill(-pid) 才能连孙进程一起收掉。
+        detached: process.platform !== 'win32',
+      })
     } catch (error) {
       resolve({ ...state, error: error?.message ?? String(error) })
       return
     }
-    collect(child, state, Math.max(500, Number(timeoutMs) || DEFAULT_TIMEOUT), resolve)
+    collect(child, state, effectiveTimeout, resolve)
   })
 }
 
@@ -236,17 +312,17 @@ export function runCommand(command, args = [], { cwd, timeoutMs = 30_000, env, l
  * 执行一段代码。pwsh 不在就退到 Windows PowerShell 5.1；两者都没有就如实报错。
  *
  * `key` 给了就是「有状态的会话」：上一次的当前目录与被改过的环境变量带到下一次
- * （PowerShell 用包装脚本回放，node/python 用 spawn 的 cwd/env 回放）。
+ * （PowerShell 与 bash 用包装脚本回放，node/python 用 spawn 的 cwd/env 回放）。
  * 不给 key 就是一次性执行——测试与一次性探针走这条路，永远干净。
  */
-export async function runProgram({ shell = 'pwsh', code, cwd, timeoutMs = DEFAULT_TIMEOUT, env, key } = {}) {
-  const name = String(shell || 'pwsh')
-  const blank = { shell: name, code: null, stdout: '', stderr: '', durationMs: 0, timedOut: false, timeoutMs }
+export async function runProgram({ shell = DEFAULT_SHELL, code, cwd, timeoutMs = DEFAULT_TIMEOUT, env, key } = {}) {
+  const name = String(shell || DEFAULT_SHELL)
+  const blank = { shell: name, code: null, stdout: '', stderr: '', durationMs: 0, timedOut: false, timeoutMs, adjustedTimeout: false }
   if (!SHELLS[name]) return { ...blank, error: `不支持的 shell: ${name}（可用：${SHELL_NAMES.join(' / ')}）` }
   if (!String(code ?? '').trim()) return { ...blank, error: 'code 为空' }
 
   const state = key ? shellState(key) : null
-  const persistent = Boolean(key) && (name === 'pwsh' || name === 'powershell')
+  const persistent = Boolean(key) && (name === 'pwsh' || name === 'powershell' || name === 'bash')
   // 上一次 cd 进去的目录可能已经被删了：这时死抱着它会让本会话之后每一次调用都失败。
   // 记住的 cwd 失效就丢掉它，退回调用方给的目录。
   let effectiveCwd = cwd ?? state?.cwd
@@ -261,7 +337,8 @@ export async function runProgram({ shell = 'pwsh', code, cwd, timeoutMs = DEFAUL
     !persistent && state?.env && Object.keys(state.env).length ? { ...(env ?? process.env), ...state.env } : env
   const replay = droppedCwd ? { ...state, cwd: undefined } : state
   const marker = persistent ? `###PDSH-STATE-${Math.random().toString(36).slice(2)}###` : ''
-  const program = persistent ? wrapPowerShell(String(code ?? ''), { state: replay, marker }) : String(code ?? '')
+  const wrap = name === 'bash' ? wrapBash : wrapPowerShell
+  const program = persistent ? wrap(String(code ?? ''), { state: replay, marker }) : String(code ?? '')
 
   const attempt = async (shellName, command) => {
     const definition = SHELLS[shellName](program)
@@ -272,7 +349,7 @@ export async function runProgram({ shell = 'pwsh', code, cwd, timeoutMs = DEFAUL
       shell: shellName,
     })
     if (!persistent) return raw
-    const { stdout, next } = extractState(raw.stdout, marker)
+    const { stdout, next } = (name === 'bash' ? extractBashState : extractState)(raw.stdout, marker)
     if (next && key) sessionState.set(key, next)
     return { ...raw, stdout }
   }
@@ -367,4 +444,75 @@ export function extractState(stdout, marker) {
   } catch {
     return { stdout: head, next: null }
   }
+}
+
+/** bash 单引号字符串：内部的 ' 要写成 `'\''`（闭引号 + 转义引号 + 开引号）。 */
+export function bashQuote(value) {
+  return `'${String(value ?? '').replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * 包装 bash 代码：先快照环境，再回放上次的目录与环境，跑用户代码，
+ * 最后打一行标记 + cwd + 变化过的环境变量（名字 + base64 值）。
+ *
+ * 快照放在回放**之前**：回放写进去的变量因此会被算作「改过」，下一轮继续带着走
+ * （与 wrapPowerShell 同一约定）。环境差值让 bash 自己算：`declare -A` 是 bash 4+
+ * 的能力，老 bash（macOS 自带 3.2）降级成只回目录。值一律 base64 再单行回传——
+ * bash 手拼 JSON 要自己转义引号/换行/反斜杠，太容易错；base64 一行放得下任意 UTF-8。
+ */
+export function wrapBash(code, { state = null, marker = '###PDSH-STATE###' } = {}) {
+  const lines = [
+    '__pdshBashState=1',
+    'declare -A __pdshB 2>/dev/null || __pdshBashState=0',
+    'if [ "$__pdshBashState" = 1 ]; then for __pdshN in $(compgen -e); do __pdshB["$__pdshN"]="${!__pdshN}"; done; fi',
+  ]
+  if (state?.cwd) lines.push(`cd ${bashQuote(state.cwd)} 2>/dev/null || true`)
+  for (const [name, value] of Object.entries(state?.env ?? {})) {
+    // bash 的变量名比 PowerShell 严：点、横线不合法（一般来自 PS 会话共享的状态），跳过。
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue
+    lines.push(`export ${name}=${bashQuote(value)}`)
+  }
+  lines.push(String(code ?? ''))
+  lines.push(`printf '%s\\n' ${bashQuote(marker)}`)
+  lines.push(`printf '__PDSH_CWD__%s\\n' "$PWD"`)
+  lines.push(
+    'if [ "$__pdshBashState" = 1 ]; then',
+    '  declare -A __pdshA',
+    '  for __pdshN in $(compgen -e); do __pdshA["$__pdshN"]="${!__pdshN}"; done',
+    '  for __pdshK in "${!__pdshA[@]}"; do',
+    '    if [ -z "${__pdshB[$__pdshK]+x}" ] || [ "${__pdshB[$__pdshK]}" != "${__pdshA[$__pdshK]}" ]; then',
+    "      printf '__PDSH_ENV__%s\\t%s\\n' \"$__pdshK\" \"$(printf '%s' \"${__pdshA[$__pdshK]}\" | base64 | tr -d '\\n')\"",
+    '    fi',
+    '  done',
+    'fi',
+  )
+  return lines.join('\n')
+}
+
+/**
+ * 从 stdout 里剥出 bash 状态行（wrapBash 的输出），值按 base64 解回原文。
+ * 用户代码 `exit` 或输出被截断时拿不到状态——那就保持上一次的状态，不猜
+ * （与 extractState 同一约定）。
+ */
+export function extractBashState(stdout, marker) {
+  const text = String(stdout ?? '')
+  const at = text.lastIndexOf(marker)
+  if (at === -1) return { stdout: text, next: null }
+  const head = text.slice(0, at)
+  const tail = text.slice(at + marker.length)
+  let cwd
+  const env = {}
+  for (const raw of tail.split(/\r?\n/)) {
+    if (raw.startsWith('__PDSH_CWD__')) {
+      cwd = raw.slice('__PDSH_CWD__'.length)
+    } else if (raw.startsWith('__PDSH_ENV__')) {
+      const tab = raw.indexOf('\t')
+      if (tab === -1) continue
+      const name = raw.slice('__PDSH_ENV__'.length, tab)
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue
+      env[name] = Buffer.from(raw.slice(tab + 1), 'base64').toString('utf8')
+    }
+  }
+  if (!cwd && Object.keys(env).length === 0) return { stdout: head, next: null }
+  return { stdout: head, next: { cwd: cwd || undefined, env } }
 }

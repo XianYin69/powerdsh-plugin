@@ -165,6 +165,12 @@ async function wiredProject({ name = 'wiring', withTask = false, pressure, rejec
   await isolateHome()
   const { root } = await makeRepo({ name })
   await authorizeProject(root)
+  // 这些用例测的是流水/压缩/自检本身，关掉「新话题自动开任务」避免多出一条任务流水。
+  await fs.writeFile(
+    path.join(root, '.pdsh', 'config.json'),
+    JSON.stringify({ ...JSON.parse(await fs.readFile(path.join(root, '.pdsh', 'config.json'), 'utf8')), autoTaskOnContinue: false }),
+    'utf8',
+  )
   if (withTask) {
     await fs.mkdir(path.join(root, '.pdsh'), { recursive: true })
     await fs.writeFile(
@@ -227,14 +233,14 @@ describe('auto-adoption works without a git repo too', () => {
 })
 
 describe('wire()', () => {
-  test('registers the HTTP route, the policy sections and all thirty-one tools', async () => {
+  test('registers the HTTP route, the policy sections and all thirty-three tools', async () => {
     const { recorded } = await wiredProject()
     assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
-    assert.deepEqual(sections, ['pdsh:exec', 'powerdsh:coding', 'powerdsh:computer', 'powerdsh:cost', 'powerdsh:custom', 'powerdsh:global-memory', 'powerdsh:learning', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:thinking', 'powerdsh:user-first'])
-    assert.equal(recorded.tools.length, 31)
-    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_hot_reload', 'pdsh_push', 'pdsh_skill', 'pdsh_sms']) {
+    assert.deepEqual(sections, ['pdsh:exec', 'powerdsh:coding', 'powerdsh:computer', 'powerdsh:cost', 'powerdsh:custom', 'powerdsh:global-memory', 'powerdsh:learning', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:system-guard', 'powerdsh:thinking', 'powerdsh:user-first'])
+    assert.equal(recorded.tools.length, 33)
+    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_distill', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_desktop', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_hot_reload', 'pdsh_push', 'pdsh_skill', 'pdsh_sms']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
     }
     assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')
@@ -247,20 +253,19 @@ describe('wire()', () => {
     // `.map()` 顺序注册，抛在第二个就会让后面全部消失——现象是「HTTP 路由活着、
     // 面板在、29 个工具却一个都没有」。
     const { recorded } = await wiredProject({ name: 'wiring-tool-reject', rejectTools: ['pdsh_run'] })
-    assert.equal(recorded.tools.length, 30, '其余 30 个工具都注册成功')
+    assert.equal(recorded.tools.length, 32, '其余 32 个工具都注册成功')
     assert.ok(!recorded.tools.includes('pdsh_run'), '失败的那个没注册')
     assert.ok(recorded.tools.includes('pdsh_workflow'), '排在失败项之后的工具也在（没有顺序中断）')
     const snapshot = toolsReport()
     assert.deepEqual(snapshot.failed.map((item) => item.name), ['pdsh_run'])
     assert.match(snapshot.failed[0].reason, /reserved/)
-    assert.equal(snapshot.registered.length, 30)
+    assert.equal(snapshot.registered.length, 32)
   })
 
-  test('求解走宿主的搜索 provider：ctx.web 被接上，而不是永远退回裸 HTTP', async () => {
-    // 回归：`web` 不在主注入列表里（主列表是 tools/workingDirectory/.../llm），
-    // 而 Cordis 对未声明的服务会抛错，于是 `hostCtx.get('web')` 必然 throw 成 null，
-    // 求解就永远走兜底 HTTP——而兜底的 Bing RSS 会把多词查询降级成单个词。
-    // 这条测试量的是「接上了没有」，不是「搜得准不准」。
+  test('求解只走插件原生 HTTP，即使宿主注入了 ctx.web 也绝不调用它', async () => {
+    // 回归：ctx.web.search 把搜索派生到 DeepSeek base URL（tools/search），欠费时
+    // 整个求解 402 挂掉。求解是本地工程能力，不能绑在模型 provider 的余额上。
+    // 这条测试量的是「web.search 一次都不调用」，不是「搜得准不准」。
     const seen = []
     const web = {
       search: async (request) => {
@@ -271,11 +276,23 @@ describe('wire()', () => {
     const { recorded } = await wiredProject({ name: 'wiring-web', web })
     const tool = recorded.definitions.find((definition) => definition.name === 'pdsh_research')
     assert.ok(tool, 'pdsh_research 注册了')
-    const raw = await tool.execute({ goal: 'spawn EPERM', root: recorded.root }, { agent: { session: { id: 'ses-wiring-web' } } })
-    const result = JSON.parse(raw)
-    assert.equal(result.ok, true)
-    assert.equal(result.provider, 'ctx.web', '必须走宿主 provider，不能退回裸 HTTP')
-    assert.equal(seen.length, 3, '三类查询各查一次')
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async (url) => ({
+      ok: true,
+      status: 200,
+      url,
+      text: async () =>
+        '<ul class="result"><li class="res-list"><h3 class="res-title"><a href="https://example.com/a">T</a></h3><p class="res-desc">s</p></li></ul>',
+    })
+    try {
+      const raw = await tool.execute({ goal: 'spawn EPERM', root: recorded.root }, { agent: { session: { id: 'ses-wiring-web' } } })
+      const result = JSON.parse(raw)
+      assert.equal(result.ok, true)
+      assert.equal(result.provider, 'native', '必须走插件原生 HTTP，不能碰 ctx.web')
+      assert.equal(seen.length, 0, 'ctx.web.search 一次都不能调用')
+    } finally {
+      globalThis.fetch = realFetch
+    }
   })
 
   test('the tool guard allows by returning undefined, never a boolean', async () => {

@@ -135,7 +135,7 @@ describe('continuationDirective', () => {
 
   test('carries the four steps and no empty lines', () => {
     const text = continuationDirective(task, root, 1, 8, undefined)
-    for (const step of ['先 `pdsh_project`', '`pdsh_fanout`', '`pdsh_task_done`', '卡住就说明卡点']) {
+    for (const step of ['先 `pdsh_project`', '`pdsh_fanout`', '`pdsh_task_done {summary, nodes}`', '卡住就说明卡点']) {
       assert.ok(text.includes(step), `missing: ${step}`)
     }
     assert.doesNotMatch(text, /\n\s*\n\s*\n/)

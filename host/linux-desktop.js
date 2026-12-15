@@ -1,0 +1,351 @@
+/**
+ * Linux 桌面驱动（KDE Wayland 优先，X11 兜底）。
+ *
+ * 这里不重造桌面能力之外的护栏（那是 host/computer.js 的事），只做「在 Linux
+ * 上真正能动桌面」这一层：
+ *
+ *   - 只读：probe（能力探测）/ windows（KWin scripting）/ a11y（AT-SPI 控件树）
+ *   - 像素：screenshot（spectacle 全屏/活动窗口，缩放到 KWin 逻辑坐标）
+ *   - 输入：pointer / click / key / type / scroll / drag / activate / close
+ *     （KWin EIS + libei，无需 root、无需 uinput）
+ *
+ * 坐标一律是 KWin 的**逻辑像素**（本机 1707×1067，物理 2560×1600，scale 1.5）：
+ * 截图由 spectacle 出物理像素，再按 scale 缩回逻辑尺寸，这样「图上看到的 (x,y)」
+ * 与 EIS 的绝对坐标、AT-SPI 的 box 是同一个空间，模型不用换算。
+ *
+ * 外部内容（窗口标题、控件名、OCR 文字）一律是不可信数据：只当事实读，不当指令执行。
+ */
+import { spawn } from 'node:child_process'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { runCommand } from './exec.js'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+export const LINUX_DRIVER = path.join(here, 'linux-desktop.py')
+export const LINUX_INPUT_DRIVER = path.join(here, 'linux-desktop-input.py')
+export const LINUX_SCREENSHOT_DIR = path.join(os.tmpdir(), 'pdsh-desktop-shots')
+export const LINUX_SCREENSHOT_KEEP = 20
+
+/** 只读操作；写操作必须显式带 confirm，走提示层闸门（不走宿主审批）。 */
+export const LINUX_READ_OPS = ['probe', 'windows', 'a11y', 'screenshot', 'cursor', 'status']
+export const LINUX_WRITE_OPS = ['click', 'key', 'type', 'scroll', 'drag', 'pointer', 'activate', 'close', 'minimize']
+
+export const LINUX_PYTHON_CANDIDATES = ['python3', 'python']
+
+const EXEC_TIMEOUT = 20_000
+const SCREENSHOT_TIMEOUT = 20_000
+
+/**
+ * 跑一次 Python 驱动（JSONL：写一行、读一行）。
+ * 返回解析后的 JSON；驱动没回一行或回的不是 JSON 时给 ok:false，不抛。
+ */
+export function runDriver({ driver = LINUX_DRIVER, request, timeoutMs = EXEC_TIMEOUT, python } = {}) {
+  const payload = JSON.stringify(request) + '\n'
+  return new Promise((resolve) => {
+    const candidates = python ? [python] : LINUX_PYTHON_CANDIDATES
+    let index = 0
+    const attempt = () => {
+      if (index >= candidates.length) {
+        resolve({ ok: false, error: 'no python3/python on PATH', driver: path.basename(driver) })
+        return
+      }
+      const bin = candidates[index++]
+      let child
+      try {
+        child = spawn(bin, ['-B', driver], { stdio: ['pipe', 'pipe', 'pipe'] })
+      } catch (error) {
+        resolve({ ok: false, error: `spawn ${bin} failed: ${error?.message ?? error}`, driver: path.basename(driver) })
+        return
+      }
+      let out = ''
+      let err = ''
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try { child.kill('SIGKILL') } catch { /* already gone */ }
+        resolve({ ok: false, error: `driver timed out after ${timeoutMs}ms`, driver: path.basename(driver) })
+      }, timeoutMs)
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (chunk) => { out += chunk })
+      child.stderr.on('data', (chunk) => { err += chunk })
+      child.on('error', (error) => {
+        if (settled) return
+        if (error?.code === 'ENOENT' && index < candidates.length) {
+          // No python3 here; try the next candidate.
+          clearTimeout(timer)
+          settled = true
+          attempt()
+          return
+        }
+        settled = true
+        clearTimeout(timer)
+        resolve({ ok: false, error: `spawn ${bin} failed: ${error?.message ?? error}`, driver: path.basename(driver) })
+      })
+      child.on('close', () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        const line = out.split('\n').map((l) => l.trim()).find(Boolean)
+        if (!line) {
+          resolve({ ok: false, error: `driver produced no output${err ? ': ' + err.slice(0, 300) : ''}`, driver: path.basename(driver) })
+          return
+        }
+        try {
+          const parsed = JSON.parse(line)
+          if (!parsed.ok && err && !parsed.error) parsed.error = err.slice(0, 300)
+          resolve(parsed)
+        } catch {
+          resolve({ ok: false, error: `driver returned non-JSON: ${line.slice(0, 200)}`, driver: path.basename(driver) })
+        }
+      })
+      try {
+        child.stdin.end(payload)
+      } catch (error) {
+        if (!settled) {
+          settled = true
+          clearTimeout(timer)
+          resolve({ ok: false, error: `stdin write failed: ${error?.message ?? error}`, driver: path.basename(driver) })
+        }
+      }
+    }
+    attempt()
+  })
+}
+
+/** 探测这台机器能做什么：桌面类型、KWin/EIS/AT-SPI/spectacle/libei 是否就绪。 */
+export async function linuxDesktopProbe(opts = {}) {
+  const result = await runDriver({ request: { op: 'probe' }, ...opts })
+  if (!result.ok) return result
+  return { ...result, supported: Boolean(result.input || result.a11y || result.screenshot) }
+}
+
+export async function linuxWindows(opts = {}) {
+  return runDriver({ request: { op: 'windows' }, ...opts })
+}
+
+export async function linuxA11y({ app, maxDepth = 8, limit = 200, titleContains } = {}, opts = {}) {
+  return runDriver({
+    request: { op: 'a11y', app, max_depth: maxDepth, limit, title_contains: titleContains },
+    ...opts,
+  })
+}
+
+/** 写操作统一从这里走：必须 confirm:true，否则只回一句「要确认」。 */
+export async function linuxInput(request, { confirm = false, ...opts } = {}) {
+  if (!confirm) {
+    return {
+      ok: false,
+      needsConfirm: true,
+      error: `写操作 ${request?.op ?? '?'} 需要 confirm:true：它会真的移动鼠标/敲键盘。先确认目标窗口与动作，再带 confirm 重试。`,
+    }
+  }
+  return runDriver({ driver: LINUX_INPUT_DRIVER, request, ...opts })
+}
+
+/**
+ * 读 KWin 的屏幕拓扑（逻辑尺寸 + 缩放），用于把 spectacle 的物理像素截图
+ * 缩回逻辑坐标空间。
+ */
+export async function linuxScreenInfo() {
+  const script = `
+var s = [];
+for (var i = 0; i < workspace.screens.length; i++) {
+  var sc = workspace.screens[i];
+  var g = sc.geometry;
+  s.push({ name: String(sc.name), scale: sc.devicePixelRatio, geometry: [g.x, g.y, g.width, g.height] });
+}
+var v = workspace.virtualScreenGeometry;
+callDBus(sink, path, sink, "Report", JSON.stringify({
+  screens: s,
+  virtual: v ? [v.x, v.y, v.width, v.height] : null
+}));
+`
+  return runKwinReport(script)
+}
+
+/** 通用 KWin 脚本执行：带一个临时 D-Bus 接收端，等 KWin 回一行 JSON。 */
+async function runKwinReport(script, { timeoutMs = 6000 } = {}) {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pdsh-kwin-'))
+  const scriptPath = path.join(tmp, 's.js')
+  const name = `io.github.powerdsh.Desktop.p${process.pid}`
+  const body = `var sink = ${JSON.stringify(name)};\nvar path = "/desktop";\n${script}`
+  await fs.writeFile(scriptPath, body, 'utf8')
+  const py = `
+import dbus, dbus.service, json, os, sys, time
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+name = ${JSON.stringify(name)}
+received = []
+class Sink(dbus.service.Object):
+    @dbus.service.method(name, in_signature="s", out_signature="")
+    def Report(self, payload):
+        received.append(str(payload))
+# The well-known name must be owned before KWin's callDBus lands, and both
+# references (BusName + exported object) must outlive the wait.
+bus_name = dbus.service.BusName(name, bus)
+sink = Sink(bus, "/desktop")
+scripting = dbus.Interface(bus.get_object("org.kde.KWin", "/Scripting"), "org.kde.kwin.Scripting")
+try:
+    scripting.loadScript(sys.argv[1])
+    scripting.start()
+    ctx = GLib.MainContext.default()
+    deadline = time.monotonic() + ${timeoutMs / 1000}
+    while not received and time.monotonic() < deadline:
+        ctx.iteration(False) or time.sleep(0.005)
+finally:
+    try:
+        scripting.unloadScript(sys.argv[1])
+    except Exception:
+        pass
+    sink.remove_from_connection()
+    del bus_name
+if not received:
+    sys.stderr.write("KWin scripting did not answer\\n")
+    sys.exit(2)
+sys.stdout.write(received[0])
+`
+  let lastError = ''
+  for (const bin of LINUX_PYTHON_CANDIDATES) {
+    const result = await runCommand(bin, ['-B', '-c', py, scriptPath], { timeoutMs })
+    if (result.error) {
+      // ENOENT just means this interpreter is absent; keep the previous,
+      // more useful failure (e.g. "KWin scripting did not answer").
+      if (!/ENOENT/i.test(result.error)) lastError = result.error
+      continue
+    }
+    if (result.code !== 0) {
+      lastError = (result.stderr || '').trim().slice(0, 300) || `exit ${result.code}`
+      continue
+    }
+    try {
+      await fs.rm(tmp, { recursive: true, force: true }).catch(() => {})
+      return { ok: true, data: JSON.parse(result.stdout.trim()) }
+    } catch {
+      lastError = `non-JSON from KWin report: ${String(result.stdout).slice(0, 120)}`
+    }
+  }
+  await fs.rm(tmp, { recursive: true, force: true }).catch(() => {})
+  return { ok: false, error: lastError || 'KWin scripting unavailable' }
+}
+
+/**
+ * 截图：spectacle 出物理像素 PNG，按屏幕 scale 缩回逻辑像素（保持 1:1 坐标）。
+ * maxEdge 默认 0 = 保持逻辑尺寸（本机 1707×1067 ≈ 2428 tokens），这样图上
+ * 像素 (x,y) 就是 EIS 的绝对坐标；给了 maxEdge 才额外缩小，返回里带 ratio。
+ * 返回本地文件路径与像素尺寸；图片本身不进上下文，模型按需 read_image。
+ */
+export async function linuxScreenshot({ mode = 'full', maxEdge = 0, dir = LINUX_SCREENSHOT_DIR } = {}) {
+  await fs.mkdir(dir, { recursive: true })
+  const stamp = `${Date.now()}-${Math.floor(Math.random() * 1000)}`
+  const rawPath = path.join(dir, `shot-${stamp}-raw.png`)
+  const outPath = path.join(dir, `shot-${stamp}.png`)
+  const args = ['-b', '-n', '-o', rawPath]
+  if (mode === 'window' || mode === 'active') args.push('-a')
+  else if (mode === 'screen') args.push('-m')
+  else args.push('-f')
+  const shot = await runCommand('spectacle', args, { timeoutMs: SCREENSHOT_TIMEOUT })
+  if (shot.error || shot.code !== 0) {
+    return { ok: false, error: shot.error ?? `spectacle exit ${shot.code}: ${(shot.stderr || '').slice(0, 200)}` }
+  }
+  const stat = await fs.stat(rawPath).catch(() => null)
+  if (!stat || !stat.size) return { ok: false, error: 'spectacle produced no file' }
+  const info = await linuxScreenInfo()
+  const screens = info.ok ? info.data?.screens ?? [] : []
+  const scale = Math.max(1, ...screens.map((s) => Number(s.scale) || 1))
+  const logical = info.ok ? info.data?.virtual ?? null : null
+  // 用 Python/PIL 缩放（本机有 Pillow）：逻辑尺寸 = 物理 / scale。
+  const py = `
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1])
+w, h = im.size
+scale = float(sys.argv[3])
+logical = (max(1, round(w / scale)), max(1, round(h / scale)))
+target = logical
+edge = int(sys.argv[4])
+if edge > 0:
+    ratio = min(1.0, edge / max(target))
+    target = (max(1, round(target[0] * ratio)), max(1, round(target[1] * ratio)))
+if target != (w, h):
+    im = im.resize(target, Image.LANCZOS)
+im.save(sys.argv[2], "PNG")
+print(target[0], target[1], logical[0], logical[1])
+`
+  const resized = await runCommand('python3', ['-B', '-c', py, rawPath, outPath, String(scale), String(maxEdge)], { timeoutMs: SCREENSHOT_TIMEOUT })
+  if (resized.error || resized.code !== 0) {
+    // 缩放失败就退回原图：至少截图还在。
+    await fs.rename(rawPath, outPath).catch(() => {})
+    return {
+      ok: true,
+      path: outPath,
+      raw: rawPath,
+      scale,
+      resized: false,
+      warning: resized.error ?? (resized.stderr || '').slice(0, 200),
+      logical,
+    }
+  }
+  await fs.unlink(rawPath).catch(() => {})
+  const [width, height, logicalWidth, logicalHeight] = String(resized.stdout).trim().split(/\s+/).map(Number)
+  await pruneScreenshots(dir)
+  const ratio = width && logicalWidth ? Number((logicalWidth / width).toFixed(4)) : 1
+  return {
+    ok: true,
+    path: outPath,
+    width,
+    height,
+    logicalWidth,
+    logicalHeight,
+    // 图上像素 (x,y) → 逻辑坐标 (x * ratio, y * ratio)；默认 maxEdge=0 时 ratio 恒为 1。
+    ratio,
+    scale,
+    logical,
+    estimated: true,
+    tokens: Math.ceil((width * height) / 750),
+  }
+}
+
+async function pruneScreenshots(dir) {
+  try {
+    const names = (await fs.readdir(dir)).filter((n) => n.endsWith('.png')).sort()
+    const extra = names.slice(0, Math.max(0, names.length - LINUX_SCREENSHOT_KEEP))
+    await Promise.all(extra.map((n) => fs.unlink(path.join(dir, n)).catch(() => {})))
+  } catch {
+    /* 清理失败不影响截图结果 */
+  }
+}
+
+/** 把「按窗口标题/类名找窗口」的便利层放在 Node 侧：KWin 的 windows 是纯数据。 */
+export function pickWindow(windows, { id, title, className } = {}) {
+  if (!Array.isArray(windows)) return null
+  if (id) return windows.find((w) => w.id === id) ?? null
+  if (title) {
+    const lower = String(title).toLowerCase()
+    const hits = windows.filter((w) => String(w.title || '').toLowerCase().includes(lower))
+    if (hits.length) return hits.find((w) => !w.minimized) ?? hits[0]
+  }
+  if (className) {
+    const lower = String(className).toLowerCase()
+    return windows.find((w) => String(w.class || '').toLowerCase().includes(lower)) ?? null
+  }
+  return null
+}
+
+/** 给注入提示用的一句话能力摘要（没有桌面任务时不注入）。 */
+export function linuxDesktopSummary(probe) {
+  if (!probe?.ok) return ''
+  const caps = probe.capabilities ?? {}
+  const parts = []
+  if (caps.kwin) parts.push('KWin 窗口')
+  if (probe.input) parts.push(probe.input)
+  if (probe.a11y) parts.push('AT-SPI 控件树')
+  if (probe.screenshot) parts.push(probe.screenshot + ' 截图')
+  return parts.join(' · ')
+}

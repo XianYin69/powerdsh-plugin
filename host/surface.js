@@ -43,7 +43,8 @@ import { createBackup, extractPlugins, listBackups, listOrphans, pluginRoots, pr
 import { createRetryController, readRetryConfig, writeRetryConfig } from './retry.js'
 import { buildCodeMap, loadCodeMap, saveCodeMap, sliceFile } from './codemap.js'
 import { estimateUsage, extractUsage } from './tokens.js'
-import { SHELL_NAMES, formatExec, resetShellState, runProgram } from './exec.js'
+import { DEFAULT_SHELL, SHELL_NAMES, formatExec, resetShellState, runProgram } from './exec.js'
+import { createExecGuard, formatBlocked } from './exec-guard.js'
 import { runBrowser } from './browser.js'
 import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
@@ -96,9 +97,11 @@ import {
   readNodeBody,
   search,
   startTask,
+  upsertNode,
   writeNode,
 } from './memory.js'
 import { readRegistry } from './core.js'
+import { isNewTopic } from './similarity.js'
 import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
 import { checkpointNode, eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange } from './compaction.js'
 import {
@@ -118,6 +121,23 @@ import {
   writeDesktop,
 } from './computer.js'
 import { slicePrompt } from './slices.js'
+import {
+  DEFAULT_GUARD_CONFIG,
+  assessSystem,
+  createSlotGate,
+  guardLine,
+  guardPromptSection,
+  sampleSystem,
+} from './guard.js'
+import {
+  linuxA11y,
+  linuxDesktopProbe,
+  linuxDesktopSummary,
+  linuxInput,
+  linuxScreenshot,
+  linuxWindows,
+  pickWindow,
+} from './linux-desktop.js'
 import {
   PROMPT_CAP_TOKENS,
   MODE_CAP_TOKENS,
@@ -248,6 +268,7 @@ const ORCHESTRATION_POLICY = [
   '- 出现 ≥2 个互不依赖的分片时，先调 `pdsh_fanout` 拿每片完整提示词，再在同一轮里为每片各调用一次 `subagent`（并行）。',
   '- 子智能体只回 5 行以内结论；不要把它们的中间过程、完整文件内容或推理复述回主上下文。',
   '- 主智能体保留：拆片、冲突处理、验收、`pdsh_task_done` 的蒸馏与提交。不要把这些转交出去。',
+  '- 蒸馏是收尾的正常步骤，不是要问用户的决定：目标达成就用 `pdsh_task_done {summary, nodes}` 直接落节点关任务，不要反问「要不要蒸馏」。随时要记一条项目经验就用 `pdsh_distill`，不必先开任务。',
   '- `pdsh_project` 返回的 pressure.ratio > 0.65 时，先委派或先 `pdsh_task_done`，再继续。',
   '- 取记忆先 `pdsh_memory_search` 看摘要，确认要细节才 `pdsh_memory_get`（默认 4000 字符上限）。',
   '- 一轮能做完的小改动不要拆；拆片本身也要花 token。',
@@ -266,9 +287,10 @@ const ORCHESTRATION_POLICY = [
  */
 const EXEC_POLICY = [
   '## 执行（pdsh_run）',
-  '- 要跑命令就用 `pdsh_run`：默认 PowerShell，也能 `shell=node` / `shell=python`；返回 stdout / stderr / 退出码，没有 JSON 信封。',
+  '- 要跑命令就用 `pdsh_run`：默认解释器按平台选（Linux/macOS 用 bash，Windows 用 PowerShell），也能 `shell=node` / `shell=python` / `shell=sh`；返回 stdout / stderr / 退出码，没有 JSON 信封。',
   '- 一次调用里把相关的几步串起来跑（cd、构建、测试），别一条命令一次往返。',
-  '- 单流输出上限 200000 字符、默认超时 120 秒；要完整输出就重定向到文件再按段读，长任务显式传 `timeoutMs`。',
+  '- 单流输出上限 200000 字符、默认超时 120 秒（合法 0.5–10 分钟）；要完整输出就重定向到文件再按段读，长任务显式传 `timeoutMs`。',
+  '- 同一命令短时间反复执行、或连续失败/超时达阈值会被跳出护栏拒绝——命中就换思路（改命令/换 shell/先诊断），别原样重试。',
 ].join('\n')
 
 /**
@@ -562,6 +584,8 @@ export function createHandler(ctx, hooks) {
           // actually works in; the registry default is only a fallback.
           const root = explicit ?? sessionRoot ?? (await pickDefaultRoot(projects))
           const status = root ? await projectStatus(root) : { ok: false, issues: ['no-project-root'] }
+          if (status?.config) configureGuard(status.config)
+          const guardNow = await currentGuard()
           // The board must answer "will this conversation compact?" with the same
           // numbers the hook acts on, for THIS session — the process-wide debug
           // fields below are the last attempt of *any* session and mislead when
@@ -655,6 +679,12 @@ export function createHandler(ctx, hooks) {
               calibration: reflectDebug.calibration ?? calibrationReport(await readScoreLedger().catch(() => null)),
             },
             cost: { ...summarizeCost(await readCostLedger(), Date.now(), { weekendValley: (status?.config?.peakWeekendValley ?? true) !== false }), debug: { ...costDebug } },
+            guard: {
+              ...guardNow,
+              sample: guardNow.sample ?? null,
+              line: guardLine(guardNow),
+              slots: { exec: execGate.snapshot(), desktop: desktopGate.snapshot() },
+            },
       dedupe: { ...readCacheDebug, entries: readCache.size() },
             stats: summarizeStats(await readStats()),
             // 学习面观测：节点总数 / 现行结论 / 已被取代 / 由合并而来 / 盲区。
@@ -1171,35 +1201,6 @@ async function sessionRoot(ctx, exec) {
 }
 
 /**
- * 宿主的 web 服务（`ctx.web`）：接了 provider 才有搜索能力。
- *
- * 拿不到就返回 null，调用方退回裸 HTTP——**不 throw**：没有搜索 provider 是部署
- * 配置问题，不该让求解这个动作整个失败（那样模型只能瞎猜）。
- *
- * 为什么单独开一个 inject，而不是从 hostCtx 上读：主注入列表
- * （tools/workingDirectory/.../llm）里**没有** `web`，而 Cordis 的 visitor 上下文
- * 对未声明的服务会抛错——于是 `hostCtx.get('web')` 必然 throw，被 catch 成 null，
- * 求解就永远走兜底 HTTP。用一个只声明 `web` 的独立 inject 作用域：provider 存在时
- * 回调会被调用，不存在时回调根本不跑（这正是「可选服务」该有的行为），
- * 而且不会像把 `web` 塞进主列表那样，让整段注入在缺服务时静默失效。
- */
-let webRef = null
-function bindWebService(ctx) {
-  try {
-    ctx.inject(['web'], (child) => {
-      webRef = child.web ?? null
-    })
-  } catch {
-    webRef = null
-  }
-}
-
-function webService() {
-  if (webRef && typeof webRef.search === 'function') return webRef
-  return null
-}
-
-/**
  * The optional LLM distillation callback (only built when the project turned
  * `distillWithLlm` on). Provider/model come from the session's own request
  * context — or from `auxProvider`/`auxModel` when the user points the plugin's
@@ -1449,7 +1450,7 @@ export function createTools(ctx) {
           nodes,
           distill,
           writeDedupe: Number(config.writeDedupeThreshold ?? 0.7),
-          requireDistinct: config.requireDistinctNode === true,
+          requireDistinct: config.requireDistinctNode !== false,
         })
         // 顺应：新写的节点如果和现存结论「同一件事、相反说法」，两边都先撤出注入目录，
         // 等 pdsh_memory_accommodate 裁决。绝不静默让两条相反的话同时进上下文——
@@ -1595,6 +1596,40 @@ export function createTools(ctx) {
         }
         const status = await updateStatus()
         return `${describeUpdate(status)}\n${JSON.stringify(status, null, 2)}`
+      },
+    },
+    {
+      name: 'pdsh_distill',
+      description:
+        '项目级蒸馏：随时把一条值得长期记住的事实写进当前项目的 .pdsh 记忆，不需要先开任务、也不关闭任务。给 title 与 summary，body 放细节。同一件事第二次学到时会改写旧节点而不是新建。节点一律用中文书写。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          title: { type: 'string', description: '一句话标题（中文）。' },
+          summary: { type: 'string', description: '一行摘要，进注入目录用。' },
+          body: { type: 'string', description: 'Markdown 细节，不进注入目录。' },
+          tags: { type: 'array', items: { type: 'string' }, description: '检索标签。' },
+          root: { type: 'string', description: 'Optional absolute project root; defaults to this session.' },
+        },
+        required: ['title', 'summary'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const config = await loadConfig(root)
+        if (!config.enabled) return JSON.stringify({ ok: false, reason: 'project is not authorized yet; call pdsh_project action=authorize first' })
+        const node = {
+          title: args.title,
+          summary: args.summary,
+          tags: Array.isArray(args.tags) ? args.tags : [],
+          body: args.body ?? '',
+        }
+        const written = await upsertNode(root, node, 'ad-hoc', { threshold: Number(config.writeDedupeThreshold ?? 0.7) })
+        await buildIndex(root)
+        const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: distill ${written.id}`)
+        return JSON.stringify({ ok: true, id: written.id, action: written.action, score: written.score ?? null, commit, file: path.join(nodesDir(root), `${written.id}.md`) }, null, 2)
       },
     },
     {
@@ -2063,9 +2098,8 @@ export function createTools(ctx) {
           save: args.save === true,
           taskId: state?.activeTask?.id ?? 'ad-hoc',
           run,
-          // 宿主接了搜索 provider（DeepSeek 搜索）就用它：整条查询检索，比裸 HTTP 准得多。
-          // 裸 HTTP 的 Bing RSS 实测会把多词查询降级成单个词，拿回来的全是无关主页。
-          web: webService(),
+          // 只走插件自带的原生 HTTP 搜索（360 主路 + Bing RSS 兜底），不碰
+          // ctx.web.search()：后者把搜索派生到 DeepSeek 的 base URL，欠费时整个求解 402 挂掉。
         })
         return JSON.stringify(result, null, 2)
       },
@@ -2750,6 +2784,7 @@ export function createTools(ctx) {
         }
         void refreshComputer(root)
         const plugin = await detectComputerPlugin()
+        const linux = await detectLinuxDesktop()
         const summary = desktopSummary(ledger)
         return JSON.stringify(
           {
@@ -2766,12 +2801,189 @@ export function createTools(ctx) {
             ladder: plan ? plan.ladder : cheapLadder({ screen }).map((step) => step.step),
             estimatedTokens: plan ? { planned: plan.plannedTokens, worst: plan.worstTokens } : undefined,
             rules: plan ? plan.rules : undefined,
-            advice: desktopAdvice(summary, plugin),
+            advice: desktopAdvice(summary, plugin, { linux }),
             ledger: computerPath(root),
           },
           null,
           2,
         )
+      },
+    },
+    {
+      name: 'pdsh_desktop',
+      description:
+        'Linux 桌面驱动（KDE Wayland：KWin + EIS/libei + AT-SPI；X11 走 AT-SPI/spectacle）：' +
+        'action=probe 看能力；windows 列窗口；a11y 读控件树（文本，零图像成本）；screenshot 截图落本地文件；' +
+        'click/key/type/scroll/drag/pointer/activate/close/minimize 是**写操作**，必须带 confirm:true。' +
+        '坐标一律是 KWin 逻辑像素（截图默认就是这个尺寸，图上 (x,y) 即点击坐标）。' +
+        '写操作前先 probe/windows/a11y 看清目标；不可逆动作（发送/支付/删除/登录）先问人。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: 'string',
+            description: 'probe | windows | a11y | screenshot | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
+          },
+          confirm: { type: 'boolean', description: '写操作必须 true：会真的移动鼠标/敲键盘。' },
+          x: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 x' },
+          y: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 y' },
+          toX: { type: 'number', description: 'drag 终点 x' },
+          toY: { type: 'number', description: 'drag 终点 y' },
+          button: { type: 'string', description: 'click：left | right | middle（默认 left）' },
+          count: { type: 'number', description: 'click：连点次数（2 = 双击）' },
+          modifiers: { type: 'array', items: { type: 'string' }, description: 'click：按住 ctrl/shift/alt/super' },
+          keys: { type: 'string', description: 'key：组合键，如 "ctrl+s"、"Return"、"alt+Tab"' },
+          text: { type: 'string', description: 'type：要输入的文本（ASCII 走 evdev，其余走剪贴板粘贴）' },
+          dy: { type: 'number', description: 'scroll：滚轮格数（负 = 向上）' },
+          dx: { type: 'number', description: 'scroll：横向格数' },
+          id: { type: 'string', description: 'activate/close/minimize：KWin 窗口 internalId（来自 windows）' },
+          title: { type: 'string', description: '按窗口标题子串找窗口（activate/close/minimize 可替代 id）' },
+          className: { type: 'string', description: '按 WM_CLASS 找窗口' },
+          app: { type: 'string', description: 'a11y：应用名子串' },
+          maxDepth: { type: 'number', description: 'a11y：最大深度（默认 8）' },
+          limit: { type: 'number', description: 'a11y：最多节点数（默认 200）' },
+          mode: { type: 'string', description: 'screenshot：full | screen | active/window' },
+          maxEdge: { type: 'number', description: 'screenshot：长边上限（0 = 保持逻辑 1:1，坐标可直接点）' },
+          root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        const config = root ? await loadConfig(root) : {}
+        const action = String(args.action ?? 'probe')
+        const reply = (value) => JSON.stringify(value, null, 2)
+
+        // 截图与写操作起 spectacle / python / KWin 子进程，机器忙时会把桌面拖住。
+        // 负载过高直接拒绝；其余情况串行化，绝不让两个截图/驱动叠着跑。
+        const guardedAction = ['screenshot', 'a11y', 'cursor', 'click', 'key', 'type', 'scroll', 'drag', 'pointer', 'activate', 'close', 'minimize'].includes(action)
+        let deskSlot = null
+        if (guardedAction) {
+          const g = await currentGuard()
+          if (g.enabled && desktopGate.size >= g.maxDesktop) {
+            return reply({ ok: false, action, overloaded: true, error: `[系统负载保护] ${guardLine(g)}；已有 ${desktopGate.size} 个桌面操作在跑（上限 ${g.maxDesktop}），请等它结束再试。` })
+          }
+          deskSlot = `${exec?.agent?.session?.id ?? 'anon'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+          desktopGate.tryAcquire(deskSlot)
+        }
+
+        try {
+          return await runDesktopAction()
+        } finally {
+          if (deskSlot) desktopGate.release(deskSlot)
+        }
+
+        async function runDesktopAction() {
+        // 记账：截图与文本读取都进 .pdsh/computer.json，和 pdsh_computer 同一本台账。
+        const record = async (kind, extra = {}) => {
+          if (!root) return
+          try {
+            const budget = Number(config?.computerBudget ?? DEFAULT_DESKTOP_BUDGET)
+            const ledger = await readDesktop(root, { budget })
+            const next = applyEvent(ledger, { kind, ...extra })
+            await writeDesktop(root, next)
+            void refreshComputer(root)
+          } catch {
+            /* 记账失败不该让桌面动作失败 */
+          }
+        }
+
+        if (action === 'probe') {
+          const result = await linuxDesktopProbe()
+          return reply({ ok: result.ok, action, ...result, summary: linuxDesktopSummary(result) })
+        }
+        if (action === 'windows') {
+          const result = await linuxWindows()
+          if (!result.ok) return reply({ ok: false, action, error: result.error })
+          const active = result.active ?? null
+          return reply({
+            ok: true,
+            action,
+            count: result.count,
+            active,
+            windows: (result.windows ?? []).map((w) => ({
+              id: w.id,
+              title: w.title,
+              class: w.class,
+              pid: w.pid,
+              x: Math.round(w.x),
+              y: Math.round(w.y),
+              width: Math.round(w.width),
+              height: Math.round(w.height),
+              minimized: w.minimized,
+              active: w.active || (active && active.id === w.id) || false,
+            })),
+          })
+        }
+        if (action === 'a11y') {
+          const result = await linuxA11y({
+            app: args.app,
+            maxDepth: args.maxDepth ?? 8,
+            limit: args.limit ?? 200,
+            titleContains: args.title,
+          })
+          if (result.ok) await record('uia')
+          return reply({ action, ...result })
+        }
+        if (action === 'screenshot') {
+          const shot = await linuxScreenshot({ mode: args.mode ?? 'full', maxEdge: args.maxEdge ?? 0 })
+          if (shot.ok) {
+            await record('screenshot', {
+              screen: { width: shot.width, height: shot.height },
+              tokens: shot.tokens,
+            })
+          }
+          return reply({ action, ...shot })
+        }
+        if (action === 'cursor') {
+          const result = await linuxInput({ op: 'cursor' }, { confirm: true })
+          return reply({ action, ...result })
+        }
+
+        // ---- 以下都是写操作：必须 confirm:true（提示层闸门，不走宿主审批）----
+        if (!args.confirm) {
+          return reply({
+            ok: false,
+            action,
+            needsConfirm: true,
+            error: `${action} 是写操作：会真的移动鼠标/敲键盘。先用 probe/windows/a11y 确认目标，再带 confirm:true 重试。`,
+          })
+        }
+
+        let request = null
+        if (action === 'click') {
+          request = { op: 'click', x: args.x, y: args.y, button: args.button ?? 'left', count: args.count ?? 1, modifiers: args.modifiers ?? [] }
+        } else if (action === 'pointer') {
+          request = { op: 'pointer', x: args.x, y: args.y }
+        } else if (action === 'key') {
+          request = { op: 'key', keys: args.keys }
+        } else if (action === 'type') {
+          request = { op: 'type', text: args.text }
+        } else if (action === 'scroll') {
+          request = { op: 'scroll', x: args.x, y: args.y, dx: args.dx ?? 0, dy: args.dy ?? 0 }
+        } else if (action === 'drag') {
+          request = { op: 'drag', from: [args.x, args.y], to: [args.toX, args.toY] }
+        } else if (action === 'activate' || action === 'close' || action === 'minimize') {
+          let id = args.id
+          if (!id) {
+            const found = await linuxWindows()
+            if (!found.ok) return reply({ ok: false, action, error: found.error })
+            const win = pickWindow(found.windows, { title: args.title, className: args.className })
+            if (!win) {
+              return reply({ ok: false, action, error: 'no window matched title/className; call windows first', windows: found.windows?.length ?? 0 })
+            }
+            id = win.id
+          }
+          request = { op: action, id }
+        } else {
+          return reply({ ok: false, action, error: `unknown action: ${action}` })
+        }
+        const result = await linuxInput(request, { confirm: true })
+        if (result.ok) await record('action')
+        return reply({ action, ...result })
+        } // runDesktopAction
       },
     },
     {
@@ -2913,7 +3125,7 @@ export function createTools(ctx) {
       name: 'pdsh_run',
       description:
         '直接执行代码，或附着已打开的浏览器直通数据。返回纯文本（不是 JSON）。' +
-        '默认跑代码：PowerShell，也能 Node / Python，首行 `exit <码> · <耗时> · <解释器>`。' +
+        '默认跑代码：解释器按平台选（Linux/macOS 是 bash，Windows 是 PowerShell），也能 Node / Python / sh，首行 `exit <码> · <耗时> · <解释器>`。' +
         '给 `browser`（对象）就走 CDP 附着本机已开的 Chrome/Edge：`action=list` 列标签页、' +
         '`action=eval` 在目标页执行 JS 并取回结果（读，表达式里写 DOM/变量即写回页面）、' +
         '`action=activate` 把目标页置前。适合一条命令就能回答的事，一次调用把相关几步串起来跑。',
@@ -2922,9 +3134,9 @@ export function createTools(ctx) {
         additionalProperties: false,
         properties: {
           code: { type: 'string', description: '要执行的代码正文。多行直接换行，不需要自己转义引号。' },
-          shell: { type: 'string', description: `解释器：${SHELL_NAMES.join(' | ')}，默认 pwsh。` },
+          shell: { type: 'string', description: `解释器：${SHELL_NAMES.join(' | ')}；默认 ${DEFAULT_SHELL}（Windows 是 pwsh，其余 bash）。` },
           cwd: { type: 'string', description: '工作目录，默认当前项目根。' },
-          timeoutMs: { type: 'number', description: '超时毫秒数，默认 120000（跑代码）/ 15000（browser）。超时会结束进程并在结果里标注。' },
+          timeoutMs: { type: 'number', description: '超时毫秒数，默认 120000（跑代码）/ 15000（browser）；合法区间 500–600000，超界按边界执行并标注。超时会结束进程组并在结果里标注。' },
           persist: { type: 'boolean', description: '默认 true：本会话里 cd 到的目录与被改过的环境变量带到下一次调用。false = 干净的一次性执行并清掉已有状态。' },
           browser: {
             type: 'object',
@@ -2951,15 +3163,35 @@ export function createTools(ctx) {
           const profileDir = cfg.profileDir ?? path.join(globalDir(), 'browser-profile')
           return runBrowser({ ...cfg, profileDir })
         }
+        const guard = await currentGuard()
+        const slot = `${exec?.agent?.session?.id ?? 'anon'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        if (guard.enabled && execGate.size >= guard.maxExec) {
+          return [
+            `[系统负载保护：暂不执行] ${guardLine(guard)}`,
+            `已有 ${execGate.size} 条命令在跑（上限 ${guard.maxExec}）；等当前命令结束，或只做只读的小步骤。`,
+          ].join('\n')
+        }
         const cwd = args.cwd ? path.resolve(String(args.cwd)) : ((await sessionRoot(ctx, exec)) ?? process.cwd())
         const session = exec?.agent?.session
         const sid = session?.id ?? session?.header?.id
-        // 有会话就是有状态的：上一次 cd 到哪、设了哪些环境变量，下一次继续带着走。
-        // 没有会话（一次性探针/测试）就退化成干净的一次性执行。
-        const key = args.persist === false || !sid ? undefined : String(sid)
-        if (args.persist === false && sid) resetShellState(String(sid))
-        const result = await runProgram({ shell: args.shell, code: args.code, cwd, timeoutMs: args.timeoutMs, key })
-        return formatExec(result)
+        // 跳出护栏：同一命令短时间反复执行、或连续失败，直接拒绝——这也是一种
+        // "卡死"（单次没挂但对话在原地打转）。命中时不占槽、不启动子进程。
+        const guardKey = sid ? String(sid) : 'anon'
+        const decision = loopGuard.check({ key: guardKey, shell: args.shell, code: args.code, cwd })
+        if (decision.blocked) return formatBlocked(decision, `[系统负载保护：暂不执行] ${guardLine(guard)}`)
+
+        execGate.tryAcquire(slot)
+        try {
+          // 壳状态 key 与跳出护栏记账 key 分开：persist:false 仍要记重复/连败，
+          // 只是不回放上次 cd/env。
+          const key = args.persist === false || !sid ? undefined : String(sid)
+          if (args.persist === false && sid) resetShellState(String(sid))
+          const result = await runProgram({ shell: args.shell, code: args.code, cwd, timeoutMs: args.timeoutMs, key })
+          loopGuard.record({ key: guardKey, shell: args.shell, code: args.code, cwd, result })
+          return formatExec(result)
+        } finally {
+          execGate.release(slot)
+        }
       },
     },
     {
@@ -3038,6 +3270,7 @@ async function refreshGlobalMemory() {
 }async function refreshMemory(root) {
   try {
     const config = await loadConfig(root)
+    configureGuard(config)
     subagentInjectEnabled = config.injectInSubagents === true
     dedupeReadsEnabled = config.dedupeReads !== false
     if (!config.enabled || config.injectEnabled === false) {
@@ -3062,6 +3295,25 @@ async function refreshGlobalMemory() {
   }
 }
 
+/** Linux 桌面能力探测（缓存 30 秒，避免每次刷新注入段都起 python）。 */
+let linuxProbeCache = { at: 0, value: null }
+async function detectLinuxDesktop({ fresh = false } = {}) {
+  if (process.platform !== 'linux') return null
+  const now = Date.now()
+  if (!fresh && linuxProbeCache.value && now - linuxProbeCache.at < 30000) return linuxProbeCache.value
+  let value = null
+  try {
+    const probe = await linuxDesktopProbe()
+    if (probe?.ok && probe.supported) {
+      value = { installed: true, probe, summary: linuxDesktopSummary(probe) }
+    }
+  } catch {
+    value = null
+  }
+  linuxProbeCache = { at: now, value }
+  return value
+}
+
 /** 桌面台账 → 注入段。装了插件给短规则，最近有桌面活动才展开成完整段。 */
 async function refreshComputer(root) {
   try {
@@ -3071,8 +3323,9 @@ async function refreshComputer(root) {
       return
     }
     const plugin = await detectComputerPlugin()
+    const linux = await detectLinuxDesktop()
     const ledger = await readDesktop(root, { budget: config.computerBudget })
-    computerCache.set(keyOf(root), computerCapabilitySection(plugin, ledger))
+    computerCache.set(keyOf(root), computerCapabilitySection(plugin, ledger, { linux }))
   } catch {
     computerCache.set(keyOf(root), '')
   }
@@ -3145,8 +3398,9 @@ async function promptProjection(root, config = {}) {
 async function computerProjection(root, config = {}) {
   const ledger = await readDesktop(root, { budget: config?.computerBudget })
   const plugin = await detectComputerPlugin()
+  const linux = await detectLinuxDesktop()
   const summary = desktopSummary(ledger)
-  return { ...summary, plugin, advice: desktopAdvice(summary, plugin), ledger: computerPath(root) }
+  return { ...summary, plugin, linux: linux ? { summary: linux.summary, capabilities: linux.probe?.capabilities ?? {}, input: linux.probe?.input ?? null, a11y: linux.probe?.a11y ?? null, screenshot: linux.probe?.screenshot ?? null } : null, advice: desktopAdvice(summary, plugin, { linux }), ledger: computerPath(root) }
 }
 
 /** Last loaded project's policy; projects rarely differ on this switch. */
@@ -3307,11 +3561,60 @@ const sectionBudget = (memoryText, config = {}, relay = null) => {
   return list
 }
 
+// ------------------------------------------------------------ 系统负载护栏
+// 缓存一次快照即可：state/注入/工具准入在同一轮里反复问，没必要每次都读 /proc。
+let guardSnapshot = null
+let guardConfigured = { ...DEFAULT_GUARD_CONFIG }
+const execGate = createSlotGate('exec', DEFAULT_GUARD_CONFIG.systemGuardMaxExec)
+const desktopGate = createSlotGate('desktop', DEFAULT_GUARD_CONFIG.systemGuardMaxDesktop)
+const loopGuard = createExecGuard(DEFAULT_GUARD_CONFIG)
+
+function configureGuard(config = {}) {
+  guardConfigured = { ...DEFAULT_GUARD_CONFIG }
+  for (const key of Object.keys(DEFAULT_GUARD_CONFIG)) {
+    if (config[key] !== undefined) guardConfigured[key] = config[key]
+  }
+  execGate.setLimit(guardConfigured.systemGuardMaxExec)
+  desktopGate.setLimit(guardConfigured.systemGuardMaxDesktop)
+  loopGuard.configure(guardConfigured)
+}
+
+/** 读一次（带 TTL）系统负载判定；所有失败 fail-open。 */
+async function currentGuard({ fresh = false } = {}) {
+  if (guardConfigured.systemGuard === false) {
+    return { level: 'none', enabled: false, reasons: [], maxExec: execGate.limit, maxDesktop: desktopGate.limit, deferAutonomous: false, sample: null }
+  }
+  const now = Date.now()
+  const ttl = Math.max(100, Number(guardConfigured.systemGuardSampleTtlMs) || DEFAULT_GUARD_CONFIG.systemGuardSampleTtlMs)
+  if (!fresh && guardSnapshot && now - guardSnapshot.at < ttl) return guardSnapshot.assessment
+  try {
+    const sample = await sampleSystem()
+    const assessment = assessSystem(sample, guardConfigured)
+    guardSnapshot = { at: now, assessment }
+    return assessment
+  } catch {
+    return { level: 'none', enabled: true, reasons: [], maxExec: execGate.limit, maxDesktop: desktopGate.limit, deferAutonomous: false, sample: null }
+  }
+}
+
+/** 同步拿最近一次判定（给不能 await 的 systemPrompt 回调用），顺便后台刷新。 */
+function guardCached() {
+  if (!guardSnapshot) {
+    void currentGuard()
+    return null
+  }
+  // 快照过期就后台刷一次，本轮先用旧值（fail-open，不能因采样阻塞装配）。
+  if (Date.now() - guardSnapshot.at > 10000) void currentGuard({ fresh: true })
+  return guardSnapshot.assessment
+}
+
 /**
  * Auto-continue bookkeeping. A task that is still open when a clean turn ends
  * gets one more turn, with a compact directive, until the round budget runs out.
  */
 const autoRounds = new Map() // sessionId -> { taskId, rounds }
+const lastUserBySession = new Map() // sessionId -> 上一轮真实用户指令（用于判新任务）
+const seenRealTurns = new Map() // sessionId -> 见过的真实用户轮次数（至少两轮才判新任务）
 const questionStreak = new Map() // sessionId -> 连续纯文字提问次数（动手/决策卡清零）
 // 计数去重：同一会话同一任务对「同一次跳过/强制」只记一次。
 // 否则 queued: 14 配 fired: 16，板子看起来像投递链路坏了。
@@ -3546,7 +3849,7 @@ export function continuationDirective(task, root, rounds, maxRounds, pressure) {
     '请继续推进，不要复述已经做完的内容：',
     '1. 先 `pdsh_project` 看当前状态，确认离目标还差什么；',
     '2. 有 ≥2 个互不依赖的分片就 `pdsh_fanout` 后并行派 `subagent`，主上下文只收 5 行结论；',
-    '3. 目标达成或无法推进时调 `pdsh_task_done` 收尾（蒸馏 + 提交 + 打 tag）；',
+    '3. 目标达成或无法推进时调 `pdsh_task_done {summary, nodes}` 收尾（蒸馏 + 提交 + 打 tag），不要反问要不要蒸馏；',
     '4. 卡住就说明卡点并停下，不要空转。',
     pressure && pressure.ratio > 0.8 ? '注意：上下文已超 80%，优先收尾或委派，不要再读大文件。' : '',
   ]
@@ -3563,7 +3866,7 @@ export function closeDirective({ task } = {}) {
   return [
     `[PowerDSH 收尾请求] 用户已确认任务 ${task?.id ?? ''} 可以收尾。`,
     `目标：${task?.goal || '（未填写）'}`,
-    '请立刻调用 `pdsh_task_done`：给出 summary 与 1-4 条中文记忆节点（标题/摘要/标签/正文），不要再继续扩展工作。',
+    '请立刻调用 `pdsh_task_done {summary, nodes}`：给出 summary 与 1-4 条中文记忆节点（标题/摘要/标签/正文），不要再继续扩展工作，也不要反问要不要蒸馏。',
   ].join('\n')
 }
 
@@ -4243,6 +4546,14 @@ async function reflectDistill({ agent, root, config, reflect, turnMarkdown, task
 async function scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality = null, decisionCard = false, questionPenalty: qPenalty = { penalty: 0, level: 0 } } = {}) {
   if (!sessionId) return
   const state = await loadState(root)
+  // 系统忙时暂停自动续推：续推是"机器空闲时自己找活干"，机器正卡的时候再排队
+  // 只会叠更多轮模型调用与工具进程。任务保持打开，负载回落后用户说一句"继续"即可。
+  const guard = await currentGuard()
+  if (guard.enabled && guard.deferAutonomous) {
+    autoDebug.skipped += 1
+    autoDebug.lastReason = `system-busy:${guard.level}`
+    return
+  }
   if (config.autoContinue === false) {
     autoDebug.skipped += 1
     autoDebug.lastReason = 'disabled'
@@ -4523,6 +4834,15 @@ export function isDialogueUserMessage(data) {
 }
 
 /** Plain text of one message: text blocks only (reasoning and tool blocks are noise here). */
+/** 从本轮流水里取真实用户指令（跳过「用户（自动续推）」）。 */
+export function realUserText(markdown) {
+  const text = String(markdown ?? '')
+  const header = text.match(/^###[^\n]*$/m)?.[0]
+  const body = header ? text.slice(text.indexOf(header) + header.length) : text
+  const match = body.match(/^\*\*用户\*\*：\s*\n([\s\S]*?)(?=\n\*\*(?:助手|用户)|\n工具：|$)/m)
+  return (match?.[1] ?? '').trim()
+}
+
 export function messageText(message) {
   const blocks = Array.isArray(message?.content) ? message.content : []
   const parts = []
@@ -4705,6 +5025,42 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
     const lastAssistant = recorded?.lastAssistant
     const askedUser = detectQuestion(lastAssistant)
+    // 新任务自动开始：真实用户指令（非自动续推）且当前没有活动任务时，
+    // 直接用这条指令当 goal 开一个任务并切进 worktree，然后照常续推让它进行下去。
+    // 与旧语义的区别：不需要手动 pdsh_task_start，也不需要用户喊"继续"。
+    try {
+      const realUser = realUserText(recorded?.markdown)
+      const previousUser = lastUserBySession.get(sessionId) ?? ''
+      const seenTurns = (seenRealTurns.get(sessionId) ?? 0) + (realUser ? 1 : 0)
+      seenRealTurns.set(sessionId, seenTurns)
+      const state = await loadState(root)
+      if (
+        config.autoTaskOnContinue !== false &&
+        !state.activeTask &&
+        realUser &&
+        seenTurns >= 2 &&
+        !payload?.reason?.kind?.match(/cancelled|aborted/i)
+      ) {
+        // 有上一轮真实指令时要求换话题，避免把同一件事的追问误判成新任务。
+        const fresh = !previousUser || isNewTopic(realUser, previousUser)
+        if (fresh) {
+          const started = await startTask(root, { goal: realUser, worktree: true })
+          if (started.ok) {
+            try {
+              await ctx.workingDirectory.set(agent, started.task.worktree)
+            } catch {
+              /* worktree created; directory switch is best-effort */
+            }
+            autoDebug.scheduled += 1
+            autoDebug.lastReason = 'auto-task-started'
+          }
+        }
+      }
+      if (realUser) lastUserBySession.set(sessionId, realUser)
+    } catch (error) {
+      autoDebug.errors += 1
+      autoDebug.lastError = `auto-task: ${error?.message ?? error}`
+    }
     // 决策卡（ask_user_question / computer_ask）是「必须用户拍板」：以这一轮
     // 真正调用过的工具为准，而不是靠结尾文案猜。卡片可能不带问号，光看文字会
     // 把它当普通轮次继续排续推——这里把「用了提问工具」单独记下来。
@@ -5134,8 +5490,7 @@ export function wire(ctx, config = {}) {
   ctx.logger?.info?.('[powerdsh] wiring')
   hooksRefresh = refreshForRoot
   void refreshSessionPrefs()
-  // 可选服务：宿主接了搜索 provider 才拿得到，拿不到就让求解走兜底 HTTP。
-  bindWebService(ctx)
+  // 求解走插件自带原生 HTTP 搜索，不依赖 ctx.web（后者绑 DeepSeek base URL，欠费会 402）。
 
   // HTTP face for the browser side.
   ctx.inject(['webServer'], (child) => {
@@ -5336,6 +5691,25 @@ export function wire(ctx, config = {}) {
   if (config?.research !== false) {
     ctx.inject(['systemPrompt'], (child) => {
       child.effect(() => child.systemPrompt.section({ name: 'powerdsh:learning', order: 17, text: LEARNING_POLICY }))
+    })
+  }
+
+  // 系统负载护栏：机器忙/过载时才注入一句，空闲时是空字符串（零 token）。
+  if (config?.systemGuard !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:system-guard',
+          order: 12,
+          text: () => {
+            try {
+              return guardPromptSection(guardCached())
+            } catch {
+              return ''
+            }
+          },
+        }),
+      )
     })
   }
 

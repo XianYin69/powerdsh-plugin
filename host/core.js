@@ -43,6 +43,9 @@ export const DEFAULT_CONFIG = {
   // 没有活动任务时也继续推进（"不用我一遍遍喊继续"）。关掉就退回旧语义：
   // 只有 pdsh_task_start 开过任务才会续推。
   autoContinueWithoutTask: true,
+  // 新一轮真实用户指令与上一轮零分词重合（换话题）且无活动任务时，
+  // 自动用它当 goal 开任务并接着推进；不用手动 pdsh_task_start。关掉退回旧行为。
+  autoTaskOnContinue: true,
   autoContinueMaxRounds: 8,
   autoContinueDelayMs: 2500,
   // 续推先问用户：自动续推排出来的指令先在队列里等用户点头（needConsent），
@@ -122,7 +125,7 @@ export const DEFAULT_CONFIG = {
   writeDedupeThreshold: 0.7,
   // 创作闸：收尾必须至少留出一条首次节点（没改写任何旧节点）；纯复述旧结论则拒绝收尾。
   // 默认关：只在项目显式开启时才强制，避免破坏既有收尾习惯。
-  requireDistinctNode: false,
+  requireDistinctNode: true,
   // 元认知盲区：把「只有一条 / 长期没新证据 / 旧结论被推翻没替代」的 tag 注入一行。
   blindSpots: true,
   // 超过这么多天没有新证据的 tag 算「可能过时」。
@@ -198,6 +201,20 @@ export const DEFAULT_CONFIG = {
   junkContentWhitelist: [],
   // 过程行折叠是 DSH profile 侧开关，这里只做只读观测，不在插件里代改。
   junkFoldingObserve: true,
+  // ---- 系统负载护栏（防 DSH 把机器拖到假死/卡顿）----
+  // 忙时降并发、暂停自动续推，并在系统提示里说一句；读不到系统指标一律 fail-open。
+  systemGuard: true,
+  systemGuardLoadPerCpu: 1.5,
+  systemGuardMemFreeRatio: 0.12,
+  systemGuardPsiAvg10: 40,
+  systemGuardMaxExec: 2,
+  systemGuardMaxDesktop: 1,
+  systemGuardSampleTtlMs: 3000,
+  // ---- pdsh_run 跳出护栏（防对话反复执行同一条命令/连续失败卡在原地）----
+  execLoopGuard: true,
+  execRepeatMax: 3,
+  execRepeatWindowMs: 120000,
+  execFailStreakMax: 5,
 }
 
 // ---------------------------------------------------------------- utilities

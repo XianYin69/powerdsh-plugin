@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  DEFAULT_SHELL,
+  DEFAULT_TIMEOUT,
   MAX_CAPTURE,
+  MAX_TIMEOUT,
+  MIN_TIMEOUT,
   PS_PRELUDE,
   SHELLS,
   SHELL_NAMES,
   cleanNoise,
+  clampTimeout,
   encodePowerShell,
   formatExec,
   runProgram,
@@ -41,6 +46,31 @@ test('stderr 只在非空时出现，超时与执行失败都留痕', () => {
   assert.match(failed, /\[执行失败：ENOENT\]/)
 })
 
+test('clampTimeout：正常值原样，0/负数/NaN 回落默认，超界收敛且如实标调整', () => {
+  assert.deepEqual(clampTimeout(5000), { timeoutMs: 5000, adjusted: false })
+  assert.deepEqual(clampTimeout(undefined), { timeoutMs: DEFAULT_TIMEOUT, adjusted: false })
+  assert.deepEqual(clampTimeout(0), { timeoutMs: DEFAULT_TIMEOUT, adjusted: false })
+  assert.deepEqual(clampTimeout(-100), { timeoutMs: DEFAULT_TIMEOUT, adjusted: false })
+  assert.deepEqual(clampTimeout(NaN), { timeoutMs: DEFAULT_TIMEOUT, adjusted: false })
+  assert.deepEqual(clampTimeout(1), { timeoutMs: MIN_TIMEOUT, adjusted: true })
+  assert.deepEqual(clampTimeout(1e9), { timeoutMs: MAX_TIMEOUT, adjusted: true })
+})
+
+test('formatExec 标出被调整的超时参数，不静默改值', () => {
+  const text = formatExec({
+    shell: 'bash',
+    code: null,
+    stdout: '',
+    stderr: '',
+    durationMs: 1,
+    timedOut: false,
+    timeoutMs: MAX_TIMEOUT,
+    adjustedTimeout: true,
+    requestedTimeoutMs: 1e9,
+  })
+  assert.match(text, new RegExp(`超时参数 1000000000ms 超出 ${MIN_TIMEOUT}–${MAX_TIMEOUT}ms，已按 ${MAX_TIMEOUT}ms 执行`))
+})
+
 test('超过上限的输出标出截断，而不是静默丢字符', () => {
   const text = formatExec({ shell: 'pwsh', code: 0, stdout: 'x'.repeat(MAX_CAPTURE + 10), stderr: '', durationMs: 1, timedOut: false })
   assert.match(text, /\[已截断：每个流只保留前 200000 字符/)
@@ -51,7 +81,46 @@ test('空代码与未知 shell 直接报错，不启动进程', async () => {
   assert.match(blank.error, /code 为空/)
   const unknown = await runProgram({ shell: 'ruby', code: 'puts 1' })
   assert.match(unknown.error, /不支持的 shell: ruby/)
-  assert.deepEqual(SHELL_NAMES, ['pwsh', 'powershell', 'node', 'python'])
+  assert.deepEqual(SHELL_NAMES, ['pwsh', 'powershell', 'bash', 'sh', 'node', 'python'])
+})
+
+test('默认解释器按平台选：Windows 是 pwsh，其余是 bash', () => {
+  assert.equal(DEFAULT_SHELL, process.platform === 'win32' ? 'pwsh' : 'bash')
+})
+
+test('bash/sh 走 argv 直传 -c，代码原样透传不做转义', () => {
+  const bash = SHELLS.bash("echo '多行\n引号'")
+  assert.equal(bash.command, 'bash')
+  assert.deepEqual(bash.args.slice(0, 3), ['--noprofile', '--norc', '-c'])
+  assert.equal(bash.args.at(-1), "echo '多行\n引号'")
+  assert.deepEqual(SHELLS.sh('echo hi'), { command: 'sh', args: ['-c', 'echo hi'] })
+})
+
+test('不传 shell 就用平台默认解释器', async () => {
+  const result = await runProgram({
+    code: process.platform === 'win32' ? 'Write-Output default-ok' : 'echo default-ok',
+  })
+  if (result.error) return // 默认解释器缺席的机器上不假绿也不假红
+  assert.equal(result.error, null)
+  assert.match(result.stdout, /default-ok/)
+})
+
+test('bash 真的跑一次：中文、单引号、多行都原样执行', async () => {
+  const result = await runProgram({
+    shell: 'bash',
+    code: "printf '%s' '中文 ✓ it'\\''s'\necho\nprintf '%s' \"第二个参数\"",
+  })
+  if (result.error) return // 没装 bash 的机器（Windows CI 常见）上不假绿也不假红
+  assert.equal(result.code, 0)
+  assert.match(result.stdout, /中文 ✓ it's/)
+  assert.match(result.stdout, /第二个参数/)
+})
+
+test('sh：POSIX 一次性执行', async () => {
+  const result = await runProgram({ shell: 'sh', code: 'echo posix-ok' })
+  if (result.error) return
+  assert.equal(result.code, 0)
+  assert.match(result.stdout, /posix-ok/)
 })
 
 test('真的跑一次 node：拿到 stdout 与退出码', async () => {

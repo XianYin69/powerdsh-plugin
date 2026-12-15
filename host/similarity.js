@@ -27,3 +27,13 @@ export function jaccard(left, right) {
   for (const token of a) if (b.has(token)) hit += 1
   return hit / (a.size + b.size - hit)
 }
+
+/**
+ * 新任务判定：本轮用户指令与上一轮用户指令零分词重合即视为换话题。
+ * 纯确定性、零模型调用；自动续推的轮次不算新任务（那是同一件事的继续）。
+ */
+export function isNewTopic(currentUser, previousUser) {
+  const a = titleTokens(currentUser)
+  const b = titleTokens(previousUser)
+  return a.length > 0 && b.length > 0 && jaccard(a, b) === 0
+}

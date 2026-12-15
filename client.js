@@ -711,6 +711,15 @@ window.__ModuleLoader__.load({
       'settings.qualityPlaceholder': '例如 npm test',
       'settings.qualityHint': '每轮结束时跑这条命令：红了就是"没办完"，带着失败输出强制续推；留空 = 关（默认关）。',
       'settings.qualityTaskOnly': '只在有任务时自检',
+      'settings.groupGuard': '系统负载保护（防假死/卡顿）',
+      'settings.guard': '开启系统负载护栏',
+      'settings.guardHint': '机器忙时暂停自动续推、限制并发命令与桌面操作，并在系统提示里提醒一次只做一件事；读不到系统指标时自动放行，不影响功能。',
+      'settings.guardNow': '当前负载',
+      'settings.guardLoad': '每核负载阈值',
+      'settings.guardMem': '可用内存低于',
+      'settings.guardMaxExec': '并发命令上限',
+      'settings.guardMaxDesktop': '并发桌面操作上限',
+      'settings.guardHint2': '超过阈值判"忙"，约两倍判"过载"并直接拒绝新命令；阈值只在空闲/忙两档间调节槽位。',
       'settings.costTitle': '峰谷省流（本地计量，不联网）',
       'settings.costNow': '当前档位',
       'settings.costPeak': '高峰 ×2',
@@ -995,6 +1004,15 @@ window.__ModuleLoader__.load({
       'settings.qualityPlaceholder': 'e.g. npm test',
       'settings.qualityHint': 'Run at every turn end: red means "not done" and forces a continuation carrying the failure output; empty = off (default off).',
       'settings.qualityTaskOnly': 'Only check inside a task',
+      'settings.groupGuard': 'System load guard (anti-freeze / anti-lag)',
+      'settings.guard': 'Enable system load guard',
+      'settings.guardHint': 'When the machine is busy, pause auto-continue and cap concurrent commands and desktop actions, and remind the model to do one thing at a time; fails open when metrics are unavailable.',
+      'settings.guardNow': 'Current load',
+      'settings.guardLoad': 'Load-per-core threshold',
+      'settings.guardMem': 'Free memory below',
+      'settings.guardMaxExec': 'Max concurrent commands',
+      'settings.guardMaxDesktop': 'Max concurrent desktop actions',
+      'settings.guardHint2': 'At the threshold the system counts as busy; roughly double means overloaded and new commands are refused. Thresholds only adjust slots between idle/busy.',
       'settings.costTitle': 'Peak/valley savings (local metering, offline)',
       'settings.costNow': 'Current tier',
       'settings.costPeak': 'Peak ×2',
@@ -1183,14 +1201,32 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------------- api
+    // 面板里同时挂着设置页、底栏和续推投递器，三处都在轮询 state。相同请求在
+    // 飞行中就复用同一个 promise：既省掉重复的状态计算（每次要跑 6 个 git 子进程
+    // 加若干文件读），也省掉 renderer 的 JSON 解析与重渲染——这是"开着面板就卡"
+    // 的主要来源之一。写操作（apiPost）不合并，避免错过确认/投递的时序。
+    var inflightGets = Object.create(null)
     function apiGet(action, params) {
       var qs = new URLSearchParams({ action: action })
       Object.keys(params || {}).forEach(function (key) {
         if (params[key] !== undefined && params[key] !== null) qs.set(key, String(params[key]))
       })
-      return fetch('/pdsh/api?' + qs.toString(), { headers: { accept: 'application/json' } }).then(function (res) {
+      var url = '/pdsh/api?' + qs.toString()
+      if (inflightGets[url]) return inflightGets[url]
+      var pending = fetch(url, { headers: { accept: 'application/json' } }).then(function (res) {
         return res.json()
       })
+      inflightGets[url] = pending
+      var clear = function () {
+        if (inflightGets[url] === pending) delete inflightGets[url]
+      }
+      pending.then(clear, clear)
+      return pending
+    }
+    // 页面不可见时轮询没有意义：后台 tab 里每 2 秒跑一次完整 state 是纯浪费。
+    function pollInterval(visibleMs, hiddenMs) {
+      if (typeof document === 'undefined' || !document.visibilityState || document.visibilityState === 'visible') return visibleMs
+      return hiddenMs
     }
     function apiPost(action, body) {
       var qs = new URLSearchParams({ action: action })
@@ -1672,8 +1708,8 @@ window.__ModuleLoader__.load({
           )
           React.useEffect(function () {
             load()
-            // 轮询只是兜底：用户点完会走共享通知，立刻刷新。
-            var timer = setInterval(load, 2000)
+            // 轮询只是兜底：用户点完会走共享通知，立刻刷新。页面隐藏时降到 15 秒。
+            var timer = setInterval(load, pollInterval(2000, 15000))
             return function () {
               clearInterval(timer)
             }
@@ -2464,7 +2500,7 @@ window.__ModuleLoader__.load({
           }, [sessionId])
           React.useEffect(function () {
             load()
-            var timer = setInterval(load, 15000)
+            var timer = setInterval(load, pollInterval(15000, 60000))
             return function () {
               clearInterval(timer)
             }
@@ -2785,7 +2821,7 @@ window.__ModuleLoader__.load({
                 })
                 .catch(release)
             }
-            var timer = setInterval(check, 3000)
+            var timer = setInterval(check, pollInterval(3000, 15000))
             // 同意框和投递器在同一个模块里：用户答完立刻再查一次，不用等 3 秒。
             var unwatch = watchContinueChanged(check)
             check()
@@ -3196,6 +3232,27 @@ window.__ModuleLoader__.load({
                   row(t('settings.qualityTaskOnly'), toggle(config.qualityOnlyWhenTask !== false, function (value) {
                     saveConfig({ qualityOnlyWhenTask: value })
                   }), t('settings.qualityTaskOnlyHint')),
+                  foldMark(t('settings.groupGuard'), null, false),
+                  row(t('settings.guard'), toggle(config.systemGuard !== false, function (value) {
+                    saveConfig({ systemGuard: value })
+                  }), t('settings.guardHint')),
+                  row(t('settings.guardNow'), h('span', { style: { fontSize: 11, color: C.sub } }, (data && data.guard && data.guard.line) || '—')),
+                  row(t('settings.guardLoad'), input(String(config.systemGuardLoadPerCpu ?? 1.5), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed > 0) saveConfig({ systemGuardLoadPerCpu: parsed })
+                  }, { width: 80 })),
+                  row(t('settings.guardMem'), input(String(config.systemGuardMemFreeRatio ?? 0.12), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed > 0 && parsed < 1) saveConfig({ systemGuardMemFreeRatio: parsed })
+                  }, { width: 80 })),
+                  row(t('settings.guardMaxExec'), input(String(config.systemGuardMaxExec ?? 2), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ systemGuardMaxExec: Math.floor(parsed) })
+                  }, { width: 80 })),
+                  row(t('settings.guardMaxDesktop'), input(String(config.systemGuardMaxDesktop ?? 1), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ systemGuardMaxDesktop: Math.floor(parsed) })
+                  }, { width: 80 }), t('settings.guardHint2')),
                   foldMark(t('settings.groupRules'), null, false),
                   row(t('settings.rulesTokens'), input(String(config.rulesTokens || 900), function (value) {
                     var parsed = Number(value)

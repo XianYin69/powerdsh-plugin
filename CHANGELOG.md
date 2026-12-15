@@ -1,18 +1,20 @@
 # 更新日志
 
-## 未发布
-
-### 变更
-
-- **`pdsh_run` 的超时上限从 10 分钟收紧到 2 分钟**（`MAX_TIMEOUT` 600000 → 120000）：超时参数只能往下调（最短 500ms），传更大的值按 120000 执行并在结果里标注。要跑更久的活得自己丢后台或重定向到文件，不再允许一次工具调用静默挂住对话。注入提示与工具描述同步改为「500–120000」。
-
-### 修复
-
-- **`pdsh_hot_reload` 写错了地方，打开了也不生效**：它一直把目录写进 profile `package.json` 的 `dsh.hmr.root`，而本机 DSH（0.2.2-rc.5）**没有任何代码读那个键**——HMR 只认 `cordis.patch.yml` 里 `hmr` 条目的 `config.root`（base 组合包默认 `root: []`，源码监听是关的）。于是每次改完 `host/` 都表现成「必须重启」，包括刚收紧的 `pdsh_run` 超时上限。现在 `setHmr` 写 patch 里的 `hmr` 条目（同时把 `disabled` 改回 `false`——写了 root 但条目被禁用等于没开），并在 enable 时清掉 `package.json` 里那个不生效的旧键；`hmrStatus` 的 `legacyRoots` 会把这种「看着开了其实没开」的状态如实报出来。新增 8 条测试覆盖内联/块数组写法、`disabled: true`、幂等、追加不破坏其它条目。
-
 ## v0.4.0 — 2026-12-15（npm 首发）
 
 以下此前标记「未发布」的内容随 0.4.0 一并发布到 npm registry（`npm i powerdsh`）。
+
+### pdsh_run 超时上限收紧
+
+#### 变更
+
+- **`pdsh_run` 的超时上限从 10 分钟收紧到 2 分钟**（`MAX_TIMEOUT` 600000 → 120000）：超时参数只能往下调（最短 500ms），传更大的值按 120000 执行并在结果里标注。要跑更久的活得自己丢后台或重定向到文件，不再允许一次工具调用静默挂住对话。注入提示与工具描述同步改为「500–120000」。
+
+### 热刷新写到正确位置
+
+#### 修复
+
+- **`pdsh_hot_reload` 写错了地方，打开了也不生效**：它一直把目录写进 profile `package.json` 的 `dsh.hmr.root`，而本机 DSH（0.2.2-rc.5）**没有任何代码读那个键**——HMR 只认 `cordis.patch.yml` 里 `hmr` 条目的 `config.root`（base 组合包默认 `root: []`，源码监听是关的）。于是每次改完 `host/` 都表现成「必须重启」，包括刚收紧的 `pdsh_run` 超时上限。现在 `setHmr` 写 patch 里的 `hmr` 条目（同时把 `disabled` 改回 `false`——写了 root 但条目被禁用等于没开），并在 enable 时清掉 `package.json` 里那个不生效的旧键；`hmrStatus` 的 `legacyRoots` 会把这种「看着开了其实没开」的状态如实报出来。新增 8 条测试覆盖内联/块数组写法、`disabled: true`、幂等、追加不破坏其它条目。
 
 ### 防止 DSH 把系统拖到假死/卡顿
 

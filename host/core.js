@@ -202,13 +202,17 @@ export const DEFAULT_CONFIG = {
   // 过程行折叠是 DSH profile 侧开关，这里只做只读观测，不在插件里代改。
   junkFoldingObserve: true,
   // ---- 系统负载护栏（防 DSH 把机器拖到假死/卡顿）----
-  // 忙时降并发、暂停自动续推，并在系统提示里说一句；读不到系统指标一律 fail-open。
+  // 内存主导：只有可用内存能把状态推到 soft/hard，负载与 IO PSI 是加重项
+  // （只在内存也吃紧时参与）——这台机器 IO PSI 长期 50~70%，旧规则会永久误拦。
+  // 并发按工作区配额 + 跨工作区总上限，一个工作区的长命令不再饿死其它工作区。
   systemGuard: true,
   systemGuardLoadPerCpu: 1.5,
   systemGuardMemFreeRatio: 0.12,
   systemGuardPsiAvg10: 40,
   systemGuardMaxExec: 2,
   systemGuardMaxDesktop: 1,
+  systemGuardMaxExecGlobal: 6,
+  systemGuardMaxDesktopGlobal: 3,
   systemGuardSampleTtlMs: 3000,
   // ---- pdsh_run 跳出护栏（防对话反复执行同一条命令/连续失败卡在原地）----
   execLoopGuard: true,

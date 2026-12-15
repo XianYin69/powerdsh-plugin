@@ -124,7 +124,7 @@ import { slicePrompt } from './slices.js'
 import {
   DEFAULT_GUARD_CONFIG,
   assessSystem,
-  createSlotGate,
+  createWorkspaceGate,
   guardLine,
   guardPromptSection,
   sampleSystem,
@@ -2862,11 +2862,20 @@ export function createTools(ctx) {
         let deskSlot = null
         if (guardedAction) {
           const g = await currentGuard()
-          if (g.enabled && desktopGate.size >= g.maxDesktop) {
-            return reply({ ok: false, action, overloaded: true, error: `[系统负载保护] ${guardLine(g)}；已有 ${desktopGate.size} 个桌面操作在跑（上限 ${g.maxDesktop}），请等它结束再试。` })
-          }
           deskSlot = `${exec?.agent?.session?.id ?? 'anon'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-          desktopGate.tryAcquire(deskSlot)
+          const ticket = g.enabled ? desktopGate.tryAcquire(deskSlot, root ?? 'default') : { ok: true }
+          if (!ticket.ok) {
+            deskSlot = null
+            const who = desktopGate.snapshot().workspaces ?? {}
+            return reply({
+              ok: false,
+              action,
+              overloaded: true,
+              error: ticket.reason === 'workspace'
+                ? `[系统负载保护] ${guardLine(g)}；本工作区已有 ${who[root] ?? 0} 个桌面操作在跑（上限 ${desktopGate.perWorkspace}），请等它结束再试。`
+                : `[系统负载保护] ${guardLine(g)}；全局桌面操作已满（${desktopGate.size}/${ticket.limit}），等别的任务收掉一条再试。`,
+            })
+          }
         }
 
         try {
@@ -3164,13 +3173,6 @@ export function createTools(ctx) {
           return runBrowser({ ...cfg, profileDir })
         }
         const guard = await currentGuard()
-        const slot = `${exec?.agent?.session?.id ?? 'anon'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-        if (guard.enabled && execGate.size >= guard.maxExec) {
-          return [
-            `[系统负载保护：暂不执行] ${guardLine(guard)}`,
-            `已有 ${execGate.size} 条命令在跑（上限 ${guard.maxExec}）；等当前命令结束，或只做只读的小步骤。`,
-          ].join('\n')
-        }
         const cwd = args.cwd ? path.resolve(String(args.cwd)) : ((await sessionRoot(ctx, exec)) ?? process.cwd())
         const session = exec?.agent?.session
         const sid = session?.id ?? session?.header?.id
@@ -3180,7 +3182,22 @@ export function createTools(ctx) {
         const decision = loopGuard.check({ key: guardKey, shell: args.shell, code: args.code, cwd })
         if (decision.blocked) return formatBlocked(decision, `[系统负载保护：暂不执行] ${guardLine(guard)}`)
 
-        execGate.tryAcquire(slot)
+        // 并发槽按「工作区」记：本工作区占满只说本工作区；别的工作区占满时说清是谁，
+        // 并且不再让所有人共用一个 1 格的总闸（那会让一个工作区的长命令饿死其它工作区）。
+        const slot = `${guardKey}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        const workspace = cwd
+        const ticket = guard.enabled ? execGate.tryAcquire(slot, workspace) : { ok: true }
+        if (!ticket.ok) {
+          const limit = ticket.reason === 'workspace' ? execGate.perWorkspace : ticket.limit
+          const holders = execGate.snapshot()
+          const mine = holders.workspaces?.[workspace] ?? 0
+          return [
+            `[系统负载保护：暂不执行] ${guardLine(guard)}`,
+            ticket.reason === 'workspace'
+              ? `本工作区已有 ${mine} 条命令在跑（上限 ${limit}）；等它结束，或只做只读的小步骤。`
+              : `全局并发已满（${holders.active}/${limit}，跨 ${Object.keys(holders.workspaces ?? {}).length} 个工作区）；等别的任务收掉一条再试。`,
+          ].join('\n')
+        }
         try {
           // 壳状态 key 与跳出护栏记账 key 分开：persist:false 仍要记重复/连败，
           // 只是不回放上次 cd/env。
@@ -3190,7 +3207,7 @@ export function createTools(ctx) {
           loopGuard.record({ key: guardKey, shell: args.shell, code: args.code, cwd, result })
           return formatExec(result)
         } finally {
-          execGate.release(slot)
+          if (guard.enabled) execGate.release(slot)
         }
       },
     },
@@ -3565,8 +3582,8 @@ const sectionBudget = (memoryText, config = {}, relay = null) => {
 // 缓存一次快照即可：state/注入/工具准入在同一轮里反复问，没必要每次都读 /proc。
 let guardSnapshot = null
 let guardConfigured = { ...DEFAULT_GUARD_CONFIG }
-const execGate = createSlotGate('exec', DEFAULT_GUARD_CONFIG.systemGuardMaxExec)
-const desktopGate = createSlotGate('desktop', DEFAULT_GUARD_CONFIG.systemGuardMaxDesktop)
+const execGate = createWorkspaceGate('exec', { perWorkspace: DEFAULT_GUARD_CONFIG.systemGuardMaxExec, globalMax: DEFAULT_GUARD_CONFIG.systemGuardMaxExecGlobal })
+const desktopGate = createWorkspaceGate('desktop', { perWorkspace: DEFAULT_GUARD_CONFIG.systemGuardMaxDesktop, globalMax: DEFAULT_GUARD_CONFIG.systemGuardMaxDesktopGlobal })
 const loopGuard = createExecGuard(DEFAULT_GUARD_CONFIG)
 
 function configureGuard(config = {}) {
@@ -3574,8 +3591,8 @@ function configureGuard(config = {}) {
   for (const key of Object.keys(DEFAULT_GUARD_CONFIG)) {
     if (config[key] !== undefined) guardConfigured[key] = config[key]
   }
-  execGate.setLimit(guardConfigured.systemGuardMaxExec)
-  desktopGate.setLimit(guardConfigured.systemGuardMaxDesktop)
+  execGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxExec, globalMax: guardConfigured.systemGuardMaxExecGlobal })
+  desktopGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxDesktop, globalMax: guardConfigured.systemGuardMaxDesktopGlobal })
   loopGuard.configure(guardConfigured)
 }
 

@@ -5,6 +5,7 @@ import {
   DEFAULT_GUARD_CONFIG,
   assessSystem,
   createSlotGate,
+  createWorkspaceGate,
   guardLine,
   guardPromptSection,
   parseLoadAvg,
@@ -44,19 +45,37 @@ test('空闲系统判 none：不注入、不降槽', () => {
   assert.equal(guardPromptSection(a), '')
 })
 
-test('轻微超线判 soft：降并发、暂停续推、注入一句', () => {
-  const a = assessSystem({ ...idle, perCpu: 1.6, memRatio: 0.1 }, DEFAULT_GUARD_CONFIG)
+test('内存主导：负载/IO 再高、内存充裕时也不限流', () => {
+  // 这台机器 IO PSI 长期 50~70%：旧规则会永久 soft 并误拦正常干活。
+  const busyIo = assessSystem({ ...idle, perCpu: 3.1, psiIo: 90, psiCpu: 80 }, DEFAULT_GUARD_CONFIG)
+  assert.equal(busyIo.level, 'none')
+  assert.equal(busyIo.deferAutonomous, false)
+  assert.equal(busyIo.maxExec, 2)
+  assert.equal(guardPromptSection(busyIo), '')
+})
+
+test('内存偏低判 soft：降并发、暂停续推、注入一句', () => {
+  const a = assessSystem({ ...idle, memRatio: 0.1 }, DEFAULT_GUARD_CONFIG)
   assert.equal(a.level, 'soft')
-  assert.equal(a.maxExec, 1)
   assert.equal(a.maxDesktop, 1)
   assert.equal(a.deferAutonomous, true)
-  assert.match(a.reasons.join(','), /负载/)
   assert.match(a.reasons.join(','), /可用内存/)
   assert.match(guardPromptSection(a), /系统负载保护/)
+  assert.match(guardPromptSection(a), /可用内存/)
+})
+
+test('内存吃紧 + 其它压力同时超线才判 hard', () => {
+  const memOnly = assessSystem({ ...idle, memRatio: 0.05 }, DEFAULT_GUARD_CONFIG)
+  assert.equal(memOnly.level, 'hard', '内存低于阈值一半就是 hard')
+  // 内存吃紧且负载/IO 也高：hard，并把加重项列进原因
+  const mixed = assessSystem({ ...idle, memRatio: 0.1, perCpu: 3.1, psiIo: 90 }, DEFAULT_GUARD_CONFIG)
+  assert.equal(mixed.level, 'soft')
+  assert.match(mixed.reasons.join(','), /负载/)
+  assert.match(mixed.reasons.join(','), /IO 阻塞/)
 })
 
 test('约两倍阈值判 hard：不接新命令（maxExec=0）', () => {
-  const a = assessSystem({ ...idle, perCpu: 3.1, psiIo: 90 }, DEFAULT_GUARD_CONFIG)
+  const a = assessSystem({ ...idle, memRatio: 0.05 }, DEFAULT_GUARD_CONFIG)
   assert.equal(a.level, 'hard')
   assert.equal(a.maxExec, 0)
   assert.equal(a.maxDesktop, 0)
@@ -70,11 +89,15 @@ test('护栏关掉一律 none', () => {
   assert.equal(guardPromptSection(a), '')
 })
 
-test('读不到指标的项作废，剩余项照判（fail-open）', () => {
-  const a = assessSystem({ ...idle, perCpu: null, memRatio: null, psiCpu: null, psiMem: null, psiIo: null }, DEFAULT_GUARD_CONFIG)
-  assert.equal(a.level, 'none')
-  const b = assessSystem({ ...idle, perCpu: null, memRatio: 0.05 }, DEFAULT_GUARD_CONFIG)
-  assert.equal(b.level, 'hard')
+test('读不到内存时退回综合判定（fail-open 但不失效）', () => {
+  const allNull = assessSystem({ ...idle, perCpu: null, memRatio: null, psiCpu: null, psiMem: null, psiIo: null }, DEFAULT_GUARD_CONFIG)
+  assert.equal(allNull.level, 'none')
+  // 内存读不到 + 负载爆表：仍要能限流，否则护栏彻底失效
+  const loadOnly = assessSystem({ ...idle, memRatio: null, perCpu: 3.1 }, DEFAULT_GUARD_CONFIG)
+  assert.equal(loadOnly.level, 'hard')
+  // 内存读得到且充裕时，负载不单独触发
+  const memOk = assessSystem({ ...idle, memRatio: 0.7, perCpu: 3.1 }, DEFAULT_GUARD_CONFIG)
+  assert.equal(memOk.level, 'none')
 })
 
 test('sampleSystem 注入依赖可用，不必读真机', async () => {
@@ -97,6 +120,61 @@ test('sampleSystem 注入依赖可用，不必读真机', async () => {
   assert.equal(a.level, 'soft')
 })
 
+test('createWorkspaceGate：一个工作区占满不吃掉别的工作区的配额', () => {
+  const gate = createWorkspaceGate('exec', { perWorkspace: 1, globalMax: 6 })
+  // A 工作区占满自己的 1 个配额
+  assert.equal(gate.tryAcquire('a1', '/ws/a').ok, true)
+  assert.deepEqual(gate.tryAcquire('a2', '/ws/a'), { ok: false, reason: 'workspace', limit: 1 })
+  // B 工作区不受影响——旧全局单槽在这里会把所有人堵死
+  assert.equal(gate.tryAcquire('b1', '/ws/b').ok, true)
+  assert.equal(gate.tryAcquire('c1', '/ws/c').ok, true)
+  assert.equal(gate.size, 3)
+  assert.deepEqual(gate.snapshot().workspaces, { '/ws/a': 1, '/ws/b': 1, '/ws/c': 1 })
+  gate.release('a1')
+  assert.equal(gate.tryAcquire('a2', '/ws/a').ok, true)
+})
+
+test('createWorkspaceGate：总上限封顶，防止工作区一多就把机器叠爆', () => {
+  const gate = createWorkspaceGate('exec', { perWorkspace: 2, globalMax: 3 })
+  assert.equal(gate.tryAcquire('a1', '/ws/a').ok, true)
+  assert.equal(gate.tryAcquire('b1', '/ws/b').ok, true)
+  assert.equal(gate.tryAcquire('c1', '/ws/c').ok, true)
+  // 第 4 条：各工作区自己都没满，但总上限 3 已到
+  const denied = gate.tryAcquire('d1', '/ws/d')
+  assert.equal(denied.ok, false)
+  assert.equal(denied.reason, 'global')
+  assert.equal(denied.limit, 3)
+})
+
+test('createWorkspaceGate：setLimit 调整配额与总上限', () => {
+  const gate = createWorkspaceGate('exec', { perWorkspace: 1, globalMax: 2 })
+  gate.setLimit({ perWorkspace: 3, globalMax: 10 })
+  assert.equal(gate.perWorkspace, 3)
+  assert.equal(gate.globalMax, 10)
+  assert.equal(gate.tryAcquire('a1', '/ws/a').ok, true)
+  assert.equal(gate.tryAcquire('a2', '/ws/a').ok, true)
+  assert.equal(gate.tryAcquire('a3', '/ws/a').ok, true)
+  assert.equal(gate.tryAcquire('a4', '/ws/a').ok, false)
+})
+
+test('createWorkspaceGate：租约过期自动回收，陈旧槽不再让所有人干等', () => {
+  const realNow = Date.now
+  let t = 1_000_000
+  Date.now = () => t
+  try {
+    const gate = createWorkspaceGate('exec', { perWorkspace: 1, globalMax: 1, leaseMs: 5000 })
+    assert.equal(gate.tryAcquire('a1', '/ws/a').ok, true)
+    // 没释放（模拟进程被 KILL）——租约未到期前应继续占位
+    assert.equal(gate.tryAcquire('b1', '/ws/b').ok, false)
+    t += 5001
+    // 过期后自动回收：别的工作区能拿到槽
+    assert.equal(gate.tryAcquire('b1', '/ws/b').ok, true)
+    assert.equal(gate.snapshot().active, 1)
+  } finally {
+    Date.now = realNow
+  }
+})
+
 test('createSlotGate 限额、拒绝、释放与快照年龄', () => {
   const gate = createSlotGate('exec', 1)
   assert.equal(gate.tryAcquire('a'), true)
@@ -114,6 +192,9 @@ test('createSlotGate 限额、拒绝、释放与快照年龄', () => {
 
 test('guardLine 对关/忙/过载都给人能读的一行', () => {
   assert.match(guardLine(assessSystem(idle, DEFAULT_GUARD_CONFIG)), /^none/)
-  assert.match(guardLine(assessSystem({ ...idle, perCpu: 1.6 }, DEFAULT_GUARD_CONFIG)), /soft/)
+  // 只压负载不压内存：新规则下仍是 none（这台机器 IO/负载常高，不该误报）
+  assert.match(guardLine(assessSystem({ ...idle, perCpu: 1.6 }, DEFAULT_GUARD_CONFIG)), /^none/)
+  // 内存偏低才 soft
+  assert.match(guardLine(assessSystem({ ...idle, memRatio: 0.1 }, DEFAULT_GUARD_CONFIG)), /^soft/)
   assert.match(guardLine({ ...assessSystem(idle), enabled: false }), /关/)
 })

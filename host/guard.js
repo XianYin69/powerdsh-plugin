@@ -20,8 +20,12 @@ export const DEFAULT_GUARD_CONFIG = Object.freeze({
   systemGuardLoadPerCpu: 1.5,
   systemGuardMemFreeRatio: 0.12,
   systemGuardPsiAvg10: 40,
+  // 每个工作区的并发配额（不是全局总量）：一个工作区占满不该饿死其它工作区。
   systemGuardMaxExec: 2,
   systemGuardMaxDesktop: 1,
+  // 跨工作区的总并发封顶：工作区再多也不会把机器叠爆。
+  systemGuardMaxExecGlobal: 6,
+  systemGuardMaxDesktopGlobal: 3,
   systemGuardSampleTtlMs: 3000,
 })
 
@@ -115,48 +119,56 @@ export async function sampleSystem({
 
 /**
  * 快照 → 背压判定。纯函数，规则写死在这儿，便于审计与测试。
- * hard 只由"明显过载"触发：负载 ≥ 2×阈值 / 可用内存 < 阈值一半 / PSI ≥ 2×阈值。
- * 轻微超线是 soft：还能干活，但不该再叠加后台任务与并发子进程。
+ *
+ * **内存主导**：只有「可用内存」能单独把状态推到 soft/hard。负载与 PSI 是加重项——
+ * 它们只在内存也已经吃紧时参与，不单独触发限流。
+ *
+ * 为什么改：这台机器的 IO PSI 长期在 50–70%（磁盘慢是常态，不代表该停手），
+ * 旧规则让闸门永久停在 soft、maxExec=1，把正常干活也一起拦了——护栏误伤比不设护栏更糟。
+ * CPU 被吃满但内存充裕时也不拦：那是「跑得慢」，不是「快挂了」。
  */
 export function assessSystem(sample, config = {}) {
   const cfg = { ...DEFAULT_GUARD_CONFIG, ...(config ?? {}) }
   const reasons = []
-  let hard = false
-  let soft = false
   const loadLine = Math.max(0.1, num(cfg.systemGuardLoadPerCpu, 1.5))
-  const perCpu = num(sample?.perCpu)
-  if (perCpu !== null) {
-    if (perCpu >= loadLine * 2) {
-      hard = true
-      reasons.push(`负载 ${perCpu.toFixed(1)}/核`)
-    } else if (perCpu >= loadLine) {
-      soft = true
-      reasons.push(`负载 ${perCpu.toFixed(1)}/核`)
-    }
-  }
   const memLine = Math.max(0.02, Math.min(0.5, num(cfg.systemGuardMemFreeRatio, 0.12)))
-  const memRatio = num(sample?.memRatio)
-  if (memRatio !== null) {
-    if (memRatio <= memLine / 2) {
-      hard = true
-      reasons.push(`可用内存 ${(memRatio * 100).toFixed(1)}%`)
-    } else if (memRatio <= memLine) {
-      soft = true
-      reasons.push(`可用内存 ${(memRatio * 100).toFixed(1)}%`)
-    }
-  }
   const psiLine = Math.max(1, num(cfg.systemGuardPsiAvg10, 40))
+
+  const perCpu = num(sample?.perCpu)
+  const memRatio = num(sample?.memRatio)
+  const pressure = []
+  if (perCpu !== null && perCpu >= loadLine) pressure.push({ label: `负载 ${perCpu.toFixed(1)}/核`, hard: perCpu >= loadLine * 2 })
   for (const [key, label] of [['psiCpu', 'CPU 阻塞'], ['psiMem', '内存阻塞'], ['psiIo', 'IO 阻塞']]) {
     const value = num(sample?.[key])
-    if (value === null) continue
-    if (value >= psiLine * 2) {
-      hard = true
-      reasons.push(`${label} ${value.toFixed(0)}%`)
-    } else if (value >= psiLine) {
-      soft = true
-      reasons.push(`${label} ${value.toFixed(0)}%`)
+    if (value !== null && value >= psiLine) pressure.push({ label: `${label} ${value.toFixed(0)}%`, hard: value >= psiLine * 2 })
+  }
+
+  // 内存是唯一的「独立触发项」：读不到就 fail-open，按空闲处理。
+  let memHard = false
+  let memSoft = false
+  if (memRatio !== null) {
+    if (memRatio <= memLine / 2) memHard = true
+    else if (memRatio <= memLine) memSoft = true
+  }
+
+  let hard = memHard
+  let soft = memSoft
+  if (memRatio !== null) reasons.push(`可用内存 ${(memRatio * 100).toFixed(1)}%`)
+  // 加重项只在内存也已吃紧时才计入：内存充裕 → 有压力也只当"偏忙"（soft 不升 hard）。
+  if (memSoft || memHard) {
+    for (const item of pressure) {
+      reasons.push(item.label)
+      if (item.hard && memHard) hard = true
+    }
+  } else if (memRatio === null) {
+    // 内存读不到（非 Linux / 老内核）：退回旧的综合判定，不然护栏彻底失效。
+    for (const item of pressure) {
+      reasons.push(item.label)
+      if (item.hard) hard = true
+      else soft = true
     }
   }
+
   const enabled = cfg.systemGuard !== false
   const level = !enabled ? 'none' : hard ? 'hard' : soft ? 'soft' : 'none'
   return {
@@ -177,12 +189,12 @@ export function guardPromptSection(assessment) {
   if (assessment.level === 'hard') {
     return [
       '## 系统负载保护',
-      `当前机器过载（${assessment.reasons.join('、') || '系统繁忙'}）。**不要**发起新的长命令、批量测试、截图或子智能体；先停下等负载回落，或只做本地只读的小步骤。`,
+      `当前机器内存吃紧（${assessment.reasons.join('、') || '系统繁忙'}）。**不要**发起新的长命令、批量测试、截图或子智能体；先停下等内存回落，或只做本地只读的小步骤。`,
     ].join('\n')
   }
   return [
     '## 系统负载保护',
-    `当前机器偏忙（${assessment.reasons.join('、') || '系统繁忙'}）。一次只做一件事：不要并发多条 pdsh_run、不要连续截图、不要跑整仓测试；必须跑长命令时先用 pdsh_run 单条串行。`,
+    `当前可用内存偏低（${assessment.reasons.join('、') || '系统繁忙'}）。一次只做一件事：不要并发多条 pdsh_run、不要连续截图、不要跑整仓测试；必须跑长命令时先用 pdsh_run 单条串行。`,
   ].join('\n')
 }
 
@@ -232,6 +244,122 @@ export function createSlotGate(name, defaultMax) {
         active: active.size,
         limit: max,
         holders: [...active.entries()].map(([key, at]) => ({ key, ageMs: now - at })),
+      }
+    },
+  }
+}
+
+/**
+ * 按工作区记账的并发闸门。
+ *
+ * 为什么不能只用 createSlotGate：那是进程级全局单例，soft 档 maxExec=1 时，
+ * 任何一个工作区跑一条长命令就独吞唯一槽位，其它工作区的任务只能干等——
+ * 「一个工作区的任务把所有人卡住」正是这条路径。
+ *
+ * 这里每个工作区（root）各有一条配额，总量再受一个动态上限约束：
+ *   - 单工作区：额度 = 全局额度，行为与旧版单槽一致（不放松对机器的保护）；
+ *   - 多工作区：总上限随活跃工作区数增长，但封顶 systemGuardMaxExecGlobal，
+ *     避免工作区一多就把机器叠爆。
+ * 配额按「当前活跃工作区数」现算，所以不需要注册/注销工作区，也不留后台计时器。
+ */
+export function createWorkspaceGate(name, { perWorkspace = 1, globalMax = 6, leaseMs = 900_000 } = {}) {
+  const active = new Map() // key → { workspace, at }
+  let per = Math.max(1, Math.floor(num(perWorkspace, 1)))
+  let ceiling = Math.max(1, Math.floor(num(globalMax, 6)))
+  let lease = Math.max(1000, Math.floor(num(leaseMs, 900_000)))
+
+  /**
+   * 回收租约过期的槽。
+   *
+   * 没有这一步，一次没走到 finally 的调用（进程被超时 KILL、宿主异常、开发期热重载）
+   * 会把槽永久占住——之后所有工作区收到"已有命令在跑"，却没有任何命令真的在跑，
+   * 这就是最典型的"所有人干等一个已经不存在的任务"。lease 默认 15 分钟，
+   * 比任何单次命令超时（上限 10 分钟）都长，不会误杀正在跑的长命令。
+   */
+  const reclaim = () => {
+    const now = Date.now()
+    for (const [key, entry] of active) {
+      if (now - entry.at > lease) active.delete(key)
+    }
+  }
+
+  /** 当前活跃工作区集合。 */
+  const workspaces = () => new Set([...active.values()].map((entry) => entry.workspace))
+  const heldIn = (workspace) => [...active.values()].filter((entry) => entry.workspace === workspace).length
+
+  /**
+   * 这次能拿到的总上限：per × 活跃工作区数（至少按 1 个工作区算），封顶 ceiling。
+   * 注意「活跃工作区数」不含这次要进来的新工作区，所以要 +1 才有机会起步。
+   */
+  const dynamicLimit = () => {
+    const known = Math.max(1, workspaces().size + 1)
+    return Math.min(ceiling, per * known)
+  }
+
+  return {
+    name,
+    setLimit({ perWorkspace: nextPer, globalMax: nextGlobal, leaseMs: nextLease } = {}) {
+      if (nextPer !== undefined) {
+        const v = Math.floor(num(nextPer, per))
+        if (v >= 1) per = v
+      }
+      if (nextGlobal !== undefined) {
+        const v = Math.floor(num(nextGlobal, ceiling))
+        if (v >= 1) ceiling = v
+      }
+      if (nextLease !== undefined) {
+        const v = Math.floor(num(nextLease, lease))
+        if (v >= 1000) lease = v
+      }
+      return { perWorkspace: per, globalMax: ceiling, leaseMs: lease }
+    },
+    get perWorkspace() {
+      return per
+    },
+    get globalMax() {
+      return ceiling
+    },
+    get size() {
+      return active.size
+    },
+    /**
+     * 尝试为某个工作区拿一个槽。返回：
+     *   { ok: true }                       拿到
+     *   { ok: false, reason: 'workspace' } 本工作区配额已满
+     *   { ok: false, reason: 'global' }    总上限已满（别的/自己的工作区占着）
+     * 分开两种原因是让调用方能说清"是你在占，还是别人在占"。
+     */
+    tryAcquire(key, workspace = 'default') {
+      reclaim()
+      const ws = String(workspace)
+      if (heldIn(ws) >= per) return { ok: false, reason: 'workspace', limit: per }
+      const limit = dynamicLimit()
+      if (active.size >= limit) return { ok: false, reason: 'global', limit }
+      active.set(String(key), { workspace: ws, at: Date.now() })
+      return { ok: true, limit }
+    },
+    release(key) {
+      active.delete(String(key))
+    },
+    snapshot() {
+      reclaim()
+      const now = Date.now()
+      const byWorkspace = {}
+      for (const entry of active.values()) {
+        byWorkspace[entry.workspace] = (byWorkspace[entry.workspace] ?? 0) + 1
+      }
+      return {
+        name,
+        active: active.size,
+        perWorkspace: per,
+        globalMax: ceiling,
+        dynamicLimit: dynamicLimit(),
+        workspaces: byWorkspace,
+        holders: [...active.entries()].map(([key, entry]) => ({
+          key,
+          workspace: entry.workspace,
+          ageMs: now - entry.at,
+        })),
       }
     },
   }

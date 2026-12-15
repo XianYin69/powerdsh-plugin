@@ -713,13 +713,14 @@ window.__ModuleLoader__.load({
       'settings.qualityTaskOnly': '只在有任务时自检',
       'settings.groupGuard': '系统负载保护（防假死/卡顿）',
       'settings.guard': '开启系统负载护栏',
-      'settings.guardHint': '机器忙时暂停自动续推、限制并发命令与桌面操作，并在系统提示里提醒一次只做一件事；读不到系统指标时自动放行，不影响功能。',
+      'settings.guardHint': '可用内存偏低时暂停自动续推、限制并发命令与桌面操作，并在系统提示里提醒一次只做一件事；读不到内存指标时退回综合判定，不影响功能。',
       'settings.guardNow': '当前负载',
       'settings.guardLoad': '每核负载阈值',
       'settings.guardMem': '可用内存低于',
-      'settings.guardMaxExec': '并发命令上限',
-      'settings.guardMaxDesktop': '并发桌面操作上限',
-      'settings.guardHint2': '超过阈值判"忙"，约两倍判"过载"并直接拒绝新命令；阈值只在空闲/忙两档间调节槽位。',
+      'settings.guardMaxExec': '每工作区并发命令',
+      'settings.guardMaxExecGlobal': '跨工作区并发总上限',
+      'settings.guardMaxDesktop': '每工作区并发桌面操作',
+      'settings.guardHint2': '判定以可用内存为准：只有内存低于阈值才判"忙"，负载与 IO 只在内存也吃紧时加重（磁盘慢是常态，不该误拦）。并发按工作区各分一份配额，另有跨工作区总上限兜底——一个工作区的长命令不会再让其它工作区干等。',
       'settings.costTitle': '峰谷省流（本地计量，不联网）',
       'settings.costNow': '当前档位',
       'settings.costPeak': '高峰 ×2',
@@ -1006,13 +1007,14 @@ window.__ModuleLoader__.load({
       'settings.qualityTaskOnly': 'Only check inside a task',
       'settings.groupGuard': 'System load guard (anti-freeze / anti-lag)',
       'settings.guard': 'Enable system load guard',
-      'settings.guardHint': 'When the machine is busy, pause auto-continue and cap concurrent commands and desktop actions, and remind the model to do one thing at a time; fails open when metrics are unavailable.',
+      'settings.guardHint': 'When free memory runs low, pause auto-continue, cap concurrent commands and desktop actions, and remind the model to do one thing at a time; falls back to combined metrics when memory is unavailable.',
       'settings.guardNow': 'Current load',
       'settings.guardLoad': 'Load-per-core threshold',
       'settings.guardMem': 'Free memory below',
-      'settings.guardMaxExec': 'Max concurrent commands',
-      'settings.guardMaxDesktop': 'Max concurrent desktop actions',
-      'settings.guardHint2': 'At the threshold the system counts as busy; roughly double means overloaded and new commands are refused. Thresholds only adjust slots between idle/busy.',
+      'settings.guardMaxExec': 'Concurrent commands per workspace',
+      'settings.guardMaxExecGlobal': 'Global concurrent command cap',
+      'settings.guardMaxDesktop': 'Concurrent desktop actions per workspace',
+      'settings.guardHint2': 'Free memory drives the verdict: only low memory counts as busy, and load/IO merely add weight when memory is also tight (slow disks are normal and should not throttle). Concurrency is per workspace with a global cap, so one workspace long command no longer starves the others.',
       'settings.costTitle': 'Peak/valley savings (local metering, offline)',
       'settings.costNow': 'Current tier',
       'settings.costPeak': 'Peak ×2',
@@ -3248,6 +3250,10 @@ window.__ModuleLoader__.load({
                   row(t('settings.guardMaxExec'), input(String(config.systemGuardMaxExec ?? 2), function (value) {
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ systemGuardMaxExec: Math.floor(parsed) })
+                  }, { width: 80 })),
+                  row(t('settings.guardMaxExecGlobal'), input(String(config.systemGuardMaxExecGlobal ?? 6), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ systemGuardMaxExecGlobal: Math.floor(parsed) })
                   }, { width: 80 })),
                   row(t('settings.guardMaxDesktop'), input(String(config.systemGuardMaxDesktop ?? 1), function (value) {
                     var parsed = Number(value)

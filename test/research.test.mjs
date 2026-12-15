@@ -221,7 +221,8 @@ describe('检索通道：只用插件自带原生 HTTP，不碰 ctx.web', () => 
     const result = await runResearch(root, { goal: 'spawn EPERM', web, fetchImpl, resolveRedirects: false })
     assert.equal(result.ok, true)
     assert.equal(webCalls, 0, 'ctx.web 一次都不能调用')
-    assert.equal(result.provider, 'native')
+    // provider 如实反映实际走的路，不写死 'native'：写死就无从判断主路是否降级。
+    assert.equal(result.provider, 'so360')
     assert.equal(result.sources[0].url, 'https://example.com/a')
   })
 
@@ -230,7 +231,7 @@ describe('检索通道：只用插件自带原生 HTTP，不碰 ctx.web', () => 
     resetResearchCache()
     const fetchImpl = fakeFetch([['how to fix', [{ title: 't', link: 'https://example.com/bing' }]]])
     const result = await runResearch(root, { goal: 'spawn EPERM', fetchImpl })
-    assert.equal(result.provider, 'native')
+    assert.equal(result.provider, 'bing-rss', '退回兜底时如实报 bing-rss，不谎报 native')
     assert.ok(result.sources.some((item) => item.url === 'https://example.com/bing'))
   })
 

@@ -288,7 +288,7 @@ describe('wire()', () => {
       const raw = await tool.execute({ goal: 'spawn EPERM', root: recorded.root }, { agent: { session: { id: 'ses-wiring-web' } } })
       const result = JSON.parse(raw)
       assert.equal(result.ok, true)
-      assert.equal(result.provider, 'native', '必须走插件原生 HTTP，不能碰 ctx.web')
+      assert.equal(result.provider, 'so360', '如实报实际走的路（原生 HTTP 的 360 主路），不能碰 ctx.web')
       assert.equal(seen.length, 0, 'ctx.web.search 一次都不能调用')
     } finally {
       globalThis.fetch = realFetch

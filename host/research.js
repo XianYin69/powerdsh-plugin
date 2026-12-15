@@ -348,14 +348,17 @@ export async function runResearch(root, options = {}) {
     researchDebug.hits += 1
   } else {
     researchDebug.misses += 1
-    researchDebug.provider = 'native'
+    // provider 要如实反映实际走的路（so360 / bing-rss），不能写死成 'native'：
+    // 人看到 'native' 无从判断主路是否降级，出问题时第一反应会误判成"工具坏了"。
     const settled = await Promise.allSettled(
       queries.map(async (query) => {
         const result = await searchOnce(query.text, { fetchImpl: options.fetchImpl, resolveRedirects: options.resolveRedirects })
-        return { kind: query.kind, sources: result.sources, answer: result.answer }
+        return { kind: query.kind, sources: result.sources, answer: result.answer, provider: result.provider }
       }),
     )
     const groups = settled.filter((item) => item.status === 'fulfilled').map((item) => item.value)
+    const providers = [...new Set(groups.map((group) => group.provider).filter(Boolean))]
+    if (providers.length) researchDebug.provider = providers.join('+')
     const failures = settled
       .map((item, index) => (item.status === 'rejected' ? `${queries[index].kind}: ${item.reason?.message ?? item.reason}` : ''))
       .filter(Boolean)

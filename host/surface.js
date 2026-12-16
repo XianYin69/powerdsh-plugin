@@ -140,10 +140,10 @@ import {
   linuxDesktopProbe,
   linuxDesktopSummary,
   linuxInput,
-  linuxScreenshot,
   linuxWindows,
   pickWindow,
 } from './linux-desktop.js'
+import { cropBox, runVisionOp, visionPlan, visionShot, VISION_DIR } from "./vision.js"
 import {
   PROMPT_CAP_TOKENS,
   MODE_CAP_TOKENS,
@@ -2854,20 +2854,18 @@ export function createTools(ctx) {
     {
       name: 'pdsh_desktop',
       description:
-        'Linux 桌面驱动（KDE Wayland：KWin + EIS/libei + AT-SPI；X11 走 AT-SPI/spectacle）：' +
+        'Linux 桌面驱动（KDE Wayland：KWin + EIS/libei + AT-SPI；X11 走 AT-SPI/spectacle）——只管**动**，截图走 pdsh_vision：' +
         'action=probe 看能力；windows 列窗口（含每个窗口的 desktop 虚拟桌面编号）；a11y 读控件树（文本，零图像成本）；' +
-        'screenshot 截图落本地文件（带 id/title/className 时先做桌面预检：目标不在当前虚拟桌面就拦下并报两个桌面号，' +
-        '同一目标连 2 次截不到直接 needDecision 停下等人，禁止盲截循环）；' +
         'click/key/type/scroll/drag/pointer/activate/close/minimize 是**写操作**，必须带 confirm:true。' +
-        '坐标一律是 KWin 逻辑像素（截图默认就是这个尺寸，图上 (x,y) 即点击坐标）。' +
-        '截图前先 windows 看目标的 desktop 是否等于活动窗口的 desktop；写操作前先 probe/windows/a11y 看清目标；不可逆动作（发送/支付/删除/登录）先问人。',
+        '坐标一律是 KWin 逻辑像素（pdsh_vision 的 shot 默认就是这个尺寸，图上 (x,y) 即点击坐标）。' +
+        '动作前先 windows 看目标的 desktop 是否等于活动窗口的 desktop；写操作前先 probe/windows/a11y 看清目标；不可逆动作（发送/支付/删除/登录）先问人。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           action: {
             type: 'string',
-            description: 'probe | windows | a11y | screenshot | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
+            description: 'probe | windows | a11y | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
           },
           confirm: { type: 'boolean', description: '写操作必须 true：会真的移动鼠标/敲键盘。' },
           x: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 x' },
@@ -2881,14 +2879,12 @@ export function createTools(ctx) {
           text: { type: 'string', description: 'type：要输入的文本（ASCII 走 evdev，其余走剪贴板粘贴）' },
           dy: { type: 'number', description: 'scroll：滚轮格数（负 = 向上）' },
           dx: { type: 'number', description: 'scroll：横向格数' },
-          id: { type: 'string', description: 'activate/close/minimize：KWin 窗口 internalId；screenshot：目标窗口（触发桌面预检）' },
-          title: { type: 'string', description: '按窗口标题子串找窗口（activate/close/minimize/screenshot 可替代 id）' },
-          className: { type: 'string', description: '按 WM_CLASS 找窗口（screenshot 也用于桌面预检）' },
+          id: { type: 'string', description: 'activate/close/minimize：KWin 窗口 internalId（来自 windows）' },
+          title: { type: 'string', description: '按窗口标题子串找窗口（activate/close/minimize 可替代 id）' },
+          className: { type: 'string', description: '按 WM_CLASS 找窗口' },
           app: { type: 'string', description: 'a11y：应用名子串' },
           maxDepth: { type: 'number', description: 'a11y：最大深度（默认 8）' },
           limit: { type: 'number', description: 'a11y：最多节点数（默认 200）' },
-          mode: { type: 'string', description: 'screenshot：full | screen | active/window' },
-          maxEdge: { type: 'number', description: 'screenshot：长边上限（0 = 保持逻辑 1:1，坐标可直接点）' },
           root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
         },
         required: ['action'],
@@ -2900,9 +2896,9 @@ export function createTools(ctx) {
         const action = String(args.action ?? 'probe')
         const reply = (value) => JSON.stringify(value, null, 2)
 
-        // 截图与写操作起 spectacle / python / KWin 子进程，机器忙时会把桌面拖住。
-        // 负载过高直接拒绝；其余情况串行化，绝不让两个截图/驱动叠着跑。
-        const guardedAction = ['screenshot', 'a11y', 'cursor', 'click', 'key', 'type', 'scroll', 'drag', 'pointer', 'activate', 'close', 'minimize'].includes(action)
+        // 写操作起 KWin 子进程，机器忙时会把桌面拖住。
+        // 负载过高直接拒绝；其余情况串行化，绝不让两个驱动叠着跑。
+        const guardedAction = ['a11y', 'cursor', 'click', 'key', 'type', 'scroll', 'drag', 'pointer', 'activate', 'close', 'minimize'].includes(action)
         let deskSlot = null
         if (guardedAction) {
           const g = await currentGuard()
@@ -2983,43 +2979,6 @@ export function createTools(ctx) {
           if (result.ok) await record('uia')
           return reply({ action, ...result })
         }
-        if (action === 'screenshot') {
-          // 预检：目标窗口在不在当前虚拟桌面。不在就拦下，不给盲截循环。
-          // 只有带 id/title/className 的「定向截图」才预检；全屏无目标不拦。
-          const target = { id: args.id, title: args.title, className: args.className }
-          const hasTarget = Boolean(target.id || target.title || target.className)
-          if (hasTarget) {
-            const win = await linuxWindows()
-            if (win.ok) {
-              const pre = desktopPrecheck(win.windows, target)
-              if (!pre.ok) {
-                const key = `${root ?? 'default'}:${pre.target?.id ?? pre.target?.title ?? ''}`
-                const { hits, blocked } = missGuard.hit(key)
-                if (blocked) {
-                  // 连续 2+ 次截不到同一目标：升级成 needDecision，停下等人，不给第三次。
-                  return reply({
-                    ok: false,
-                    action,
-                    needDecision: true,
-                    error: `连续 ${hits} 次截不到目标：${pre.error} 这是第 ${hits} 次，已停。` +
-                      `不要再截图。二选一：① 让我 activate 该窗口（写操作，我会带 confirm:true）切到当前桌面；` +
-                      `② 你切回目标所在桌面，回我一句「切好了」我再截。`,
-                  })
-                }
-                return reply({ ok: false, action, blocked: true, error: pre.error, hits })
-              }
-              missGuard.clear(key)
-            }
-          }
-          const shot = await linuxScreenshot({ mode: args.mode ?? 'full', maxEdge: args.maxEdge ?? 0 })
-          if (shot.ok) {
-            await record('screenshot', {
-              screen: { width: shot.width, height: shot.height },
-              tokens: shot.tokens,
-            })
-          }
-          return reply({ action, ...shot })
-        }
         if (action === 'cursor') {
           const result = await linuxInput({ op: 'cursor' }, { confirm: true })
           return reply({ action, ...result })
@@ -3067,6 +3026,173 @@ export function createTools(ctx) {
         if (result.ok) await record('action')
         return reply({ action, ...result })
         } // runDesktopAction
+      },
+    },
+    {
+      // 视觉层：只管「看」，不驱动桌面。图片不进上下文是铁律——模型拿到的是
+      // 路径 + token 估算 + 本地预处理后的最小信息，要真看图才 read_image。
+      name: 'pdsh_vision',
+      description:
+        '纯视觉层（只管看，不替代 pdsh_desktop 的动作；与 pdsh_computer 同一本台账，视觉成本单独记账）：' +
+        'action=shot 截图落本地文件（带 id/title/className 定向截图时先做桌面预检：目标不在当前虚拟桌面就拦下并报两个桌面号，' +
+        '同一目标连 2 次截不到直接 needDecision 停下等人，禁止盲截循环）；' +
+        'crop 从已有截图裁出目标区域（可降采样）；diff 比较两张截图，只回变化像素占比与外接框（结论是文字）；' +
+        'ocr 对截图或区域跑 tesseract，只回文字；status 看视觉台账与便宜阶梯。' +
+        '**图片默认不进上下文**：先文本（a11y/OCR/diff），后裁剪，最后才 read_image。' +
+        '截图前先 pdsh_desktop {action:"windows"} 看目标的 desktop 是否等于活动窗口的 desktop。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'shot | crop | diff | ocr | status' },
+          mode: { type: 'string', description: 'shot：full | screen | active/window（默认 full）' },
+          maxEdge: { type: 'number', description: 'shot/crop：长边上限（0 = 保持逻辑 1:1，坐标可直接点）' },
+          id: { type: 'string', description: 'shot：目标窗口（触发桌面预检）' },
+          title: { type: 'string', description: 'shot：按窗口标题子串找窗口（可替代 id）' },
+          className: { type: 'string', description: 'shot：按 WM_CLASS 找窗口' },
+          path: { type: 'string', description: 'crop/ocr：已有截图的本地路径' },
+          x: { type: 'number', description: 'crop/ocr：区域左上角逻辑像素 x' },
+          y: { type: 'number', description: 'crop/ocr：区域左上角逻辑像素 y' },
+          w: { type: 'number', description: 'crop/ocr：区域宽（逻辑像素）' },
+          h: { type: 'number', description: 'crop/ocr：区域高（逻辑像素）' },
+          a: { type: 'string', description: 'diff：第一张图的本地路径' },
+          b: { type: 'string', description: 'diff：第二张图的本地路径' },
+          lang: { type: 'string', description: 'ocr：tesseract 语言（默认 eng）' },
+          root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        const config = root ? await loadConfig(root) : {}
+        const action = String(args.action ?? 'status')
+        const reply = (value) => JSON.stringify(value, null, 2)
+
+        // 记账：视觉事件进 .pdsh/computer.json（kind: vision-*），与 pdsh_computer 同一本台账。
+        const record = async (kind, extra = {}) => {
+          if (!root) return
+          try {
+            const budget = Number(config?.computerBudget ?? DEFAULT_DESKTOP_BUDGET)
+            const ledger = await readDesktop(root, { budget })
+            const next = applyEvent(ledger, { kind, ...extra })
+            await writeDesktop(root, next)
+            void refreshComputer(root)
+          } catch {
+            /* 记账失败不该让视觉动作失败 */
+          }
+        }
+
+        if (action === 'status') {
+          const summary = root ? desktopSummary(await readDesktop(root, { budget: Number(config?.computerBudget ?? DEFAULT_DESKTOP_BUDGET) })) : desktopSummary(null)
+          return reply({
+            ok: true,
+            action,
+            dir: VISION_DIR,
+            tokens: summary.tokens,
+            used: summary.used,
+            budget: summary.budget,
+            kinds: summary.kinds,
+            plan: visionPlan({ budget: 10 }),
+            advice: summary.textOps || summary.used
+              ? '已花：文 ' + (summary.textOps || 0) + ' 次 / 图 ' + summary.used + ' 张（≈ ' + summary.tokens + ' tok）；能读文本/diff 就别补截图。'
+              : '默认不看图：先 pdsh_desktop a11y / pdsh_vision ocr，再 crop，最后才 read_image。',
+          })
+        }
+
+        if (action === 'shot') {
+          // 桌面预检（slice 0 的逻辑迁到这里）：目标窗口在不在当前虚拟桌面。
+          const target = { id: args.id, title: args.title, className: args.className }
+          const hasTarget = Boolean(target.id || target.title || target.className)
+          if (hasTarget) {
+            const win = await linuxWindows()
+            if (win.ok) {
+              const pre = desktopPrecheck(win.windows, target)
+              if (!pre.ok) {
+                const key = `${root ?? 'default'}:${pre.target?.id ?? pre.target?.title ?? ''}`
+                const { hits, blocked } = missGuard.hit(key)
+                if (blocked) {
+                  // 连续 2+ 次截不到同一目标：升级成 needDecision，停下等人，不给第三次。
+                  return reply({
+                    ok: false,
+                    action,
+                    needDecision: true,
+                    error: `连续 ${hits} 次截不到目标：${pre.error} 这是第 ${hits} 次，已停。` +
+                      `不要再截图。二选一：① 让我 pdsh_desktop activate 该窗口（写操作，我会带 confirm:true）切到当前桌面；` +
+                      `② 你切回目标所在桌面，回我一句「切好了」我再截。`,
+                  })
+                }
+                return reply({ ok: false, action, blocked: true, error: pre.error, hits })
+              }
+              missGuard.clear(key)
+            }
+          }
+          const shot = await visionShot({ mode: args.mode ?? 'full', maxEdge: args.maxEdge ?? 0 })
+          if (shot.ok) {
+            await record('vision-shot', {
+              screen: { width: shot.width, height: shot.height },
+              tokens: shot.tokens,
+            })
+          }
+          return reply({ action, ...shot })
+        }
+
+        if (action === 'crop') {
+          if (!args.path) return reply({ ok: false, action, error: 'crop needs path（已有截图的本地路径）' })
+          const box = cropBox({ width: args.w, height: args.h, x: args.x, y: args.y, maxEdge: args.maxEdge ?? 0 })
+          // cropBox 需要「原图尺寸」与「目标区域」两组参数；这里 args.w/h 是区域尺寸，
+          // 原图尺寸由驱动从文件读取，所以先算区域合法性（只校验正数）。
+          if (!box) {
+            return reply({ ok: false, action, error: 'crop needs positive x/y/w/h' })
+          }
+          const out = path.join(VISION_DIR, `crop-${Date.now()}-${Math.floor(Math.random() * 1000)}.png`)
+          const result = await runVisionOp({ op: 'crop', src: args.path, out, x: args.x, y: args.y, w: args.w, h: args.h, maxEdge: args.maxEdge ?? 0 })
+          if (result.ok) {
+            await record('vision-crop')
+            return reply({
+              action,
+              ...result,
+              tokens: visionTokens({ width: result.width, height: result.height }),
+              estimated: true,
+            })
+          }
+          return reply({ ok: false, action, ...result })
+        }
+
+        if (action === 'diff') {
+          if (!args.a || !args.b) return reply({ ok: false, action, error: 'diff needs a and b（两张图的本地路径）' })
+          const result = await runVisionOp({ op: 'diff', a: args.a, b: args.b })
+          if (result.ok) {
+            await record('vision-diff')
+            const advice = !result.changed
+              ? '画面没变：不要补截图，用文本回读验证即可。'
+              : result.ratio < 0.02
+                ? `变化极小（${(result.ratio * 100).toFixed(2)}%）：用 crop 只看变化区域就够，不用整图。`
+                : `变化 ${(result.ratio * 100).toFixed(2)}%${result.bbox ? `，外接框 (${result.bbox.x},${result.bbox.y}) ${result.bbox.width}×${result.bbox.height}` : ''}。`
+            return reply({ action, ...result, advice })
+          }
+          return reply({ ok: false, action, ...result })
+        }
+
+        if (action === 'ocr') {
+          if (!args.path) return reply({ ok: false, action, error: 'ocr needs path（截图的本地路径）' })
+          const request = { op: 'ocr', src: args.path, lang: args.lang }
+          if (args.x || args.y) request.region = { x: args.x, y: args.y, w: args.w, h: args.h }
+          const result = await runVisionOp(request)
+          if (result.ok) {
+            await record('vision-ocr')
+            return reply({
+              action,
+              ...result,
+              advice: result.chars
+                ? `OCR 出 ${result.chars} 字符。文字进上下文比画面便宜一个量级——这就是为什么要先 ocr 再看图。`
+                : '没 OCR 出文字：可能是纯图形界面。改用 crop + read_image，或先确认这不是文本场景。',
+            })
+          }
+          return reply({ ok: false, action, ...result })
+        }
+
+        return reply({ ok: false, action, error: `unknown action: ${action}（可用：shot | crop | diff | ocr | status）` })
       },
     },
     {

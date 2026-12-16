@@ -2,6 +2,20 @@
 
 ## 未发布（task-005：computer use 大工程）
 
+### pdsh_vision：视觉从 computer use 中分离（第 36 个工具）
+
+- **背景**：`pdsh_desktop` 把「截图 + a11y 读 + 点击 + 记账」混在一件工具里，是「截一张图 → 思考 → 下一步」回合制的物理根源。视觉拆出去之后，图像成本单独记账，动作（脚本）不占图像预算。
+- **三工具分工**：`pdsh_vision` 只管**看**（shot/crop/diff/ocr/status），`pdsh_desktop` 只管**动**（probe/windows/a11y/输入，screenshot 已移除），`pdsh_computer` 只管**预算**（台账/阶梯/超预算问人）。
+- **铁律：图片默认不进上下文**。模型拿到的是路径 + token 估算 + 本地预处理后的最小信息（OCR 文字 / 变化区域 / 裁剪后路径），要真看图才 `read_image`。
+- **本地预处理（省 token 的关键）**：
+  - `crop`：从已有截图裁目标区域，可降采样，按裁剪后面积计费（400×300 裁块 ≈ 160 tok，全屏 2765 tok）。
+  - `diff`：比两张图，只回变化像素占比 + 变化区域外接框——结论是文字，不是图；没变化直接回「不要补截图」。
+  - `ocr`：对截图或区域跑 tesseract（`host/vision.py`），只回文字。
+- **桌面预检随截图迁移**：`pdsh_desktop {action:"screenshot"}` 移除，`pdsh_vision {action:"shot", id/title/className}` 承接定向截图与桌面预检（目标不在当前虚拟桌面就拦下报两个桌面号；同一目标连 2 次截不到 `needDecision` 停下等人）。
+- **记账**：台账同一本 `.pdsh/computer.json`，kind 增加 `vision-shot`（计张数与 token）/ `vision-crop` / `vision-diff` / `vision-ocr`（文本读取，不花图像钱）；`desktopSummary` 的 textOps 计入 `vision-ocr`。
+- **新增文件**：`host/vision.js`（纯函数 visionPlan/cropBox/visionTokens + runVisionOp 包装）与 `host/vision.py`（一次性预处理驱动：crop/diff/ocr，tesseract 缺失时 ocr 返回 ok:false 不影响其余）。
+- **测试**：新增 `test/vision.test.mjs` 12 个用例——纯函数（阶梯顺序钉死「文本 → diff → ocr → 裁剪 → 才 read_image」、cropBox 越界夹回/降采样计费/非法参数 null）+ 真驱动（PIL+tesseract 可用才跑：crop 落盘、diff 相同图 changed=false/不同图带外接框、尺寸不一致 ok:false、OCR 读出画上去的文字、未知 op 与坏 JSON 不抛）；`test/wiring.test.mjs` 工具数 35→36。
+
 ### 截图止损：目标不在当前虚拟桌面就拦下，连 2 次截不到就停
 
 - **回归**：用户切到别的虚拟桌面后，全屏截图里没有目标窗口，模型判定「没看清」再截一次——盲截循环，每轮都起 spectacle + 占 desktopGate 槽位 + 一次模型往返，反复打断用户；最后自动截不到，轮到用户手动截图。

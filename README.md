@@ -89,7 +89,8 @@
 | `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
 | `pdsh_edit {file_path, old_string, new_string, replace_all?, root?}` | 对 UTF-8 文本文件做字面量替换（**自建，不依赖 DSH 的 edit/fs 服务**）：`old_string` 必须唯一命中，除非 `replace_all=true`；CRLF 按 `\n` 归一、路径限项目根内、原子写入。改代码最小 patch 用它 |
 | `pdsh_recall {action, ids?, indices?, root?}` | 会话消息撤回：`list` 列最近消息及 id/序号，`recall` 按 id 或序号（负数倒数）撤回，`restore` 撤销，`clear` 清空。撤回的消息在下一轮 `agent/pre-step` 从送给模型的 messages 里过滤掉——**模型真正看不到，session 日志仍保留可追溯**。用户和模型都能调；撤回状态存全局 `~/.dsh/powerdsh/recall.json` |
-| `pdsh_desktop {action, confirm?, x?, y?, toX?, toY?, button?, count?, modifiers?, keys?, text?, dx?, dy?, id?, title?, className?, app?, maxDepth?, limit?, mode?, maxEdge?, root?}` | **Linux 桌面驱动**（KDE Wayland：KWin 窗口 + EIS/libei 输入 + AT-SPI 控件树 + spectacle 截图）：`probe` 看能力、`windows` 列窗口、`a11y` 读控件树（文本，零图像成本）、`screenshot` 截图落本地文件（默认逻辑 1:1，图上 (x,y) 即点击坐标）、`cursor` 读指针；`click/key/type/scroll/drag/pointer/activate/close/minimize` 是**写操作，必须带 confirm:true**（提示层闸门）。记账进 `.pdsh/computer.json`，和 `pdsh_computer` 同一本台账 |
+| `pdsh_desktop {action, confirm?, x?, y?, toX?, toY?, button?, count?, modifiers?, keys?, text?, dx?, dy?, id?, title?, className?, app?, maxDepth?, limit?, root?}` | **Linux 桌面驱动——只管「动」**（KDE Wayland：KWin 窗口 + EIS/libei 输入 + AT-SPI 控件树；截图已移到 `pdsh_vision`）：`probe` 看能力、`windows` 列窗口（含每窗口 `desktop` 虚拟桌面编号）、`a11y` 读控件树（文本，零图像成本）、`cursor` 读指针；`click/key/type/scroll/drag/pointer/activate/close/minimize` 是**写操作，必须带 confirm:true**（提示层闸门）。记账进 `.pdsh/computer.json`，和 `pdsh_computer` 同一本台账 |
+| `pdsh_vision {action, mode?, maxEdge?, id?, title?, className?, path?, x?, y?, w?, h?, a?, b?, lang?, root?}` | **纯视觉层——只管「看」**（图片默认不进上下文，先文本后像素）：`shot` 截图落本地文件（带 `id/title/className` 触发桌面预检：目标不在当前虚拟桌面就拦下报两个桌面号，**同一目标连 2 次截不到直接 needDecision 停下等人**，禁止盲截循环）；`crop` 从已有截图裁目标区域（可降采样，按裁剪后面积计费）；`diff` 比两张图，只回变化占比与外接框（结论是文字）；`ocr` 对截图/区域跑 tesseract 只回文字；`status` 看视觉台账。落盘 `/tmp/pdsh-vision-shots`，记账 kind `vision-*` |
 | `pdsh_computer {action, goal?, kind?, screenshots?, width?, height?, budget?, hasUia?, hasOcr?, note?, root?}` | 桌面/computer use 的省 token 护栏（离线，不驱动桌面）：`status` 看能力、预算用掉多少；`plan` 给一段桌面任务立预算并返回便宜阶梯（先 UIA/OCR 文本，再截图）与两档估算；`note` 记一次截图/UIA/动作（没先 plan 也会隐式开一段，漏记的截图不会漏出预算）；`budget` 改预算、`reset` 清空。台账落 `.pdsh/computer.json`，截图按像素估 token（1920×1080 ≈ 2765/张） |
 | `pdsh_prompt {action, scope?, text?, name?, temperature?, topP?, maxTokens?, reasoningEffort?, reset?, root?}` | 用户自定义提示词与模式（Kilo Code 风格，全部本地文件）：`show` 看当前生效的指令/模式/参数；`save` 写项目 `.pdsh/prompt.md` 或全局 `~/.dsh/powerdsh/prompt.md`；`clear` 清空；`mode` 列出/切换/新建模式（`.pdsh/modes/<name>.md`，frontmatter 支持 temperature/topP/maxTokens/reasoningEffort/tools，模式参数优先于项目参数）；`params` 改会话模型参数（空串/0 = 不覆盖，真正通过 `agent/request` 下发） |
 | `pdsh_sms {action, name?, qid?, op?, body?, query?, timeoutMs?, python?, description?, keywords?, ops?, kind?, version?, force?, home?}` | SMS 兼容层（离线，不起 SMS）：`list` 扫 `$SMS_HOME` 下 program_files 的实体清单、`route` 按 name/keywords/description/ops 确定性打分选服务、`invoke` 按 spawn 协议真调一次（`python -B <entry>` + stdin 一行 JSONL 信封 `{op,body}`，读 stdout 最后一行 JSON；错误码 4001/4002/4100/4022）、`create` 生成可安装实体包（info.json + flow/flow.json + flow/nodes/<op>-in|-out.json + node/<op>.md + scripts/main.py 的 JSONL 循环 + 每个 op 的占位脚本 + README）、`status` 看 home 与实体数。**QID 只认显式传入**——环境中没有 SMS 的 qid.py，没传就写 `QID-B-PENDING-<name>` 并在 README 标「待 SMS 生成」 |
@@ -270,17 +271,18 @@ note: 重启后复查
 - **面板看得见**：底栏在有桌面运行时显示「桌面 3/12 截图 ≈ 8.3k tok」，超预算变红；设置页有「桌面省 token」开关与「桌面截图预算」（落项目配置 `computerMode` / `computerBudget`）。
 - **审批口径的坑**：桌面插件的 `automationMode=standard` 在「审批策略 = never」（`danger-full-access` 预设就是）下**会拒绝执行**而不是弹卡——全权访问不等于审批。要么在它的设置里显式选 `autonomous`（高风险仍会问，并在 `$DSH_HOME/data/computer-use/policy.jsonl` 记 `escalated:"full-access"`），要么换带审批的策略。这是它 `cordis.patch.yml` 里写明的行为，不是 PowerDSH 的开关。
 
-## Linux 桌面驱动（pdsh_desktop）
+## Linux 桌面驱动（pdsh_desktop）+ 视觉层（pdsh_vision）
 
-PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desktop.js` + `host/linux-desktop.py` + `host/linux-desktop-input.py`）：
+PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desktop.js` + `host/linux-desktop.py` + `host/linux-desktop-input.py` + `host/vision.js` + `host/vision.py`）。视觉与动作已分离：`pdsh_vision` 只管看，`pdsh_desktop` 只管动，`pdsh_computer` 只管预算。
 
 - **能力探测**：`pdsh_desktop {action:"probe"}` 报 KWin / EIS / libei / AT-SPI / spectacle 是否就绪；典型 KDE Plasma Wayland 环境下 `kwin-eis+libei` 输入、`atspi` 控件树、`spectacle` 截图全部可用。
-- **窗口**：KWin scripting（D-Bus）列窗口 internalId / 标题 / WM_CLASS / PID / 逻辑几何 / 最小化 / 激活；`activate` / `close` / `minimize` 按 id 或标题子串。
+- **窗口**：KWin scripting（D-Bus）列窗口 internalId / 标题 / WM_CLASS / PID / 逻辑几何 / 最小化 / 激活 / **虚拟桌面编号 `desktop`**（0 = 所有桌面可见）；`activate` / `close` / `minimize` 按 id 或标题子串。
 - **控件树**：AT-SPI（python3-gi）按应用名读角色 / 名称 / 文本 / 屏幕 box；`a11y` 是零图像成本的读路径。
-- **截图**：`spectacle` 出物理像素，按屏幕 scale 缩回 KWin 逻辑像素，默认 `maxEdge=0` 保持 1:1；图片落本地文件不进上下文，按需 `read_image`。
+- **截图（视觉层）**：`pdsh_vision {action:"shot"}` 用 spectacle 出物理像素，按屏幕 scale 缩回 KWin 逻辑像素，默认 `maxEdge=0` 保持 1:1；带 `id/title/className` 时先做**桌面预检**——目标不在当前虚拟桌面就拦下并报两个桌面号，同一目标连 2 次截不到直接 `needDecision` 停下等人（不给第三次盲截）。图片落本地文件不进上下文。
+- **本地预处理（省 token 的关键）**：`crop` 裁目标区域可降采样（按裁剪后面积计费）；`diff` 比两张图只回变化占比 + 外接框（结论是文字，不是图）；`ocr` 对截图/区域跑 tesseract 只回文字。**铁律：图片默认不进上下文，先文本后像素，最后才 read_image。**
 - **输入**：KWin EIS D-Bus + libei（无需 root、无需 uinput）：绝对指针、左/右/中键、连点、modifier、滚轮、拖拽、组合键、ASCII 直打（evdev）、非 ASCII 走剪贴板粘贴。
-- **闸门**：写操作必须 `confirm:true`；不依赖宿主审批（`danger-full-access` 下审批会被拒），注入提示要求不可逆动作先问人。
-- **依赖**：`python3-gi` + `gir1.2-atspi-2.0`（控件树）、`libei.so.1`（输入）、`spectacle`（截图，Pillow 缩放）；缺哪个只在 `probe` 里标 null，不影响其余能力。
+- **闸门**：`pdsh_desktop` 写操作必须 `confirm:true`；`pdsh_vision` 的 `shot` 预检失败不占槽位、不写操作；不依赖宿主审批（`danger-full-access` 下审批会被拒），注入提示要求不可逆动作先问人。
+- **依赖**：`python3-gi` + `gir1.2-atspi-2.0`（控件树）、`libei.so.1`（输入）、`spectacle` + `Pillow`（截图/裁剪/缩放）、`tesseract-ocr`（ocr，缺则 `ocr` 返回 ok:false 不影响 shot/crop/diff）；缺哪个只在 `probe` 里标 null，不影响其余能力。
 
 ## 自定义提示词与模式（Kilo Code 风格，默认开）
 

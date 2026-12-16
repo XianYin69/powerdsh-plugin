@@ -248,7 +248,9 @@ export function applyEvent(ledger, event = {}, now = Date.now()) {
   const run = next.run
   run.updatedAt = stamp
   run.kinds = { ...(run.kinds ?? {}), [kind]: count(run.kinds?.[kind], 0) + 1 }
-  if (kind === 'screenshot') {
+  // 截图类事件计张数与 token：pdsh_desktop 的 screenshot 与 pdsh_vision 的
+  // vision-shot 都进同一本台账（视觉成本单独记账，但同一口径）。
+  if (kind === 'screenshot' || kind === 'vision-shot') {
     run.shots += Math.max(1, count(event.screenshots, 1))
     run.tokens += count(event.tokens, 0) || screenshotTokens(event.screen)
   }
@@ -290,7 +292,8 @@ export function desktopSummary(ledger, { now = Date.now(), windowMs = DESKTOP_RE
   const used = run ? count(run.shots, 0) : 0
   const budget = Math.max(1, count(base.budget, DEFAULT_DESKTOP_BUDGET))
   const kinds = run?.kinds && typeof run.kinds === 'object' ? { ...run.kinds } : {}
-  const textOps = count(kinds.uia, 0) + count(kinds.ocr, 0)
+  // 文本读取不花图像钱：uia/ocr（pdsh_desktop a11y）与 vision-ocr（pdsh_vision）都算。
+  const textOps = count(kinds.uia, 0) + count(kinds.ocr, 0) + count(kinds['vision-ocr'], 0)
   return {
     estimated: true,
     recent: desktopRecent(base, now, windowMs),
@@ -335,9 +338,10 @@ export function computerCapabilitySection(plugin, ledger, { now = Date.now(), li
   const lines = []
   if (linux) {
     lines.push(
-      '这台机器是 Linux 桌面，PowerDSH 自带驱动（pdsh_desktop）：' + (linux.summary || 'KWin + EIS/libei + AT-SPI + spectacle') + '。',
-      '- 先读文本（a11y 控件树）再截图；写操作（click/key/type/scroll/drag/activate/close）必须带 confirm:true，发送/支付/删除/登录前先问人。',
-      '- 坐标是 KWin 逻辑像素：screenshot 默认就是这个尺寸（1:1），图上 (x,y) 即点击坐标。',
+      '这台机器是 Linux 桌面，PowerDSH 自带驱动：pdsh_desktop（动）+ pdsh_vision（看）+ pdsh_computer（预算）。',
+      '- 先读文本（pdsh_desktop a11y 控件树 / pdsh_vision ocr）再截图；写操作（click/key/type/scroll/drag/activate/close）必须带 confirm:true，发送/支付/删除/登录前先问人。',
+      '- 截图走 pdsh_vision {action:"shot"}（带 id/title/className 定向截图会先做桌面预检）；图片不进上下文，只有明确需要才 read_image。',
+      '- 坐标是 KWin 逻辑像素：shot 默认逻辑 1:1，图上 (x,y) 即点击坐标。',
     )
   }
   if (plugin?.installed) {
@@ -365,7 +369,7 @@ export function desktopAdvice(summary, plugin, { linux = null } = {}) {
     return '已花：文 ' + (summary.textOps || 0) + ' 次 / 图 ' + summary.used + ' 张（≈ ' + summary.tokens + ' tok）；能读文本就别补截图。'
   }
   if (linux) {
-    return 'Linux 桌面：先 pdsh_desktop {action:"windows"} / a11y 定位，再带 confirm 写操作；截图默认逻辑 1:1。'
+    return 'Linux 桌面：先 pdsh_desktop {action:"windows"} / a11y 定位，再带 confirm 写操作；截图走 pdsh_vision {action:"shot"}。'
   }
   return '先读文本再截图；整段循环交给子智能体，主线只收结论。'
 }

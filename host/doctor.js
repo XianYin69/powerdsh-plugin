@@ -102,7 +102,7 @@ export async function runDoctor(root, { boot = null, hydration = false, rebuild 
         ok: status.synced,
         detail: status.synced
           ? `与 ${status.upstream} 一致（${status.head}）`
-          : `${status.upstream}：领先 ${status.ahead} 个、落后 ${status.behind} 个提交 —— 用 pdsh_push 推`,
+          : `${status.upstream}：领先 ${status.ahead} 个、落后 ${status.behind} 个提交 —— 用 pdsh_git {action:"push"} 推`,
       }
     }),
   )
@@ -114,7 +114,7 @@ export async function runDoctor(root, { boot = null, hydration = false, rebuild 
         ok: guard.installed,
         detail: guard.installed
           ? 'pre-push 钩子已装：要推的 ref 里含记忆分支会被拦下'
-          : '没有 pre-push 钩子——手动 git push 有可能把记忆分支推出去（调 pdsh_push action=install-guard 装上）',
+          : '没有 pre-push 钩子——手动 git push 有可能把记忆分支推出去（调 pdsh_git action=install-guard 装上）',
       }
     }),
   )

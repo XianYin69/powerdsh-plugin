@@ -1,5 +1,14 @@
 # 更新日志
 
+## 未发布
+
+### 工具整合：pdsh_git / pdsh_file / pdsh_search
+
+- **`pdsh_git`（新，替换 `pdsh_push`）**：把推送能力并入统一 git 工具，新增 action `status`（ahead/behind）、`push`（1×/2× 退避重试）、`install-guard`（pre-push 钩子拦记忆分支外推）、`pull`（`--ff-only`，记忆分支拒拉）、`fetch --all`、`log`、`branch`、`diff`、`commit`。记忆分支只在本机的约定贯穿 push/pull；`host/git-tools.js` 注入 runner、纯逻辑可单测。同步改 `pdsh_doctor` 提示为 `pdsh_git`。
+- **`pdsh_file`（新，合并 `pdsh_read` + `pdsh_edit`）**：`action=read` 读 UTF-8 行段、`action=edit` 唯一命中的字面量替换，路径限项目根内。工具数不变（两旧工具→一新工具）。
+- **`pdsh_search`（新，外部搜索）**：`scope=github`（repos/issues/users 免 key，code 需 `GITHUB_TOKEN`/`config.githubToken`；限流 10/30 次每分钟）、`web`（高级语法 `site:`/`filetype:`/`"短语"`/`-排除` 原样透传；默认 360+Bing 免 key 兜底，配 `braveSearchKey` 走 Brave API）、`academic`（`crossref` 默认免 key、`openalex`（2026 起按美元计费，需 key 提额）、`arxiv`（免 key，Atom→JSON）、`semanticscholar`（无 key 会 429））。key 只从 config/环境变量读、不硬编码；外部结果标注不可信、只抽精简字段。`host/search-tools.js` 注入 fetch，全单测不真联网。
+- 工具数保持 **37**；wiring/accept/README（中英）/wiring 名册同步。全量 855 pass / 0 fail，accept 119/119。
+
 ## 未发布（task-005：computer use 大工程）
 
 ### 操作优先级：脚本 > 静默 > 抢占，抢占必须请示（含 Windows 降级）

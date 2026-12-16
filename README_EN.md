@@ -97,7 +97,9 @@ All tools are registered on the host; consult the source in `host/surface.js` fo
 | `pdsh_code_slice` | Offline slice by symbol name or line range, with the file's symbol table and total line count; cheaper than a full-file read. |
 | `pdsh_sms` | Offline SMS compatibility layer: `list` entities, `route` a query to a service, `invoke` one via its spawn protocol, `create` an installable entity package, `status`. |
 | `pdsh_skill` | Manage skills in three formats — codex (`~/.codex/skills`), dsh (`~/.dsh/skills`), and SMS (`$SMS_HOME/skills`) — with `list`/`get`/`save`/`convert`. |
-| `pdsh_push` | Show ahead/behind and push the current branch with backoff retries; `install-guard` blocks pushing the memory branch. |
+| `pdsh_git` | Unified git tool (merges the old push tool): `status` / `push` (backoff retries) / `install-guard` / `pull --ff-only` / `fetch` / `log` / `branch` / `diff` / `commit`; push and pull refuse the local-only memory branch. |
+| `pdsh_file` | Local file I/O (merges the old read + edit tools): `action=read` reads a UTF-8 line range, `action=edit` does a unique-match literal replacement; paths stay inside the project root. |
+| `pdsh_search` | External search: `scope=github` (repos/issues/users need no key, code needs `GITHUB_TOKEN`) / `web` (advanced operators `site:` `filetype:` `"phrase"` `-exclude`; no-key 360+Bing fallback, optional Brave key) / `academic` (crossref / openalex / arxiv / semanticscholar). Keys come only from config/env; external results are untrusted data. |
 | `pdsh_prompt` | Manage user prompts and modes (Kilo Code style): `show`/`save`/`clear`/`mode`/`params`; writes project or global prompt files and applies model parameters. |
 | `pdsh_computer` | Token-saving guardrails for computer use: `status`/`plan`/`note`/`budget`/`reset` with a screenshot budget ledger in `.pdsh/computer.json`; does not drive the desktop. |
 | `pdsh_desktop` | Built-in Linux desktop driver (KWin + EIS/libei + AT-SPI + spectacle): `probe`/`windows`/`a11y`/`screenshot`/`cursor` plus write actions that require `confirm:true`. |

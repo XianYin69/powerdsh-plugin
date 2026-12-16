@@ -153,8 +153,26 @@ test('findBrowserExecutable 在候选里找第一个存在的文件', () => {
     },
   })
   assert.equal(hit, BROWSER_CANDIDATES[1])
-  const none = findBrowserExecutable({ statImpl: () => { throw new Error('ENOENT') } })
+  const none = findBrowserExecutable({ statImpl: () => { throw new Error('ENOENT') }, pathNames: [] })
   assert.equal(none, null)
+})
+
+test('findBrowserExecutable 认得 Linux 路径', () => {
+  const linux = '/usr/bin/microsoft-edge'
+  assert.ok(BROWSER_CANDIDATES.includes(linux))
+  const hit = findBrowserExecutable({
+    statImpl: (p) => (p === linux ? { isFile: () => true } : (() => { throw new Error('ENOENT') })()),
+    pathNames: [],
+  })
+  assert.equal(hit, linux)
+})
+
+test('findBrowserExecutable 候选都没中时沿 PATH 兜底', () => {
+  const hit = findBrowserExecutable({
+    statImpl: () => { throw new Error('ENOENT') },
+    resolvePathImpl: (name) => (name === 'chromium' ? '/opt/flatpak/chromium' : null),
+  })
+  assert.equal(hit, '/opt/flatpak/chromium')
 })
 
 test('launchWorkstation 端口已就绪就复用，不起第二个进程', async () => {
@@ -202,6 +220,7 @@ test('launchWorkstation 没 exe 也没探到浏览器时说人话', async () => 
     {
       fetchImpl: async () => { throw new Error('ECONNREFUSED') },
       statImpl: () => { throw new Error('ENOENT') },
+      resolvePathImpl: () => null,
     },
   )
   assert.equal(got.ok, false)

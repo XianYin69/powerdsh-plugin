@@ -121,6 +121,17 @@ test('peakState reports the tier and multiplier together', () => {
   assert.equal(midday.multiplier, PEAK_MULTIPLIER)
   assert.equal(midday.label, '周一至周五 9:00-12:00 / 14:00-18:00')
 })
+test('recordCost 只记 days 时不能把 recent 流水抹掉（codeSaving 路径）', () => {
+  let store = { version: 1, days: {} }
+  store = recordTurnSample(store, { turn: 1, inTokens: 100, outTokens: 10, cachedTokens: 50 })
+  assert.equal(store.recent.length, 1)
+  // 每轮代码动作省 token 会走 recordCost({ peak:null, codeSavedTokens })，它只更新 days。
+  store = recordCost(store, { peak: null, codeSavedTokens: 123 })
+  assert.equal(store.days[dayKey()].codeSavedTokens, 123)
+  assert.equal(store.recent.length, 1, 'recordCost 不能丢掉 recent')
+  assert.equal(summarizeRecentTurns(store).count, 1)
+})
+
 test('recordTurnSample: 一轮一条，超出上限只留最近 N 轮', () => {
   let store = { version: 1, days: {} }
   for (let i = 1; i <= RECENT_TURNS + 5; i += 1) {
@@ -141,7 +152,8 @@ test('summarizeRecentTurns: 平均值、缓存命中率与最贵一轮', () => {
   assert.equal(summary.avgIn, 200)
   assert.equal(summary.avgOut, 50)
   assert.equal(summary.avgCached, 100)
-  assert.equal(summary.cacheHitRate, 0.5)
+  // hit/(miss+hit)：(50+150)/((100+300)+(50+150)) = 200/600
+  assert.equal(summary.cacheHitRate, 200 / 600)
   assert.equal(summary.topByOut.turn, 2)
   assert.equal(summary.lastTurn.turn, 2)
 })

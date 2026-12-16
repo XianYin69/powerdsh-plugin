@@ -47,9 +47,13 @@ test('reasoning tokens are picked up when the provider reports them', () => {
 
 test('summarizeTokenUse reports a cache hit rate and never divides by zero', () => {
   assert.equal(summarizeTokenUse({}).cacheHitRate, null)
+  // inputTokens 是 miss、cachedTokens 是 hit：分母 in+cached，不是 in。
   const summary = summarizeTokenUse({ inTokens: 100, outTokens: 20, cachedTokens: 80, toolCalls: 3, turns: 2 })
-  assert.equal(summary.cacheHitRate, 0.8)
+  assert.equal(summary.cacheHitRate, 80 / 180)
   assert.equal(summary.turns, 2)
+  // 真实样本里 hit 可远大于 in（缓存命中那一步 in=570/hit=72832），旧口径会 clamp 到 1。
+  const cached = summarizeTokenUse({ inTokens: 570, cachedTokens: 72832 })
+  assert.ok(cached.cacheHitRate > 0.99 && cached.cacheHitRate <= 1)
 })
 
 test('estimateUsage stays zero when there is nothing to measure', () => {

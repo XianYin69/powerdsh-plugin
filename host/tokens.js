@@ -83,7 +83,11 @@ export function summarizeTokenUse(bucket = {}) {
     cachedTokens: Math.round(Number(bucket.cachedTokens) || 0),
     toolCalls: Math.round(Number(bucket.toolCalls) || 0),
     turns: Math.round(Number(bucket.turns) || 0),
+    // inputTokens 是 miss、cachedTokens 是 hit（真实样本里 hit 可远大于 in），
+    // 命中率分母必须是 in+cached，否则会被 clamp 成 100%。
     cacheHitRate:
-      Number(bucket.inTokens) > 0 ? Number(bucket.cachedTokens || 0) / Number(bucket.inTokens) : null,
+      Number(bucket.inTokens) + Number(bucket.cachedTokens || 0) > 0
+        ? Number(bucket.cachedTokens || 0) / (Number(bucket.inTokens) + Number(bucket.cachedTokens || 0))
+        : null,
   }
 }

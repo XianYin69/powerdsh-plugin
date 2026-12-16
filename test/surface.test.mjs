@@ -10,7 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
-import { auxRoute, createHandler, createTools, makeDistill, resolveInProject, safeRelativePath, wire } from '../host/surface.js'
+import { auxRoute, createHandler, createTools, guardDecision, makeDistill, resolveInProject, safeRelativePath, wire } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
 import { MEMORY_BRANCH, readContinueQueue, writeContinueQueue } from '../host/core.js'
 import { cleanupAll, isolateHome, makeRepo, readJsonFile } from './helpers.mjs'
@@ -49,6 +49,15 @@ async function call(action, { method = 'GET', body, headers = {}, session, query
 }
 
 describe('surface guards', () => {
+  test('DSH 自带的 web_search/web_fetch 在任何模式下都被硬禁', () => {
+    for (const tool of ['web_search', 'web_fetch']) {
+      const denial = guardDecision(tool, null)
+      assert.ok(denial && /pdsh_research/.test(denial), `${tool} 应被拒并指向 pdsh_research`)
+      assert.ok(guardDecision(tool, { name: 'x', tools: [tool] }), `即使白名单含 ${tool} 也应被拒`)
+    }
+    assert.equal(guardDecision('pdsh_research', null), undefined)
+  })
+
   test('cross-origin requests are refused', async () => {
     const res = await call('state', { headers: { origin: 'http://evil.example' } })
     assert.equal(res.status, 403)

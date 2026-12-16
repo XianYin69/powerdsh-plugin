@@ -201,20 +201,72 @@ export async function activateTarget(target, { fetchImpl = globalThis.fetch } = 
   }
 }
 
-/** 常见安装位置：Edge 优先（Windows 系统自带，Chrome 可能没装）。 */
+/**
+ * 常见安装位置，按平台排：Edge 优先（Windows 自带），再 Chrome/Chromium。
+ * 老版本只有 4 条 Windows 路径，Linux 上必然找不到——现在三个平台都覆盖。
+ */
 export const BROWSER_CANDIDATES = [
+  // Windows
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  // Linux：Debian/Ubuntu 的 /usr/bin 名字 + 常见 /opt 实际路径
+  '/usr/bin/microsoft-edge',
+  '/usr/bin/microsoft-edge-stable',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/opt/google/chrome/chrome',
+  '/opt/microsoft/msedge/msedge',
+  // macOS
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
 ]
 
-export function findBrowserExecutable({ statImpl = (p) => statSync(p), candidates = BROWSER_CANDIDATES } = {}) {
+/** PATH 上的启动名：候选路径都没命中时兜底（apt/flatpak/snap 装法）。 */
+export const BROWSER_PATH_NAMES = [
+  'microsoft-edge-stable', 'microsoft-edge', 'google-chrome-stable', 'google-chrome', 'chromium-browser', 'chromium',
+]
+
+/**
+ * 找可执行文件。先按候选绝对路径找；都没有再沿 PATH 找启动名。
+ * resolvePathImpl 可注入以便测试（默认按 PATH 逐个拼）。
+ */
+export function findBrowserExecutable({
+  statImpl = (p) => statSync(p),
+  candidates = BROWSER_CANDIDATES,
+  pathNames = BROWSER_PATH_NAMES,
+  resolvePathImpl,
+} = {}) {
   for (const candidate of candidates) {
     try {
       if (statImpl(candidate).isFile()) return candidate
     } catch {
       /* not here, try the next */
+    }
+  }
+  const resolve = resolvePathImpl ?? ((name) => {
+    const pathVar = process.env.PATH ?? ''
+    for (const dir of pathVar.split(path.delimiter)) {
+      if (!dir) continue
+      const full = `${dir}${path.sep}${name}`
+      try {
+        if (statImpl(full).isFile()) return full
+      } catch {
+        /* keep looking */
+      }
+    }
+    return null
+  })
+  for (const name of pathNames) {
+    try {
+      const resolved = resolve(name)
+      if (resolved) return resolved
+    } catch {
+      /* keep looking */
     }
   }
   return null
@@ -234,15 +286,16 @@ export async function launchWorkstation(
     exe,
     timeoutMs = DEFAULT_BROWSER_TIMEOUT,
   } = {},
-  { spawnImpl = spawn, statImpl, fetchImpl = globalThis.fetch, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {},
+  { spawnImpl = spawn, statImpl, resolvePathImpl, fetchImpl = globalThis.fetch, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {},
 ) {
+  const find = () => findBrowserExecutable({ statImpl, resolvePathImpl })
   // 幂等：已经在跑就不起第二个。
   const ready = await listTargets({ host, port, timeoutMs: Math.min(timeoutMs, 5000), fetchImpl })
-  if (ready.ok) return { ok: true, alreadyRunning: true, exe: exe ?? findBrowserExecutable({ statImpl }) }
+  if (ready.ok) return { ok: true, alreadyRunning: true, exe: exe ?? find() }
 
-  const resolved = exe || findBrowserExecutable({ statImpl })
+  const resolved = exe || find()
   if (!resolved) {
-    return { ok: false, error: `没找到 Chrome/Edge 可执行文件（探测过：${BROWSER_CANDIDATES.join('；')}）。给 browser.exe 显式指定路径。` }
+    return { ok: false, error: `没找到 Chrome/Edge 可执行文件（探测过：${BROWSER_CANDIDATES.join('；')} 及 PATH）。给 browser.exe 显式指定路径。` }
   }
   if (!profileDir) {
     return { ok: false, error: 'profileDir 未指定：工位必须用独立的 --user-data-dir（默认目录被 Chrome/Edge 136+ 封死了调试端口）' }

@@ -175,7 +175,10 @@ export function summarizeRecentTurns(store, { limit = 20 } = {}) {
     avgIn: Math.round(total.in / count),
     avgOut: Math.round(total.out / count),
     avgCached: Math.round(total.cached / count),
-    cacheHitRate: total.in > 0 ? Math.min(1, total.cached / total.in) : null,
+    // 宿主 usage 的 inputTokens 是 cache miss 部分，cacheReadTokens 是命中部分：
+    // 真实样本里 hit 可以远大于 in（如 in=570/hit=72832），所以命中率分母必须是 in+cached。
+    // 用 in 做分母会把命中率 clamp 到 100%，是假账。
+    cacheHitRate: total.in + total.cached > 0 ? total.cached / (total.in + total.cached) : null,
     topByOut: top ?? null,
     lastTurn: rows[rows.length - 1],
   }
@@ -239,7 +242,10 @@ export function recordCost(store, sample, ms = Date.now(), { keepDays = KEEP_DAY
       if (name < cutoff) delete days[name]
     }
   }
-  return { version: 1, days }
+  // recent 流水与 days 同住一份台账：codeSaving 这类只记 days 的写入也必须把它带回去，
+  // 否则下一次 recordTurnSample 之前的 recent 被抹掉，面板的缓存命中率永远是空/单条。
+  const recent = Array.isArray(store?.recent) ? store.recent.slice(-RECENT_TURNS) : []
+  return { version: 1, days, recent }
 }
 
 export async function writeCostLedger(store) {

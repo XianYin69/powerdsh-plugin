@@ -1,5 +1,64 @@
 # 更新日志
 
+## v0.4.1 — 2026-12-16（安全护栏修补版）
+
+### 新增 pdsh_run 代码策略：执行前静态拒绝灾难级命令
+
+#### 新增
+
+- **`host/exec-policy.js`**：`pdsh_run` 入口的静态扫描（离线、零模型调用）。分两档——`block` 直接拒执行并给出替代写法，`warn` 放行但在结果里明写代价。9 条规则：删根/删家/删通配全量（`rm -rf /`、`rm -rf ~`、`rm -rf "$DIR"`，变量为空即删根）、写块设备与格式化（`mkfs`、`dd of=/dev/sd*`、`wipefs -a`）、fork bomb（引号内的字面量不算）、递归改根权限、**递归 glob 一次性物化全量路径**（`glob.glob(..., recursive=True)`、`list(rglob(...))`）、无边界 `find /`、破坏性 git（`reset --hard`/`clean -fdx`/`push --force`）、无 WHERE 的 `DELETE`/`UPDATE` 与 `DROP`/`TRUNCATE`、`curl | bash`。
+- 判据是「不可逆且几乎必然是错的」，不是「看起来危险」：`rm -rf ./dist`、`rm -rf node_modules`、`npm test | tail -30` 一律放行。一条误拦就会让模型改用更绕、更难审计的方式干活。
+- `test/exec-policy.test.mjs` 17 个用例覆盖两档判定、误拦边界与提示文案。
+
+##### 补齐「不破坏用户环境」类 HARD 规则
+
+护栏目标收窄为一句话：**只保证不破坏用户环境**。新增 5 条 block 规则（均只针对不可逆、几乎无正当用途的写法）：
+
+- `shutdown-reboot`：`shutdown`/`reboot`/`halt`/`poweroff`/`systemctl poweroff|reboot|suspend`/`init 0|6`（日志里出现 `reboot` 字样不算，按命令首词判定）。
+- `kill-user-processes`：杀 PID 1、`pkill`/`killall` 按名字批量杀 `node`/`python`/`bash`/`dsh`/`deepseek`/`chrome`/`msedge`/`plasmashell`。精确 `kill -9 <自己起的 pid>` 放行。
+- `system-config`：写 `>> /etc/*`、`sed -i .../etc/*`、`sysctl -w`、`systemctl enable|disable|mask`、`crontab -`。只读 `/etc` 放行。
+- `system-package`：`apt|apt-get|yum|dnf|zypper install|remove|upgrade...`、`pacman -S|-R|-Syu`。项目内 `npm`/`pip`/`pnpm` 放行。
+- `python-unsafe-exec`：一次性申请超大连续内存（`[0]*10**9`、`bytearray(20 亿)`）、`os.system` 拼破坏性命令；流式遍历放行。
+
+判据始终是「不可逆且几乎必然是错的」：`git reset --hard`、`rm -rf ./dist` 等开发操作照常放行（只警告），不为「看起来危险」误拦。22 条正常命令实测零误拦。
+
+#### 设计结论（重要）
+
+**内存失控不该用运行期轮询来防。** 曾实现 `host/mem-watch.js`（每 500ms 扫 `/proc` 累计进程树 RSS，超阈值 `killTree`），已移除，原因有二：轮询只能事后发现，快分配器能在 500ms 采样间隔内吃掉数 GB，伤害在窗口内已经造成；且该模块的块注释里直接写了通配符路径，其中的 `*/` 组合提前闭合注释，造成模块级语法错误，DSH 宿主 import 时崩溃、插件整体加载失败、`pdsh_*` 工具全部消失。
+
+真正的防线是**执行前静态识别**：`glob.glob(..., recursive=True)` 这条规则能直接挡住那次 6.9G 事故的第一行代码，而轮询挡不住。今后加护栏优先往 `exec-policy.js` 加规则，不要再引入运行期采样式兜底。
+
+### 新增 pdsh_recall：会话消息撤回
+
+#### 新增
+
+- **`pdsh_recall {action, ids?, indices?, root?}`**：会话消息撤回，`list`/`recall`/`restore`/`clear`。撤回清单按 session id 存全局 `~/.dsh/powerdsh/recall.json`（不进项目 git，不碰 session.jsonl）。`agent/pre-step` 钩子里缓存最近消息快照并把已撤回 id 从 `decision.messages` 过滤掉——**模型下一轮真正看不到这些消息**，日志原样保留可追溯；撤回状态读失败 fail-open，不阻断会话。工具数 34 → 35。触发：用户或模型都能调。典型场景：贴错了大段日志/内容，撤掉后不再污染后续上下文。
+- `test/recall.test.mjs` 覆盖状态读写、序号解析、消息过滤、CRLF/边界；wiring 断言同步 35。
+
+### 浏览器探测支持 Linux/macOS
+
+#### 修复
+
+- `host/browser.js` 的 `BROWSER_CANDIDATES` 原来只有 4 条 Windows 路径，Linux 上 `pdsh_run {browser:{action:'launch'}}` 必然报「没找到 Chrome/Edge」。现补齐 Linux（`/usr/bin/microsoft-edge`、`google-chrome`、`chromium`、`/opt/...`）、macOS（`/Applications/...`）路径，并在候选都不中时沿 PATH 兜底（`microsoft-edge`/`google-chrome`/`chromium` 等）。本机实测探测到 `/usr/bin/microsoft-edge`，`launch` 起独立工位 CDP 成功。
+
+### 新增 pdsh_edit，减少对 dsh-tool-fs 的依赖
+
+#### 新增
+
+- **`pdsh_edit {file_path, old_string, new_string, replace_all?, root?}`**：自包含的字面量编辑工具，只用 `node:fs`（`host/edit.js`），不碰 DSH 的 `ctx.fs` 或 fs 观察策略。语义：唯一命中校验（多处命中须 `replace_all=true`）、CRLF 按 `\n` 归一、路径钉在项目根内（拒绝对路径与 `..`）、2MB 字节上限、临时文件 + rename 原子写。`pdsh` 预设里把 DSH `tool-fs` 的 `edit` 关掉（`edit: false`），编辑改走本工具——工具数 33 → 34。保留 DSH 的 `read`/`read_image`/`write`/`glob`/`grep`，只去依赖编辑这一环。
+- `test/edit.test.mjs` 8 例钉住行为；wiring 断言同步 34。
+
+### 彻底禁用 DSH 自带的 web_search/web_fetch，联网统一走 pdsh
+
+#### 变更
+
+- **根因**：DSH 自带的 `web_search` 走 DeepSeek base URL（`/v1/tools/search`），账户欠费时整个模型请求返回 `HTTP 402 Insufficient Balance`，搜索能力直接挂掉；`web_fetch` 同理派生到同一 provider。这类调用还绕开 pdsh 的求解缓存/降级链路。
+- **两层硬禁**：
+  1. `pdsh` 预设的 `cordis.patch.yml` 不再挂载 `tool-web`（模型连工具 schema 都看不到，提示词指引也不注入）；
+  2. `host/surface.js` 的全局 `guardDecision` 增加 `DISABLED_HOST_TOOLS` 集合（`web_search`/`web_fetch`），任何模式、任何预设都拒绝执行，防止 standard 等其他预设把它们带回来。
+- **替代路径**：网页搜索 `pdsh_research`（插件自带原生 HTTP，360 主路 + Bing RSS 兜底，不碰 `ctx.web`）、抓页面 `pdsh_fetch`、浏览器操作 `pdsh_run {browser:{...}}`（CDP 直通，无独立 `pdsh_browser` 工具）。反思续推提示词里的 `web_search` 一并改为 `pdsh_research`/`pdsh_fetch`。
+- `README.md` 工具表顶部加禁用说明；`test/surface.test.mjs` 新增断言覆盖「任何模式下 web_search/web_fetch 都被拒且指向 pdsh_research」。
+
 ## v0.4.0 — 2026-12-15（npm 首发）
 
 以下此前标记「未发布」的内容随 0.4.0 一并发布到 npm registry（`npm i powerdsh`）。

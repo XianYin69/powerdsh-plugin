@@ -9,7 +9,7 @@
 # never takes them away. What `pdsh` adds is the *complement* pdsh needs to be
 # worth anything:
 #
-#   - fs + fs-search      → pdsh_code_map/slice locate, but something must edit;
+#   - fs + fs-search      → read/read_image/write/glob/grep 仍用 DSH；编辑改走自建 pdsh_edit（edit: false 关掉 DSH 的 edit）;
 #   - todo + goal         → the continuation loop needs a plan to continue;
 #   - subagent + workflow → `pdsh_fanout` hands slices to real child agents;
 #   - ask-user            → pdsh treats a question as a pause, not a finish;
@@ -50,6 +50,9 @@
             name: '@deepseek-ai/dsh-tool-fs'
             config:
               applyPatch: false
+              # 编辑走自建 pdsh_edit（只用 node:fs，不依赖 DSH 的 fs 服务/策略）。
+              # 保留 read/read_image/write：读取与整文件覆写仍用 DSH 的成熟实现。
+              edit: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
@@ -139,11 +142,9 @@
             name: '@deepseek-ai/dsh-tool-todo'
             config:
               allowParallelInProgress: true
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              fetch: true
-              searchTimeoutMs: 60000
+          # 不挂 tool-web：DSH 自带的 web_search 走 DeepSeek base URL
+          # (api.deepseek.com/v1/tools/search)，欠费时整个请求 402。
+          # 联网一律走 pdsh_research / pdsh_fetch（插件自带原生 HTTP，不碰 ctx.web）。
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-office

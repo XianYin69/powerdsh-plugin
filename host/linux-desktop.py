@@ -31,6 +31,9 @@ for (var i = 0; i < ws.length; i++) {
         class: String(w.resourceClass || ""),
         pid: w.pid,
         x: g.x, y: g.y, width: g.width, height: g.height,
+        // desktop = 虚拟桌面编号（0 = 所有桌面都可见）。没有它，
+        // "用户切走了" 对 agent 完全不可见，全屏截图只能盲截循环。
+        desktop: (typeof w.desktop === "number") ? w.desktop : null,
         minimized: !!w.minimized,
         active: (workspace.activeWindow === w)
     });
@@ -44,7 +47,8 @@ var path = "__PATH__";
 var w = workspace.activeWindow;
 callDBus(sink, path, sink, "Report", JSON.stringify(w ? {
     id: String(w.internalId), title: String(w.caption || ""),
-    class: String(w.resourceClass || ""), pid: w.pid
+    class: String(w.resourceClass || ""), pid: w.pid,
+    desktop: (typeof w.desktop === "number") ? w.desktop : null
 } : null));
 """
 

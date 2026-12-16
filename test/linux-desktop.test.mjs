@@ -14,6 +14,8 @@ import path from 'node:path'
 import {
   LINUX_READ_OPS,
   LINUX_WRITE_OPS,
+  createMissGuard,
+  desktopPrecheck,
   linuxDesktopSummary,
   linuxInput,
   pickWindow,
@@ -105,4 +107,75 @@ test('probe summary names only the capabilities that exist', () => {
   assert.match(text, /libei/)
   assert.match(text, /AT-SPI/)
   assert.match(text, /spectacle/)
+})
+
+// ---------------------------------------------------------------------------
+// 截图预检（desktopPrecheck）+ 连续 miss 计数（createMissGuard）。
+//
+// 回归：用户切到别的虚拟桌面后，全屏截图里没有目标窗口，模型判定「没看清」
+// 再截一次——盲截循环，每一轮都起 spectacle + 占槽位 + 一次模型往返，反复
+// 打断用户。预检把「目标在哪个桌面」变成确定性事实；miss 计数连 2 次就升级
+// 成 needDecision 停下等人，不给第三次盲截的机会。
+// ---------------------------------------------------------------------------
+
+const wins = [
+  { id: 'A', title: '终端', class: 'konsole', desktop: 1, active: true, minimized: false },
+  { id: 'B', title: 'Firefox', class: 'firefox', desktop: 2, active: false, minimized: false },
+  { id: 'C', title: '编辑器', class: 'kate', desktop: 0, active: false, minimized: false },
+]
+
+test('desktopPrecheck: 目标与当前同桌面 → 放行', () => {
+  const pre = desktopPrecheck(wins, { id: 'A' })
+  assert.equal(pre.ok, true)
+  assert.equal(pre.target.id, 'A')
+  assert.equal(pre.currentDesktop, 1)
+})
+
+test('desktopPrecheck: 目标在别的桌面 → blocked，错误里带两个桌面号', () => {
+  const pre = desktopPrecheck(wins, { id: 'B' })
+  assert.equal(pre.ok, false)
+  assert.equal(pre.blocked, true)
+  assert.equal(pre.targetDesktop, 2)
+  assert.equal(pre.currentDesktop, 1)
+  assert.match(pre.error, /虚拟桌面 2/)
+  assert.match(pre.error, /桌面 1/)
+  assert.match(pre.error, /不要重截/)
+})
+
+test('desktopPrecheck: 目标在所有桌面（desktop 0）→ 放行', () => {
+  const pre = desktopPrecheck(wins, { id: 'C' })
+  assert.equal(pre.ok, true)
+})
+
+test('desktopPrecheck: desktop 未知（null）→ 放行，不因数据缺失拦任务', () => {
+  const stale = [{ id: 'A', title: '终端', desktop: null, active: true }, { id: 'B', title: 'Firefox', desktop: null, active: false }]
+  assert.equal(desktopPrecheck(stale, { id: 'B' }).ok, true)
+})
+
+test('desktopPrecheck: 目标不存在 → no-target（窗口关了/名字错了）', () => {
+  const pre = desktopPrecheck(wins, { title: '不存在' })
+  assert.equal(pre.ok, false)
+  assert.equal(pre.reason, 'no-target')
+  assert.equal(pre.blocked, undefined)
+})
+
+test('desktopPrecheck: 没有活动窗口 → currentDesktop 未知，放行', () => {
+  const noActive = [{ id: 'A', title: '终端', desktop: 3, active: false }]
+  assert.equal(desktopPrecheck(noActive, { id: 'A' }).ok, true)
+})
+
+test('createMissGuard: 连 2 次 blocked，成功后清零', () => {
+  const guard = createMissGuard(2)
+  assert.deepEqual(guard.hit('k1'), { hits: 1, blocked: false })
+  assert.deepEqual(guard.hit('k1'), { hits: 2, blocked: true })
+  // 换目标不连带
+  assert.deepEqual(guard.hit('k2'), { hits: 1, blocked: false })
+  // 清零后重新计数
+  guard.clear('k1')
+  assert.deepEqual(guard.hit('k1'), { hits: 1, blocked: false })
+})
+
+test('createMissGuard: limit 边界（1 = 第一次就停）', () => {
+  const guard = createMissGuard(1)
+  assert.deepEqual(guard.hit('k'), { hits: 1, blocked: true })
 })

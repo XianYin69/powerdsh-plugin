@@ -1,5 +1,17 @@
 # 更新日志
 
+## 未发布（task-005：computer use 大工程）
+
+### 截图止损：目标不在当前虚拟桌面就拦下，连 2 次截不到就停
+
+- **回归**：用户切到别的虚拟桌面后，全屏截图里没有目标窗口，模型判定「没看清」再截一次——盲截循环，每轮都起 spectacle + 占 desktopGate 槽位 + 一次模型往返，反复打断用户；最后自动截不到，轮到用户手动截图。
+- **根因**：`windows` 列表不带桌面信息，`screenshot` 全屏只截**当前虚拟桌面**，两者对不上；「截不到」没有任何停止机制，「同一画面不重截」只是写进 DESKTOP_RULES 的软规则。
+- **修复（三层）**：
+  1. `linux-desktop.py` 的 `WINDOW_SCRIPT`/`ACTIVE_SCRIPT` 给每个窗口加 `desktop` 虚拟桌面编号（0 = 所有桌面可见），`windows` 返回透传——模型看一眼就知道目标在不在当前桌面，不用截图试错。
+  2. `host/linux-desktop.js` 新增纯函数 `desktopPrecheck(windows, target)`：目标在别的桌面 → `blocked:true`，错误里带两个桌面号并明说「全屏截图只截当前桌面，不要重截」；`desktop` 未知或 0（所有桌面可见）放行，不因数据缺失拦任务；目标不存在报 `no-target`（窗口关了/名字错了）。
+  3. `pdsh_desktop` 的 `screenshot` 支持带 `id`/`title`/`className` 定向截图并触发预检；同一目标**连 2 次**预检不过 → `needDecision:true` 停下等人（给「activate 该窗口」或「用户切回去」两条路），不给第三次盲截的机会；成功截图即清零计数（进程内存态，宿主重启归零是正确行为）。
+- `test/linux-desktop.test.mjs` 新增 8 个用例：同桌面放行、异桌面 blocked、desktop 0 放行、null 放行、no-target、无活动窗口放行、miss 计数连 2 停 + 清零、limit=1 边界。
+
 ## v0.4.1 — 2026-12-16（安全护栏修补版）
 
 ### 新增 pdsh_run 代码策略：执行前静态拒绝灾难级命令

@@ -134,6 +134,8 @@ import {
   waitForSlot,
 } from './guard.js'
 import {
+  createMissGuard,
+  desktopPrecheck,
   linuxA11y,
   linuxDesktopProbe,
   linuxDesktopSummary,
@@ -2853,10 +2855,12 @@ export function createTools(ctx) {
       name: 'pdsh_desktop',
       description:
         'Linux 桌面驱动（KDE Wayland：KWin + EIS/libei + AT-SPI；X11 走 AT-SPI/spectacle）：' +
-        'action=probe 看能力；windows 列窗口；a11y 读控件树（文本，零图像成本）；screenshot 截图落本地文件；' +
+        'action=probe 看能力；windows 列窗口（含每个窗口的 desktop 虚拟桌面编号）；a11y 读控件树（文本，零图像成本）；' +
+        'screenshot 截图落本地文件（带 id/title/className 时先做桌面预检：目标不在当前虚拟桌面就拦下并报两个桌面号，' +
+        '同一目标连 2 次截不到直接 needDecision 停下等人，禁止盲截循环）；' +
         'click/key/type/scroll/drag/pointer/activate/close/minimize 是**写操作**，必须带 confirm:true。' +
         '坐标一律是 KWin 逻辑像素（截图默认就是这个尺寸，图上 (x,y) 即点击坐标）。' +
-        '写操作前先 probe/windows/a11y 看清目标；不可逆动作（发送/支付/删除/登录）先问人。',
+        '截图前先 windows 看目标的 desktop 是否等于活动窗口的 desktop；写操作前先 probe/windows/a11y 看清目标；不可逆动作（发送/支付/删除/登录）先问人。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -2877,9 +2881,9 @@ export function createTools(ctx) {
           text: { type: 'string', description: 'type：要输入的文本（ASCII 走 evdev，其余走剪贴板粘贴）' },
           dy: { type: 'number', description: 'scroll：滚轮格数（负 = 向上）' },
           dx: { type: 'number', description: 'scroll：横向格数' },
-          id: { type: 'string', description: 'activate/close/minimize：KWin 窗口 internalId（来自 windows）' },
-          title: { type: 'string', description: '按窗口标题子串找窗口（activate/close/minimize 可替代 id）' },
-          className: { type: 'string', description: '按 WM_CLASS 找窗口' },
+          id: { type: 'string', description: 'activate/close/minimize：KWin 窗口 internalId；screenshot：目标窗口（触发桌面预检）' },
+          title: { type: 'string', description: '按窗口标题子串找窗口（activate/close/minimize/screenshot 可替代 id）' },
+          className: { type: 'string', description: '按 WM_CLASS 找窗口（screenshot 也用于桌面预检）' },
           app: { type: 'string', description: 'a11y：应用名子串' },
           maxDepth: { type: 'number', description: 'a11y：最大深度（默认 8）' },
           limit: { type: 'number', description: 'a11y：最多节点数（默认 200）' },
@@ -2961,6 +2965,9 @@ export function createTools(ctx) {
               y: Math.round(w.y),
               width: Math.round(w.width),
               height: Math.round(w.height),
+              // 虚拟桌面编号（0 = 所有桌面可见）。screenshot 全屏只截当前桌面，
+              // 模型先看这个字段就能发现「目标在别的桌面」，不用截图试错。
+              desktop: w.desktop ?? null,
               minimized: w.minimized,
               active: w.active || (active && active.id === w.id) || false,
             })),
@@ -2977,6 +2984,33 @@ export function createTools(ctx) {
           return reply({ action, ...result })
         }
         if (action === 'screenshot') {
+          // 预检：目标窗口在不在当前虚拟桌面。不在就拦下，不给盲截循环。
+          // 只有带 id/title/className 的「定向截图」才预检；全屏无目标不拦。
+          const target = { id: args.id, title: args.title, className: args.className }
+          const hasTarget = Boolean(target.id || target.title || target.className)
+          if (hasTarget) {
+            const win = await linuxWindows()
+            if (win.ok) {
+              const pre = desktopPrecheck(win.windows, target)
+              if (!pre.ok) {
+                const key = `${root ?? 'default'}:${pre.target?.id ?? pre.target?.title ?? ''}`
+                const { hits, blocked } = missGuard.hit(key)
+                if (blocked) {
+                  // 连续 2+ 次截不到同一目标：升级成 needDecision，停下等人，不给第三次。
+                  return reply({
+                    ok: false,
+                    action,
+                    needDecision: true,
+                    error: `连续 ${hits} 次截不到目标：${pre.error} 这是第 ${hits} 次，已停。` +
+                      `不要再截图。二选一：① 让我 activate 该窗口（写操作，我会带 confirm:true）切到当前桌面；` +
+                      `② 你切回目标所在桌面，回我一句「切好了」我再截。`,
+                  })
+                }
+                return reply({ ok: false, action, blocked: true, error: pre.error, hits })
+              }
+              missGuard.clear(key)
+            }
+          }
           const shot = await linuxScreenshot({ mode: args.mode ?? 'full', maxEdge: args.maxEdge ?? 0 })
           if (shot.ok) {
             await record('screenshot', {
@@ -3720,6 +3754,8 @@ let guardSnapshot = null
 let guardConfigured = { ...DEFAULT_GUARD_CONFIG }
 const execGate = createWorkspaceGate('exec', { perWorkspace: DEFAULT_GUARD_CONFIG.systemGuardMaxExec, globalMax: DEFAULT_GUARD_CONFIG.systemGuardMaxExecGlobal })
 const desktopGate = createWorkspaceGate('desktop', { perWorkspace: DEFAULT_GUARD_CONFIG.systemGuardMaxDesktop, globalMax: DEFAULT_GUARD_CONFIG.systemGuardMaxDesktopGlobal })
+/** 截图连续 miss 计数：同一目标连 2 次预检不过就升级 needDecision 停下等人。 */
+const missGuard = createMissGuard(2)
 const loopGuard = createExecGuard(DEFAULT_GUARD_CONFIG)
 
 function configureGuard(config = {}) {

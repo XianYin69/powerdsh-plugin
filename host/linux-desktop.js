@@ -361,6 +361,69 @@ export function pickWindow(windows, { id, title, className } = {}) {
   return null
 }
 
+/**
+ * 截图预检（纯函数）：目标窗口在不在「当前要截的那块屏幕」上。
+ *
+ * 背景：screenshot 默认全屏只截**当前虚拟桌面**；用户切到别的桌面后，全屏里
+ * 没有目标，模型看到「一张没有目标的图」只会判定没看清再截一次——盲截循环，
+ * 每一轮都打断用户。预检把「目标在哪个桌面」变成确定性事实，一次回清，
+ * 模型不需要用截图去试错。
+ *
+ * 返回：
+ *   { ok:true, target, currentDesktop }            —— 目标可见，可以截
+ *   { ok:false, blocked:true, ... , error }        —— 目标在别的桌面，拦下
+ *   { ok:false, reason:'no-target' , error }       —— 目标根本不存在（窗口关了/名字错了）
+ * desktop 未知（旧数据/null）或 0（所有桌面可见）时放行：宁可截一张，也不因为
+ * 数据缺失拦住正常任务。
+ */
+export function desktopPrecheck(windows, target = {}) {
+  const hit = pickWindow(windows, target)
+  if (!hit) {
+    return { ok: false, reason: 'no-target', error: `no window matched id/title/className; call windows first` }
+  }
+  const targetDesktop = Number.isFinite(hit.desktop) ? hit.desktop : null
+  const active = Array.isArray(windows) ? windows.find((w) => w.active) : null
+  const currentDesktop = active && Number.isFinite(active.desktop) ? active.desktop : null
+  if (targetDesktop === null || currentDesktop === null || targetDesktop === 0 || targetDesktop === currentDesktop) {
+    return { ok: true, target: hit, currentDesktop }
+  }
+  return {
+    ok: false,
+    blocked: true,
+    target: { id: hit.id, title: hit.title, class: hit.class },
+    targetDesktop,
+    currentDesktop,
+    error:
+      `目标「${hit.title || hit.id}」在虚拟桌面 ${targetDesktop}，当前是桌面 ${currentDesktop}；` +
+      `全屏截图只截当前桌面，截到也不会有目标。不要重截同一目标——先 activate 该窗口` +
+      `（写操作，需 confirm:true）把它切到当前桌面，或让用户切回去后再截。`,
+  }
+}
+
+/**
+ * 连续 miss 计数：同一目标连续 N 次预检不过就升级成 needDecision（停下等人），
+ * 不给第三次盲截的机会。进程内存态即可——宿主重启后计数归零是正确行为。
+ */
+export function createMissGuard(limit = 2) {
+  const counts = new Map()
+  return {
+    /** +1 并返回 { hits, blocked }；blocked = 已达上限，这次必须停。 */
+    hit(key) {
+      const k = String(key ?? 'default')
+      const hits = (counts.get(k) ?? 0) + 1
+      counts.set(k, hits)
+      return { hits, blocked: hits >= Math.max(1, limit) }
+    },
+    count(key) {
+      return counts.get(String(key ?? 'default')) ?? 0
+    },
+    /** 成功截到（或目标切换）就清零。 */
+    clear(key) {
+      counts.delete(String(key ?? 'default'))
+    },
+  }
+}
+
 /** 给注入提示用的一句话能力摘要（没有桌面任务时不注入）。 */
 export function linuxDesktopSummary(probe) {
   if (!probe?.ok) return ''

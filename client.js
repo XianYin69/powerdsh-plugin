@@ -639,6 +639,12 @@ window.__ModuleLoader__.load({
       'recall.done': '已撤回',
       'recall.hint': '从后续模型上下文里撤掉这条消息（session 日志仍保留）',
       'recall.undo': '恢复这条消息',
+      'pause.title': '强制暂停',
+      'pause.hint': '立即中断当前正在生成的一轮（等同于 Esc Esc）',
+      'pause.busy': '当前没有在跑的生成',
+      'style.card': '卡片视图',
+      'style.code': '原始代码',
+      'style.hint': '在可视化卡片和原始代码块之间切换',
       'continue.ask': '是否续推？',
       'continue.accept': '继续推进',
       'continue.decline': '不续推',
@@ -937,6 +943,12 @@ window.__ModuleLoader__.load({
       'recall.done': 'Recalled',
       'recall.hint': 'Remove this message from the model context (the session log is kept)',
       'recall.undo': 'Restore this message',
+      'pause.title': 'Stop',
+      'pause.hint': 'Abort the current generation (same as Esc Esc)',
+      'pause.busy': 'No generation running right now',
+      'style.card': 'Card',
+      'style.code': 'Raw',
+      'style.hint': 'Toggle between the visual card and the raw code block',
       'continue.ask': 'Continue?',
       'continue.accept': 'Continue',
       'continue.decline': 'No continue',
@@ -1974,10 +1986,32 @@ window.__ModuleLoader__.load({
         // ------------------------------------------------------------- board
         // ------------------------------------------------------- answer cards
         // A `pdsh` fence in a reply renders as a card (no children => the code
-        // block is fully replaced).
+        // block is fully replaced). 组件自带小切换按钮：点一下回到原始代码块。
         function PdshFence(props) {
           var model = pdshFenceModel(props && props.code)
           var pct = model.progress == null ? null : model.progress
+          var children = props && props.children
+          // 默认渲染卡片；用户点切换后就地换成原始代码块（children 是 slot 内层的默认渲染）。
+          var modeState = React.useState('card')
+          var mode = modeState[0]
+          var setMode = modeState[1]
+          // 流式生成中别让用户卡着切来切去——等 streaming 结束再给按钮。
+          var streaming = !!(props && props.streaming)
+          if (mode !== 'card') {
+            // children 就是默认代码块渲染（DSH 内置 syntax highlight）。没有就自己渲染纯文本。
+            if (children) return h(React.Fragment, null, children)
+            return h('pre', {
+              style: {
+                background: C.layer,
+                border: '1px solid ' + C.line,
+                borderRadius: 7,
+                padding: 10,
+                overflowX: 'auto',
+                fontSize: 12,
+                color: C.text,
+              },
+            }, h('code', null, props && props.code))
+          }
           return h(
             'div',
             {
@@ -1990,8 +2024,35 @@ window.__ModuleLoader__.load({
                 fontSize: 12,
                 color: C.text,
                 lineHeight: 1.6,
+                overflow: 'hidden',
               },
             },
+            // 右上角小切换
+            !streaming && children
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    title: t('style.hint'),
+                    'aria-label': t('style.hint'),
+                    onClick: function () { setMode('code') },
+                    style: {
+                      float: 'right',
+                      height: 18,
+                      padding: '0 6px',
+                      marginLeft: 6,
+                      borderRadius: 4,
+                      border: '1px solid ' + C.line,
+                      background: 'transparent',
+                      color: C.sub,
+                      cursor: 'pointer',
+                      fontSize: 10,
+                      lineHeight: 1,
+                    },
+                  },
+                  t('style.code'),
+                )
+              : null,
             model.title ? h('div', { style: { fontWeight: 600, marginBottom: 6 } }, model.title) : null,
             pct === null
               ? null
@@ -2042,7 +2103,53 @@ window.__ModuleLoader__.load({
         }
 
         // ----------------------------------------------------------- graph view
-        var GRAPH_W = 320
+         // --------------------------------------------------- forced stop button
+         // 挂在 composer.input.right slot（输入框右上），用 DSH 内置的 inputActions.stop()
+         // 中断当前正在生成的一轮，等同于 Esc Esc。
+         function StopButton(props) {
+           var inputActions = props && props.inputActions
+           var sessionId = props && props.sessionId
+           var stopFn = inputActions && typeof inputActions.stop === 'function' ? inputActions.stop : null
+           var busyState = React.useState(false)
+           var busy = busyState[0]
+           var setBusy = busyState[1]
+           if (!sessionId || !stopFn) return null
+           var onClick = React.useCallback(function () {
+             if (busy) return
+             setBusy(true)
+             try { stopFn() } catch (e) {}
+             setTimeout(function () { setBusy(false) }, 600)
+           }, [busy, stopFn])
+           return h(
+             'button',
+             {
+               type: 'button',
+               title: stopFn ? t('pause.hint') : t('pause.busy'),
+               'aria-label': t('pause.title'),
+               disabled: !stopFn || busy,
+               onClick: onClick,
+               style: {
+                 display: 'inline-flex',
+                 alignItems: 'center',
+                 gap: 4,
+                 height: 26,
+                 padding: '0 10px',
+                 borderRadius: 7,
+                 border: '1px solid #c0392b',
+                 background: busy ? '#faeaea' : 'transparent',
+                 color: '#c0392b',
+                 cursor: !stopFn || busy ? 'default' : 'pointer',
+                 fontSize: 12,
+                 whiteSpace: 'nowrap',
+                 opacity: !stopFn || busy ? 0.55 : 1,
+               },
+             },
+             h('span', { style: { fontSize: 13, lineHeight: 1 } }, '■'),
+             t('pause.title'),
+           )
+         }
+
+         var GRAPH_W = 320
         var GRAPH_H = 300
         // The graph pane gets a real box instead of a 300px strip. The zoom range lives
         // at module scope, next to the helpers that clamp it.
@@ -4295,6 +4402,18 @@ window.__ModuleLoader__.load({
         })
 
         ctx.effect(installUserRecallObserver, 'powerdsh: user recall observer')
+
+        ctx.slots.inject('conversation.input.right', function () {
+          return ctx.slots.register(
+            {
+              name: 'conversation.input.right',
+              id: 'powerdsh-stop',
+              order: 900,
+              label: function () { return t('pause.title') },
+            },
+            StopButton,
+          )
+        })
 
         ctx.slots.inject('settings.section', function () {
           return ctx.slots.register(

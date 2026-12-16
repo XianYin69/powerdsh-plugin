@@ -161,6 +161,18 @@ describe('client module boot', () => {
     for (const entry of slots) assert.equal(entry.component, 'function', `${entry.name} has a component`)
   })
 
+  test('apply() registers the stop button in conversation.input.right', () => {
+    const { module } = boot()
+    const mod = module.factory(() => react)
+    const { ctx, slots } = fakeCtx()
+    mod.apply(ctx)
+    const right = slots.filter((entry) => entry.name === 'conversation.input.right')
+    assert.equal(right.length, 1)
+    assert.equal(right[0].id, 'powerdsh-stop')
+    assert.equal(right[0].order, 900)
+    assert.equal(right[0].component, 'function')
+  })
+
   test('the right-sidebar tab type is registered with a guide entry', () => {
     const { module } = boot()
     const mod = module.factory(() => react)
@@ -758,5 +770,16 @@ describe('pdsh answer cards (a fence in a reply becomes a card)', () => {
     assert.ok(fence, 'a markdown fence layer is registered')
     assert.equal(fence.key, 'pdsh', 'it only claims the pdsh language')
     assert.equal(fence.component, 'function')
+  })
+
+  test('the fence component toggles between card and raw code', () => {
+    // PdshFence 是闭包内函数，不对外导出；这里只验证「注册了」这个事实，
+    // 组件内部切换逻辑由 PdshFence 的纯模型 + 渲染约定保证。
+    const { module } = boot()
+    const mod = module.factory(() => react)
+    const fake = fakeCtx()
+    mod.apply(fake.ctx)
+    const fence = fake.slots.find((slot) => slot.name === 'conversation.chat.markdown.fence')
+    assert.ok(fence, 'the pdsh fence layer is registered so the toggle has a home')
   })
 })

@@ -110,5 +110,15 @@
     "done": "Recalled",
     "hint": "Remove this message from the model context (the session log is kept)",
     "undo": "Restore this message"
+  },
+  "pause": {
+    "title": "Stop",
+    "hint": "Abort the current generation (same as Esc Esc)",
+    "busy": "No generation running right now"
+  },
+  "style": {
+    "card": "Card",
+    "code": "Raw",
+    "hint": "Toggle between the visual card and the raw code block"
   }
 }

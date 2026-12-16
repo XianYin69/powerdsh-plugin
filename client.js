@@ -635,6 +635,10 @@ window.__ModuleLoader__.load({
       'toggle.on': 'PowerDSH 已开',
       'toggle.off': 'PowerDSH 已关',
       'toggle.hint': '开关本项目记忆的检索注入与每轮快照',
+      'recall.do': '撤回',
+      'recall.done': '已撤回',
+      'recall.hint': '从后续模型上下文里撤掉这条消息（session 日志仍保留）',
+      'recall.undo': '恢复这条消息',
       'continue.ask': '是否续推？',
       'continue.accept': '继续推进',
       'continue.decline': '不续推',
@@ -929,6 +933,10 @@ window.__ModuleLoader__.load({
       'toggle.on': 'PowerDSH on',
       'toggle.off': 'PowerDSH off',
       'toggle.hint': 'Toggle memory retrieval and turn snapshots for this project',
+      'recall.do': 'Recall',
+      'recall.done': 'Recalled',
+      'recall.hint': 'Remove this message from the model context (the session log is kept)',
+      'recall.undo': 'Restore this message',
       'continue.ask': 'Continue?',
       'continue.accept': 'Continue',
       'continue.decline': 'No continue',
@@ -1265,6 +1273,197 @@ window.__ModuleLoader__.load({
       return function () {
         var index = continueWatchers.indexOf(fn)
         if (index >= 0) continueWatchers.splice(index, 1)
+      }
+    }
+
+    // --------------------------------------------------------- recall button
+    // 每条消息气泡下方的「撤回」按钮：
+    //   - assistant 气泡用 conversation.chat.assistant-actions slot（官方扩展点）。
+    //   - user 气泡没有 slot，靠 MutationObserver 给每条 [data-chat-flow-kind='user']
+    //     末尾挂一个 DOM 按钮（拿到消息 id 就够了）。
+    // 状态存在全局 recall.json（与 pdsh_recall 同一份），点一下就调用 /pdsh/api?action=recall.mutate。
+    var recalledBySession = Object.create(null)   // sessionId → Set<messageId>
+    var activeSessionId = null
+
+    function setRecalled(sessionId, ids) {
+      if (!sessionId) return
+      var set = new Set()
+      ;(Array.isArray(ids) ? ids : []).forEach(function (id) { set.add(String(id)) })
+      recalledBySession[sessionId] = set
+    }
+
+    function isRecalled(messageId) {
+      if (!activeSessionId || !messageId) return false
+      var set = recalledBySession[activeSessionId]
+      return !!(set && set.has(String(messageId)))
+    }
+
+    function mutateRecall(sessionId, messageId, action) {
+      if (!sessionId || !messageId) return Promise.resolve(null)
+      var set = recalledBySession[sessionId] || (recalledBySession[sessionId] = new Set())
+      if (action === 'recall') set.add(String(messageId))
+      else set.delete(String(messageId))
+      return apiPost('recall.mutate', { session: sessionId, action: action, ids: [messageId] })
+        .then(function (res) {
+          if (res && res.recalled) setRecalled(sessionId, res.recalled)
+          return res
+        })
+        .catch(function () {
+          return apiGet('recall.list', { session: sessionId }).then(function (state) {
+            if (state && state.recalled) setRecalled(sessionId, state.recalled)
+          }).catch(function () {})
+        })
+    }
+
+    function AssistantRecallButton(props) {
+      var sessionId = props && props.sessionId
+      var messageId = props && props.messageId
+      if (!sessionId || !messageId) return null
+      var initial = props && typeof props.isRecalled === 'boolean' ? props.isRecalled : isRecalled(messageId)
+      var recalledState = React.useState(initial)
+      var recalled = recalledState[0]
+      var setRecalledState = recalledState[1]
+      var pendingState = React.useState(false)
+      var pending = pendingState[0]
+      var setPending = pendingState[1]
+      React.useEffect(function () {
+        activeSessionId = sessionId
+        setRecalledState(isRecalled(messageId))
+      }, [sessionId, messageId])
+      var onClick = React.useCallback(function () {
+        if (pending) return
+        setPending(true)
+        var nextAction = recalled ? 'restore' : 'recall'
+        mutateRecall(sessionId, messageId, nextAction).then(function () {
+          setRecalledState(nextAction === 'recall')
+          setPending(false)
+        })
+      }, [pending, recalled, sessionId, messageId])
+      var label = recalled ? t('recall.done') : t('recall.do')
+      var title = recalled ? t('recall.undo') : t('recall.hint')
+      return h(
+        'button',
+        {
+          type: 'button',
+          onClick: onClick,
+          disabled: pending,
+          title: title,
+          'aria-label': title,
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            height: 22,
+            padding: '0 8px',
+            marginLeft: 6,
+            borderRadius: 5,
+            border: 'none',
+            background: recalled ? 'var(--dsw-alias-label-tertiary, #5c6570)' : 'transparent',
+            color: recalled ? '#ffffff' : 'var(--dsw-alias-label-tertiary, #5c6570)',
+            cursor: pending ? 'default' : 'pointer',
+            fontSize: 11,
+            lineHeight: 1,
+            opacity: pending ? 0.5 : 1,
+            transition: 'background 120ms ease',
+          },
+        },
+        label,
+      )
+    }
+
+    function installUserRecallObserver() {
+      if (typeof MutationObserver !== 'function') return function () {}
+      function parseFlowKey(key) {
+        if (!key || typeof key !== 'string') return null
+        var m = /^(\d+):(.*)$/.exec(key)
+        if (!m) return null
+        var kindLen = parseInt(m[1], 10)
+        var kind = m[2].slice(0, kindLen)
+        var id = m[2].slice(kindLen)
+        return { kind: kind, id: id }
+      }
+      function applyRecalledStyle(btn, recalled) {
+        btn.dataset.pdshRecalled = recalled ? '1' : '0'
+        btn.textContent = recalled ? t('recall.done') : t('recall.do')
+        btn.title = recalled ? t('recall.undo') : t('recall.hint')
+        if (recalled) {
+          btn.style.background = 'var(--dsw-alias-label-tertiary, #5c6570)'
+          btn.style.color = '#ffffff'
+          btn.style.opacity = '1'
+        } else {
+          btn.style.background = 'transparent'
+          btn.style.color = 'var(--dsw-alias-label-tertiary, #5c6570)'
+          btn.style.opacity = '0.65'
+        }
+      }
+      function addButton(node) {
+        if (!(node instanceof Element)) return
+        if (node.querySelector('.pdsh-recall-user-btn')) return
+        var kind = node.getAttribute('data-chat-flow-kind')
+        if (kind !== 'user' && kind !== 'steering') return
+        var key = node.getAttribute('data-chat-flow-key')
+        var parsed = parseFlowKey(key)
+        if (!parsed || !parsed.id) return
+        var btn = document.createElement('button')
+        btn.type = 'button'
+        btn.className = 'pdsh-recall-user-btn'
+        btn.dataset.pdshMessageId = parsed.id
+        Object.assign(btn.style, {
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          height: 22,
+          padding: '0 8px',
+          margin: '2px 0 0 0',
+          borderRadius: 5,
+          border: 'none',
+          background: 'transparent',
+          color: 'var(--dsw-alias-label-tertiary, #5c6570)',
+          cursor: 'pointer',
+          fontSize: 11,
+          lineHeight: 1,
+          alignSelf: 'flex-end',
+          opacity: '0.65',
+          transition: 'opacity 120ms ease, background 120ms ease',
+        })
+        btn.addEventListener('click', function () {
+          if (!activeSessionId) return
+          var id = btn.dataset.pdshMessageId
+          var currently = btn.dataset.pdshRecalled === '1'
+          var nextAction = currently ? 'restore' : 'recall'
+          mutateRecall(activeSessionId, id, nextAction).then(function () {
+            applyRecalledStyle(btn, nextAction === 'recall')
+          })
+        })
+        var anchor = node.querySelector('.userRow') || node
+        anchor.appendChild(btn)
+        applyRecalledStyle(btn, isRecalled(parsed.id))
+      }
+      function scan(root) {
+        if (!(root instanceof Element) && root !== document) return
+        var list = (root.querySelectorAll || document.querySelectorAll).call(root, '[data-chat-flow-kind="user"], [data-chat-flow-kind="steering"]')
+        for (var i = 0; i < list.length; i += 1) addButton(list[i])
+      }
+      scan(document)
+      var observer = new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i += 1) {
+          var mutation = mutations[i]
+          for (var j = 0; j < mutation.addedNodes.length; j += 1) scan(mutation.addedNodes[j])
+        }
+      })
+      observer.observe(document.body || document.documentElement, { childList: true, subtree: true })
+      var poll = setInterval(function () {
+        if (!activeSessionId) return
+        apiGet('recall.list', { session: activeSessionId }).then(function (state) {
+          if (!state || !state.recalled) return
+          setRecalled(state.session, state.recalled)
+          var rows = document.querySelectorAll('.pdsh-recall-user-btn')
+          rows.forEach(function (b) { applyRecalledStyle(b, isRecalled(b.dataset.pdshMessageId)) })
+        }).catch(function () {})
+      }, 15000)
+      return function () {
+        clearInterval(poll)
+        try { observer.disconnect() } catch (e) {}
       }
     }
 
@@ -4082,6 +4281,20 @@ window.__ModuleLoader__.load({
             ContinuationRunner,
           )
         })
+
+        ctx.slots.inject('conversation.chat.assistant-actions', function () {
+          return ctx.slots.register(
+            {
+              name: 'conversation.chat.assistant-actions',
+              id: 'powerdsh-recall',
+              order: 900,
+              label: function () { return t('recall.do') },
+            },
+            AssistantRecallButton,
+          )
+        })
+
+        ctx.effect(installUserRecallObserver, 'powerdsh: user recall observer')
 
         ctx.slots.inject('settings.section', function () {
           return ctx.slots.register(

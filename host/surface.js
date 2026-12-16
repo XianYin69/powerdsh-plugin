@@ -902,6 +902,26 @@ export function createHandler(ctx, hooks) {
           autoDebug.lastReason = 'consent-decline queued'
           return send(res, 200, { ok: true, decision: 'decline', queued: true, task: task.id })
         }
+        case 'recall.list': {
+          // 客户端气泡按钮用：只读回某会话当前的撤回 id 列表，与 pdsh_recall 同一份状态。
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          const state = await loadRecall(globalDir())
+          return send(res, 200, { ok: true, session: sessionId, recalled: state[sessionId]?.ids ?? [] })
+        }
+        case 'recall.mutate': {
+          // 气泡按钮点一下就撤回/恢复；复用工具侧的同一份 mutateRecall。
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          const action = String(pick('action') ?? 'recall')
+          if (action !== 'recall' && action !== 'restore') {
+            return send(res, 400, { ok: false, error: 'action must be recall or restore' })
+          }
+          const ids = (Array.isArray(body.ids) ? body.ids : []).map(String).filter(Boolean)
+          if (!ids.length) return send(res, 400, { ok: false, error: 'ids is required' })
+          const current = await mutateRecall(globalDir(), sessionId, action === 'recall' ? { recall: ids } : { restore: ids })
+          return send(res, 200, { ok: true, session: sessionId, action, recalled: current })
+        }
         case 'session.toggle': {
           const sessionId = pick('session')
           if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })

@@ -104,5 +104,11 @@
     "pending": "continuation awaiting consent",
     "hint": "This continuation waits for you: \"Continue\" runs it, \"No continue\" drops it and sends the task down the finish path (distil memory and close the task)",
     "failed": "Could not submit the continuation decision"
+  },
+  "recall": {
+    "do": "Recall",
+    "done": "Recalled",
+    "hint": "Remove this message from the model context (the session log is kept)",
+    "undo": "Restore this message"
   }
 }

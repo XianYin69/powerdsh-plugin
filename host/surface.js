@@ -137,6 +137,7 @@ import {
   createMissGuard,
   desktopPrecheck,
   linuxA11y,
+  linuxAtspiAction,
   linuxDesktopProbe,
   linuxDesktopSummary,
   linuxInput,
@@ -2855,17 +2856,18 @@ export function createTools(ctx) {
       name: 'pdsh_desktop',
       description:
         'Linux 桌面驱动（KDE Wayland：KWin + EIS/libei + AT-SPI；X11 走 AT-SPI/spectacle）——只管**动**，截图走 pdsh_vision：' +
-        'action=probe 看能力；windows 列窗口（含每个窗口的 desktop 虚拟桌面编号）；a11y 读控件树（文本，零图像成本）；' +
+        'action=probe 看能力；windows 列窗口（含每个窗口的 desktop 虚拟桌面编号）；a11y 读控件树（文本，零图像成本，每个节点带 actions 可调用动作列表）；' +
+        'invoke 走 AT-SPI doAction **直接触发控件动作**（脚本优先路径：发给应用的事件，不移动用户的鼠标/键盘，a11y 的 actions 里选动作名，写闸门 confirm:true）；' +
         'click/key/type/scroll/drag/pointer/activate/close/minimize 是**写操作**，必须带 confirm:true。' +
         '坐标一律是 KWin 逻辑像素（pdsh_vision 的 shot 默认就是这个尺寸，图上 (x,y) 即点击坐标）。' +
-        '动作前先 windows 看目标的 desktop 是否等于活动窗口的 desktop；写操作前先 probe/windows/a11y 看清目标；不可逆动作（发送/支付/删除/登录）先问人。',
+        '动作顺序：能 invoke（脚本）就不点坐标；动作前先 windows 看目标的 desktop 是否等于活动窗口的 desktop；不可逆动作（发送/支付/删除/登录）先问人。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           action: {
             type: 'string',
-            description: 'probe | windows | a11y | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
+            description: 'probe | windows | a11y | invoke | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
           },
           confirm: { type: 'boolean', description: '写操作必须 true：会真的移动鼠标/敲键盘。' },
           x: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 x' },
@@ -2882,7 +2884,10 @@ export function createTools(ctx) {
           id: { type: 'string', description: 'activate/close/minimize：KWin 窗口 internalId（来自 windows）' },
           title: { type: 'string', description: '按窗口标题子串找窗口（activate/close/minimize 可替代 id）' },
           className: { type: 'string', description: '按 WM_CLASS 找窗口' },
-          app: { type: 'string', description: 'a11y：应用名子串' },
+          app: { type: 'string', description: 'a11y：应用名子串；invoke：目标应用名子串（必填）' },
+          role: { type: 'string', description: 'invoke：控件角色子串（如 "push button"）' },
+          name: { type: 'string', description: 'invoke：控件名称子串（如 "保存"）' },
+          actionName: { type: 'string', description: 'invoke：要触发的动作名（默认 doDefault；a11y 输出里每个节点带 actions 列表）' },
           maxDepth: { type: 'number', description: 'a11y：最大深度（默认 8）' },
           limit: { type: 'number', description: 'a11y：最多节点数（默认 200）' },
           root: { type: 'string', description: 'Optional absolute repository root (defaults to the current workspace root).' },
@@ -2898,7 +2903,7 @@ export function createTools(ctx) {
 
         // 写操作起 KWin 子进程，机器忙时会把桌面拖住。
         // 负载过高直接拒绝；其余情况串行化，绝不让两个驱动叠着跑。
-        const guardedAction = ['a11y', 'cursor', 'click', 'key', 'type', 'scroll', 'drag', 'pointer', 'activate', 'close', 'minimize'].includes(action)
+        const guardedAction = ['a11y', 'cursor', 'invoke', 'click', 'key', 'type', 'scroll', 'drag', 'pointer', 'activate', 'close', 'minimize'].includes(action)
         let deskSlot = null
         if (guardedAction) {
           const g = await currentGuard()
@@ -2990,7 +2995,21 @@ export function createTools(ctx) {
             ok: false,
             action,
             needsConfirm: true,
-            error: `${action} 是写操作：会真的移动鼠标/敲键盘。先用 probe/windows/a11y 确认目标，再带 confirm:true 重试。`,
+            error: `${action} 是写操作：会真的移动鼠标/敲键盘或改变应用状态。先用 probe/windows/a11y 确认目标，再带 confirm:true 重试。`,
+          })
+        }
+
+        // 脚本优先路径：invoke 走 AT-SPI doAction，不占物理输入。放在写闸门之后，
+        // 因为它改变应用状态；错误信息里说明它与 EIS 的区别（不抢鼠标）。
+        if (action === 'invoke') {
+          const result = await linuxAtspiAction({ app: args.app, role: args.role, name: args.name, action: args.actionName }, { confirm: true })
+          if (result.ok) await record('script')
+          return reply({
+            action,
+            ...result,
+            advice: result.ok
+              ? '动作已通过 AT-SPI 发给应用（没有移动你的鼠标）。优先继续用 invoke/脚本，比坐标点击省一半往返。'
+              : undefined,
           })
         }
 

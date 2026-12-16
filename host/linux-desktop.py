@@ -159,6 +159,25 @@ def _component_extent(node, Atspi):
         return None
 
 
+def _node_actions(node):
+    """List invocable action names on a node (script-first path: doAction
+    reaches the app without moving the user's pointer). Empty when absent."""
+    try:
+        act = node.get_action_iface()
+        if act is None:
+            return []
+        n = act.get_n_actions()
+        names = []
+        for i in range(min(n, 6)):
+            try:
+                names.append(str(act.get_action_name(i) or ""))
+            except Exception:
+                pass
+        return names
+    except Exception:
+        return []
+
+
 def a11y(app=None, max_depth=8, limit=200, title_contains=None):
     import gi
     gi.require_version("Atspi", "2.0")
@@ -205,8 +224,10 @@ def a11y(app=None, max_depth=8, limit=200, title_contains=None):
             except Exception:
                 pass
             box = _component_extent(node, Atspi)
+            actions = _node_actions(node)
             nodes.append({"role": str(role), "name": str(name)[:200],
-                          "text": str(text)[:300], "box": box, "depth": depth})
+                          "text": str(text)[:300], "box": box, "depth": depth,
+                          "actions": actions})
             if depth < max_depth:
                 try:
                     count = node.get_child_count()

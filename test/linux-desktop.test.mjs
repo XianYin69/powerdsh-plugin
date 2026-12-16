@@ -16,6 +16,7 @@ import {
   LINUX_WRITE_OPS,
   createMissGuard,
   desktopPrecheck,
+  linuxAtspiAction,
   linuxDesktopSummary,
   linuxInput,
   pickWindow,
@@ -178,4 +179,34 @@ test('createMissGuard: 连 2 次 blocked，成功后清零', () => {
 test('createMissGuard: limit 边界（1 = 第一次就停）', () => {
   const guard = createMissGuard(1)
   assert.deepEqual(guard.hit('k'), { hits: 1, blocked: true })
+})
+
+// ---------------------------------------------------------------------------
+// 脚本优先（slice 2）：AT-SPI doAction 走写闸门，参数透传给输入驱动。
+// 真机验证（do_action 真能触发应用动作、不碰物理输入）不进单测——需要带桌面的
+// Linux；本机已实测：win.toggle-command-palette 两次 invoke 均 ok=true result=true。
+// ---------------------------------------------------------------------------
+
+test('linuxAtspiAction: 没有 confirm 就拒绝，不 spawn 驱动', async () => {
+  const result = await linuxAtspiAction({ app: 'edge', role: 'frame', name: '保存' }, { confirm: false })
+  assert.equal(result.ok, false)
+  assert.equal(result.needsConfirm, true)
+  assert.match(result.error, /confirm:true/)
+})
+
+test('linuxAtspiAction: op=atspi 与查找参数原样透传给输入驱动', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pdsh-atspi-'))
+  const fake = path.join(dir, 'fake-input.py')
+  await fs.writeFile(fake, [
+    'import sys, json',
+    'req=json.loads(sys.stdin.readline())',
+    'print(json.dumps({"ok": True, "op": req["op"], "app": req.get("app"), "role": req.get("role"), "name": req.get("name"), "action": req.get("action")}))',
+  ].join('\n'))
+  const result = await linuxAtspiAction({ app: 'edge', role: 'push button', name: '保存', action: 'doDefault' }, { confirm: true, driver: fake, python: 'python3' })
+  assert.equal(result.ok, true)
+  assert.equal(result.op, 'atspi')
+  assert.equal(result.app, 'edge')
+  assert.equal(result.role, 'push button')
+  assert.equal(result.name, '保存')
+  assert.equal(result.action, 'doDefault')
 })

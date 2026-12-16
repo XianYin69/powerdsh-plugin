@@ -41,12 +41,15 @@ test('screenshot tokens: pixel area / 750, garbage falls back to 1920x1080', () 
 
 test('cheap ladder: text first, pixels last, only the shot carries image tokens', () => {
   const ladder = cheapLadder({ hasUia: true, hasOcr: true })
-  assert.deepEqual(ladder.map((step) => step.step), ['uia', 'ocr', 'plan', 'shot', 'act', 'verify'])
+  assert.deepEqual(ladder.map((step) => step.step), ['script', 'uia', 'ocr', 'plan', 'shot', 'act', 'verify'])
   const imageSteps = ladder.filter((step) => step.imageTokens > 0).map((step) => step.step)
   assert.deepEqual(imageSteps, ['shot'])
   assert.equal(ladder.find((step) => step.step === 'shot').imageTokens, screenshotTokens())
+  // 脚本优先永远排第一：AT-SPI 动作不占鼠标键盘，一次往返做完一串
+  assert.equal(ladder[0].step, 'script')
+  assert.equal(ladder[0].imageTokens, 0)
   const textOnly = cheapLadder({ hasUia: false, hasOcr: false })
-  assert.deepEqual(textOnly.map((step) => step.step), ['plan', 'shot', 'act', 'verify'])
+  assert.deepEqual(textOnly.map((step) => step.step), ['script', 'plan', 'shot', 'act', 'verify'])
 })
 
 test('desktop plan: budget, per-shot cost, planned vs worst-case estimate', () => {

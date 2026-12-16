@@ -33,6 +33,7 @@ export const MAX_HISTORY = 10
 
 /** 计划里给出的硬规则：和注入的提示同一套口径，避免两处说法不一致。 */
 export const DESKTOP_RULES = [
+  '脚本优先：能用 pdsh_desktop {action:"invoke"}（AT-SPI 动作）或脚本直接做的，不做坐标点击；invoke 不占用户的鼠标键盘。',
   '先读文本后截图：UIA/控件树/OCR/DOM 能读到的，不截屏；截图只用于定位或验证。',
   '一张截图按面积计费：只截目标窗口，不截全屏、不截多屏。',
   '同一画面不重截；状态真的变了才补一张。',
@@ -73,6 +74,15 @@ export function screenshotTokens(screen = {}) {
 export function cheapLadder({ hasUia = true, hasOcr = true, screen = DEFAULT_SCREEN } = {}) {
   const shot = screenshotTokens(screen)
   const steps = []
+  // 脚本优先（Skydive 的本质是砍往返）：AT-SPI 动作发给应用、不占物理输入，
+  // 一次规划后整段脚本跑完，中间零截图零往返。这是数量级的省，排第一。
+  steps.push({
+    step: 'script',
+    text: '优先脚本：pdsh_desktop {action:"invoke"}（AT-SPI 动作）/ 一次规划后的动作序列 / CLI',
+    imageTokens: 0,
+    textTokens: 200,
+    why: '动作发给应用，不占用户的鼠标键盘；一次往返做完一串',
+  })
   if (hasUia) {
     steps.push({
       step: 'uia',
@@ -322,6 +332,7 @@ export function computerPromptSection(ledger, { now = Date.now(), windowMs = DES
   const screen = screenOf()
   return [
     '桌面任务省 token（PowerDSH 正在记账）：',
+    '- 脚本优先：pdsh_desktop {action:"invoke"}（AT-SPI 动作）能做的不做坐标点击——不占用户的鼠标键盘。',
     '- 先读文本后截图：UIA/控件树/OCR 能读到的，不截屏；截图只用于定位或验证。',
     '- 一张 ' + screen.width + '×' + screen.height + ' 截图 ≈ ' + summary.perShot + ' tokens；同一画面不重截，状态变了才截。',
     '- 先一次规划到目标，再连续执行；别走一步截一张。',

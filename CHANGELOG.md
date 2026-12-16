@@ -2,6 +2,15 @@
 
 ## 未发布（task-005：computer use 大工程）
 
+### 脚本优先：invoke 直接触发控件动作，不占用户的鼠标键盘
+
+- **真机验证（KDE Wayland）**：AT-SPI doAction 完全可用——`win.toggle-command-palette` 两次 invoke 均 `ok:true result:true`，动作作为事件发给应用，**物理指针/键盘零占用**。这是「不打断用户」的落地，也是 Skydive「砍回路往返」的插件级等价物。
+- **`pdsh_desktop {action:"invoke"}`（新）**：`linuxAtspiAction({app, role?, name?, actionName?}, {confirm:true})` → 输入驱动新增 `atspi` op（`host/linux-desktop-input.py`）：按应用名子串找 AT-SPI 顶层应用，遍历控件树（深度 10），role/name 子串匹配 + 动作名精确匹配，跨候选节点找第一个**真的带目标动作**的（富动作常在更深的 webContents frame 上，外壳 frame 只有 doDefault，不能因排前就判死）；动作不存在时回报该节点可用动作列表。走 confirm:true 写闸门（改变应用状态），错误信息说明与 EIS 的区别。
+- **a11y 输出带 `actions`**：`host/linux-desktop.py` 每个节点新增 `actions` 字段（可调用动作名，最多 6 个）——模型看一眼就知道哪些控件能脚本调用，不用截图试错。
+- **steps 混排**：输入驱动的 `steps` 编排允许 atspi（脚本优先）与 EIS 输入（坐标兜底）混合，atspi 失败即中断。
+- **便宜阶梯改序**：`cheapLadder` 第一步从 uia 改为 `script`（invoke/动作序列/CLI，零图像零往返）——动作发给应用不占物理输入，一次往返做完一串，这是数量级的省。DESKTOP_RULES 与注入提示同步加「脚本优先」条。
+- **测试**：`linuxAtspiAction` 无 confirm 拒绝（不 spawn 驱动）+ op/查找参数原样透传（假驱动）；`cheapLadder` 阶梯顺序钉死 script 第一。
+
 ### pdsh_vision：视觉从 computer use 中分离（第 36 个工具）
 
 - **背景**：`pdsh_desktop` 把「截图 + a11y 读 + 点击 + 记账」混在一件工具里，是「截一张图 → 思考 → 下一步」回合制的物理根源。视觉拆出去之后，图像成本单独记账，动作（脚本）不占图像预算。

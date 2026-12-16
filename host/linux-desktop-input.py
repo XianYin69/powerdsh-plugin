@@ -388,6 +388,126 @@ def do_type(eis, text):
                 pass
 
 
+def atspi_action(req):
+    """Invoke a control's AT-SPI action directly — no physical input.
+
+    This is the "script-first" path: the action reaches the *application* as a
+    D-Bus event, so the user's pointer/keyboard are untouched (unlike EIS ops,
+    which move the real mouse). It still changes app state, so the Node layer
+    gates it behind confirm:true like every other write op.
+
+    Request: {"op":"atspi","app":"edge","role":"push button","name":"Save",
+              "action":"doDefault"}
+      app    — substring of the top-level application name (required)
+      role   — substring match on the node's role name (optional)
+      name   — substring match on the node's accessible name (optional)
+      action — action name to invoke; defaults to "doDefault"
+    Returns the matched node info; no match -> ok:false.
+    """
+    import gi
+
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+
+    app_needle = str(req.get("app") or "").lower()
+    if not app_needle:
+        return {"ok": False, "error": "atspi action needs app（应用名子串）"}
+    role_needle = str(req.get("role") or "").lower()
+    name_needle = str(req.get("name") or "").lower()
+    action_name = str(req.get("action") or "doDefault")
+
+    desktop = Atspi.get_desktop(0)
+    matches = []
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if app is None:
+            continue
+        if app_needle not in (app.get_name() or "").lower():
+            continue
+        stack = [(app, 0)]
+        while stack:
+            node, depth = stack.pop()
+            if node is None:
+                continue
+            try:
+                role = node.get_role_name() or ""
+                name = node.get_name() or ""
+            except Exception:
+                role = name = ""
+            ok_role = not role_needle or role_needle in role.lower()
+            ok_name = not name_needle or name_needle in name.lower()
+            if ok_role and ok_name:
+                try:
+                    act = node.get_action_iface()
+                    n = act.get_n_actions() if act is not None else 0
+                except Exception:
+                    n = 0
+                if n > 0:
+                    matches.append((node, role, name, act, n))
+            if depth < 10:
+                try:
+                    count = node.get_child_count()
+                except Exception:
+                    count = 0
+                for j in range(count - 1, -1, -1):
+                    try:
+                        stack.append((node.get_child_at_index(j), depth + 1))
+                    except Exception:
+                        pass
+    if not matches:
+        return {
+            "ok": False,
+            "error": "no a11y node matched app/role/name（没有可调用动作的节点）；先 pdsh_desktop {action:'a11y'} 看看控件树",
+        }
+    # 精确的（role+name 都给了）优先，其次 name 匹配；同分时动作更多的节点排前
+    # （富动作的 webContents frame 比外壳 frame 更可能是目标）。
+    def score(entry):
+        _, role, name, _, n = entry
+        s = n
+        if role_needle and role_needle in role.lower():
+            s += 1000
+        if name_needle and name_needle in name.lower():
+            s += 500
+        return s
+
+    matches.sort(key=score, reverse=True)
+    # 找第一个真的带目标动作的节点：富动作常在更深的 webContents frame 上，
+    # 外壳 frame 只有 doDefault，不能因为排前面就把整个请求判死。
+    last_error = None
+    for node, role, name, act, n in matches:
+        index = None
+        available = []
+        for j in range(n):
+            try:
+                an = str(act.get_action_name(j) or "")
+                if j < 8:
+                    available.append(an)
+                if an.lower() == action_name.lower():
+                    index = j
+                    break
+            except Exception:
+                pass
+        if index is None:
+            last_error = {
+                "ok": False,
+                "error": f"动作 {action_name} 不在节点 {role}「{name[:60]}」上；该节点可用：{available}",
+                "node": {"role": role, "name": name[:200]},
+            }
+            continue
+        try:
+            done = act.do_action(index)
+        except Exception as exc:
+            return {"ok": False, "error": f"do_action failed: {type(exc).__name__}: {exc}", "node": {"role": role, "name": name[:200]}}
+        return {
+            "ok": True,
+            "node": {"role": role, "name": name[:200]},
+            "action": action_name,
+            # do_action 的返回值意义随应用而异（True/None 都见过），如实带回。
+            "result": done if isinstance(done, (bool, int, str)) else None,
+        }
+    return last_error or {"ok": False, "error": f"动作 {action_name} 不在任何匹配节点上"}
+
+
 def run_op(eis, req):
     op = req.get("op")
     if op == "pointer":
@@ -538,14 +658,33 @@ def run_request(req):
         return {"ok": True, "op": op, "cursor": kwin_window_op("cursor", None)}
     if op == "active":
         return {"ok": True, "op": op, "active": kwin_window_op("active", None)}
+    if op == "atspi":
+        # 脚本优先路径：应用级动作，不碰 EIS/物理输入。单个请求一个节点动作。
+        return atspi_action(req)
     steps = req.get("steps") if op == "steps" else [req]
-    eis = Eis()
+    # steps 里允许混排 atspi（脚本优先）与 EIS 输入（坐标兜底）。
+    remaining = []
+    results = []
     try:
         for step in steps:
-            run_op(eis, step)
-    finally:
-        eis.close()
-    return {"ok": True, "op": op, "steps": len(steps)}
+            if step.get("op") == "atspi":
+                outcome = atspi_action(step)
+                results.append({"op": "atspi", "ok": outcome.get("ok", False)})
+                if not outcome.get("ok"):
+                    break
+            else:
+                remaining.append(step)
+        if remaining:
+            eis = Eis()
+            try:
+                for step in remaining:
+                    run_op(eis, step)
+                results.append({"op": "eis", "ok": True, "steps": len(remaining)})
+            finally:
+                eis.close()
+        return {"ok": True, "op": op, "steps": results}
+    except Exception:
+        raise
 
 
 def main():

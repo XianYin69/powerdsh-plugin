@@ -148,6 +148,18 @@ export async function linuxInput(request, { confirm = false, ...opts } = {}) {
 }
 
 /**
+ * 脚本优先路径：AT-SPI doAction 直接触发控件动作。
+ *
+ * 与 EIS 输入的本质区别：action 是**发给应用的事件**（D-Bus），用户的指针
+ * 和键盘不被占用——这是「不打断用户」的落地。但它仍会改变应用状态，所以
+ * 照旧走 confirm:true 的写闸门。
+ * request: { app, role?, name?, action? } —— app 必填（应用名子串）。
+ */
+export async function linuxAtspiAction(request = {}, { confirm = false, ...opts } = {}) {
+  return linuxInput({ op: 'atspi', ...request }, { confirm, ...opts })
+}
+
+/**
  * 读 KWin 的屏幕拓扑（逻辑尺寸 + 缩放），用于把 spectacle 的物理像素截图
  * 缩回逻辑坐标空间。
  */

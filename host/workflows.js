@@ -9,7 +9,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { dshHome, exists, pdshDir } from './core.js'
+import { dshHome, pdshDir } from './core.js'
 
 export const WORKFLOW_BODY_CAP_CHARS = 8000
 

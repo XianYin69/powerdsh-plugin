@@ -9,7 +9,7 @@
  *   2. 工单 done → 结论蒸馏成记忆节点。
  * 节点格式与任务蒸馏完全一致，所以检索、注入、面板都不用为它开新路径。
  */
-import { GLOBAL_SCOPE, scopeRoot } from './core.js'
+import { scopeRoot } from './core.js'
 import { buildIndex, writeNode } from './memory.js'
 
 const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()

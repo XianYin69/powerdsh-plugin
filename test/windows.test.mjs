@@ -26,6 +26,7 @@ import {
   linuxWindows,
   runDriver,
 } from '../host/linux-desktop.js'
+import { DESKTOP_RULES } from '../host/computer.js'
 import { normalizeVisionError, pythonFor } from '../host/vision.js'
 import { TAR_MISSING_REASON, createBackup, probeTar, resetTarProbe, restoreBackup } from '../host/backup.js'
 import { findBrowserExecutable } from '../host/browser.js'
@@ -181,6 +182,17 @@ test('linux-desktop：非 linux 平台入口早退 unsupported，不 spawn 驱�
   const noConfirm = await linuxInput({ op: 'click' }, { platform: 'win32' })
   assert.equal(noConfirm.unsupported, true)
   assert.equal(noConfirm.needsConfirm, undefined)
+  // 也不该泄露抢占闸门的三态标记（needsUserApproval 是 Linux 桌面语义）
+  const confirmed = await linuxInput({ op: 'click', x: 1, y: 2 }, { confirm: true, userApproved: true, platform: 'win32' })
+  assert.equal(confirmed.unsupported, true)
+  assert.equal(confirmed.needsUserApproval, undefined)
+  assert.equal(confirmed.tier, undefined)
+  assert.match(DESKTOP_UNSUPPORTED_ERROR, /pdsh_run/)
+})
+
+test('DESKTOP_RULES 措辞平台中性：不写死 KDE Wayland，明确 Windows 降级路径', () => {
+  assert.ok(DESKTOP_RULES.some((r) => /平台边界/.test(r) && /Windows/.test(r) && /unsupported/.test(r)))
+  assert.ok(!DESKTOP_RULES.some((r) => /KDE Wayland/.test(r)), '规则不该把 Linux 专属平台写死')
 })
 
 // ------------------------------------------------------------------ vision

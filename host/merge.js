@@ -11,7 +11,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { nodesDir, slug } from './core.js'
+import { slug } from './core.js'
 import { buildIndex, loadIndex, readNodeBody } from './memory.js'
 
 /** 标题归一：去掉日期前缀（2026-12-10 / 2026-12-10-1）、空白与标点。 */

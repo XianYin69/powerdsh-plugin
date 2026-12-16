@@ -357,6 +357,7 @@ export async function runBrowser(
     timeoutMs = DEFAULT_BROWSER_TIMEOUT,
     profileDir,
     exe,
+    userApproved = false,
   } = {},
   { fetchImpl = globalThis.fetch, WebSocketImpl = globalThis.WebSocket, spawnImpl, statImpl, sleepImpl } = {},
 ) {
@@ -391,6 +392,9 @@ export async function runBrowser(
   }
 
   if (action === 'activate') {
+    // 抢占型：CDP /json/activate 会把目标标签/窗口置前，可能盖住用户正在看的窗口。
+    // 与桌面抢占同口径：必须先请示用户，带 userApproved:true 才执行。
+    if (!userApproved) return fail('activate 会把目标标签/窗口置前（抢占前台）。先请示用户，得到同意后带 userApproved:true 重试；只读用 list，交互用 eval。')
     const listed = await listTargets({ host, port, timeoutMs, fetchImpl })
     if (!listed.ok) return `${fail(listed.error)}\n\n${RESCUE_HINT}`
     const picked = pickTarget(listed.targets, target)

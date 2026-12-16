@@ -123,13 +123,18 @@ test('runBrowser.eval 目标不存在时说人话', async () => {
   assert.match(text, /没找到目标页/)
 })
 
-test('runBrowser.activate 走 HTTP 端点把目标页置前', async () => {
+test('runBrowser.activate 是抢占：缺 userApproved 拒绝，带了才走 HTTP 端点置前', async () => {
   const calls = []
   const fetchImpl = async (url) => {
     calls.push(url)
     return { ok: true, status: 200, json: async () => TARGETS, text: async () => 'ok' }
   }
-  const text = await runBrowser({ action: 'activate', target: 'B2' }, { fetchImpl })
+  const denied = await runBrowser({ action: 'activate', target: 'B2' }, { fetchImpl })
+  assert.match(denied, /browser fail/)
+  assert.match(denied, /userApproved/)
+  assert.ok(!calls.some((url) => url.includes('/json/activate/')), '未请示不得置前')
+
+  const text = await runBrowser({ action: 'activate', target: 'B2', userApproved: true }, { fetchImpl })
   assert.match(text, /已置前/)
   assert.ok(calls.some((url) => url.includes(`/json/activate/B2`)))
   assert.match(text, /admin.local\/panel/)

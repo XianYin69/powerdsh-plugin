@@ -35,7 +35,7 @@ import {
 } from './core.js'
 import { authorizeProject, projectStatus } from './project.js'
 import { applyEdit } from './edit.js'
-import { RecallSnapshots, filterRecalled, loadRecall, mutateRecall, setRecallIds } from './recall.js'
+import { RecallSnapshots, filterRecalled, loadRecall, mutateRecall } from './recall.js'
 import { runDoctor } from './doctor.js'
 import { applyQuality, qualityDirective, runQuality, shouldRunQuality } from './quality.js'
 import { readStats, recordStats, summarizeStats } from './stats.js'
@@ -51,13 +51,13 @@ import { formatPolicyBlock, formatPolicyWarnings, scanCode } from './exec-policy
 import { runBrowser } from './browser.js'
 import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
-import { extractTodos, readRules, readTodos, rulesSection, saveTodos, todoSection } from './relay.js'
+import { extractTodos, readTodos, saveTodos, todoSection } from './relay.js'
 import { RULES_CAP_TOKENS, loadRules, rulesSection as rulesDirSection } from './rules.js'
 import { WORKFLOW_BODY_CAP_CHARS, listWorkflows, readWorkflow, workflowIndexSection, workflowsDir } from './workflows.js'
 import { describeUpdate, setUpdateBlocked, updateStatus } from './updater.js'
 import { distillMeeting, distillTicket, workbenchSection } from './fuse.js'
 import { blindSpotLine, blindSpots, buildConsolidatePrompt, runConsolidate } from './consolidate.js'
-import { MAX_DEPTH, RESEARCH_DIR, UNTRUSTED_NOTE, researchDebug, runResearch } from './research.js'
+import { MAX_DEPTH, RESEARCH_DIR, researchDebug, runResearch } from './research.js'
 import { describeConflicts, findConflicts, markConflict, resolveConflict, scanConflicts } from './accommodate.js'
 import { closeMeeting, listMeetings, meetingBrief, nextSpeakers, openMeeting, readMeeting, recordStatement } from './meeting.js'
 import { assignTicket, createTicket, createTicketsFromMeeting, listTickets, moveTicket, readTicket, ticketBoard } from './tickets.js'
@@ -70,13 +70,12 @@ import {
 } from './continue-score.js'
 import { hmrStatus, setHmr } from './hotreload.js'
 import { installMemoryGuard, memoryGuardInstalled, pushWithRetry, syncStatus } from './sync.js'
-import { createReadCache, isReadCall } from './dedup.js'
+import { createReadCache } from './dedup.js'
 import { SKILL_TARGETS, convertSkill, isValidSkillName, listSkills, readSkill, skillsRoot, smsSkeleton, writeSkill } from './skills.js'
 import { callEntity, createEntity, readEntities, routeEntities, smsHomeOf } from './sms.js'
 import {
   estimateSaving,
   leanPromptSection,
-  peakPromptSection,
   peakState,
   readCostLedger,
   recordCost,
@@ -114,8 +113,6 @@ import { isNewTopic } from './similarity.js'
 import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
 import { checkpointNode, eventDelta, mechanicalCompactionSummary, performCompaction, pickCompactionRange } from './compaction.js'
 import {
-  COMPUTER_PLUGIN,
-  COMPUTER_REPO,
   DEFAULT_DESKTOP_BUDGET,
   applyEvent,
   cheapLadder,
@@ -2950,9 +2947,11 @@ export function createTools(ctx) {
         'invoke 走 AT-SPI doAction **直接触发控件动作**（脚本优先路径：发给应用的事件，不移动用户的鼠标/键盘，a11y 的 actions 里选动作名，写闸门 confirm:true）；' +
         'wait 等窗口/事件出现再回来（一次等待代替 N 次轮询截图，超时报 timedOut）；' +
         'steps 是 **burst 动作流**：一次调用按顺序执行最多 20 步（invoke+坐标输入混排），中间零截图零往返，任一步失败即中止报 failedAt，末尾一次窗口列表回读校验；' +
-        'click/key/type/scroll/drag/pointer/activate/close/minimize 是**写操作**，必须带 confirm:true。' +
+        '操作优先级 **脚本 > 静默 > 抢占，抢占必须请示**：invoke/atspi 是脚本（confirm:true，不占用户鼠标键盘）；' +
+        'click/key/type/scroll/drag/pointer/activate/close/minimize 以及含坐标步的 steps 是**抢占型**——会抢前台/接管鼠标键盘，KDE Wayland 下无法后台化，' +
+        '除 confirm:true 外还必须带 userApproved:true（先问过用户并得到同意才带；未带会返回 needsUserApproval，绝不偷偷抢）。' +
         '坐标一律是 KWin 逻辑像素（pdsh_vision 的 shot 默认就是这个尺寸，图上 (x,y) 即点击坐标）。' +
-        '动作顺序：能 invoke（脚本）就不点坐标；动作前先 windows 看目标的 desktop 是否等于活动窗口的 desktop；不可逆动作（发送/支付/删除/登录）先问人。',
+        '动作顺序：能 invoke（脚本）/a11y/CDP 文本就不点坐标；抢占前先 windows 看目标 desktop；不可逆动作（发送/支付/删除/登录）先问人。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -2962,7 +2961,8 @@ export function createTools(ctx) {
             description: 'probe | windows | a11y | invoke | wait | steps | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
           },
           steps: { type: 'array', description: 'steps（burst）：按顺序执行的动作数组，每步一个对象。脚本优先 {op:"invoke",app,role?,name?,actionName?}；坐标兜底 {op:"click",x,y,button?,count?}/{op:"key",keys}/{op:"type",text}/{op:"scroll",x,y,dx,dy}/{op:"drag",from,to}。任一步失败即中止序列并报 failedAt；上限 20 步。', items: { type: 'object' } },
-          confirm: { type: 'boolean', description: '写操作必须 true：会真的移动鼠标/敲键盘。' },
+          confirm: { type: 'boolean', description: '写操作必须 true。脚本(invoke)只需 confirm；抢占型(click/key/type/scroll/drag/pointer/activate/close/minimize、含坐标步的 steps)还要 userApproved。' },
+          userApproved: { type: 'boolean', description: '抢占型操作专用：已经问过用户并得到同意才带 true。未带会返回 needsUserApproval，绝不抢前台。脚本/静默操作忽略此参数。' },
           x: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 x' },
           y: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 y' },
           toX: { type: 'number', description: 'drag 终点 x' },
@@ -3149,7 +3149,7 @@ export function createTools(ctx) {
           if (steps.length > 20) {
             return reply({ ok: false, action, status: 'blocked', error: `一次最多 20 步（给了 ${steps.length}）。太长的序列拆成两段，中间用 wait/a11y 校验。` })
           }
-          const result = await linuxInput({ op: 'steps', steps }, { confirm: true })
+          const result = await linuxInput({ op: 'steps', steps }, { confirm: true, userApproved: args.userApproved === true })
           if (result.ok) await record('action')
           // 末尾校验：一次文本回读（窗口列表），不截图。
           let verify = null
@@ -3198,7 +3198,7 @@ export function createTools(ctx) {
         } else {
           return reply({ ok: false, action, error: `unknown action: ${action}（可用：probe | windows | a11y | invoke | wait | steps | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor）` })
         }
-        const result = await linuxInput(request, { confirm: true })
+        const result = await linuxInput(request, { confirm: true, userApproved: args.userApproved === true })
         if (result.ok) await record('action')
         return reply({ action, ...result })
         } // runDesktopAction
@@ -3514,7 +3514,7 @@ export function createTools(ctx) {
         '默认跑代码：解释器按平台选（Linux/macOS 是 bash，Windows 是 PowerShell），也能 Node / Python / sh，首行 `exit <码> · <耗时> · <解释器>`。' +
         '给 `browser`（对象）就走 CDP 附着本机已开的 Chrome/Edge：`action=list` 列标签页、' +
         '`action=eval` 在目标页执行 JS 并取回结果（读，表达式里写 DOM/变量即写回页面）、' +
-        '`action=activate` 把目标页置前。适合一条命令就能回答的事，一次调用把相关几步串起来跑。',
+        '`action=activate` 把目标页置前（抢占前台，须先请示用户并带 browser.userApproved:true）。适合一条命令就能回答的事，一次调用把相关几步串起来跑。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -3529,7 +3529,7 @@ export function createTools(ctx) {
             description: 'CDP 与浏览器双向直通数据。给了它就忽略 code/shell 等执行面参数。',
             additionalProperties: false,
             properties: {
-              action: { type: 'string', description: 'launch 起独立工位实例（默认目录被 Chrome/Edge 136+ 封了调试端口，这是主路径）| list 列标签页 | eval 在目标页执行 JS 并取回结果 | activate 把目标页置前。默认 list。' },
+              action: { type: 'string', description: 'launch 起独立工位实例（默认目录被 Chrome/Edge 136+ 封了调试端口，这是主路径）| list 列标签页 | eval 在目标页执行 JS 并取回结果 | activate 把目标页置前（抢占，须 userApproved:true）。默认 list。' },
               target: { type: 'string', description: '目标页：id 精确匹配，或 url/title 子串。省略 = 第一个 page。' },
               expression: { type: 'string', description: 'action=eval 时执行的 JS 表达式，returnByValue 取回；表达式里写 DOM/变量即写回页面。' },
               host: { type: 'string', description: 'CDP 主机，默认 127.0.0.1。' },
@@ -3537,6 +3537,7 @@ export function createTools(ctx) {
               timeoutMs: { type: 'number', description: '超时毫秒数，默认 15000。' },
               profileDir: { type: 'string', description: 'launch 用的独立 --user-data-dir；省略 = <DSH_HOME>/powerdsh/browser-profile（固定，登录态持久）。' },
               exe: { type: 'string', description: '浏览器 exe 路径；省略则自动探测 Edge/Chrome 的常见安装位置。' },
+              userApproved: { type: 'boolean', description: 'activate 专用：把目标标签/窗口置前属抢占前台，必须先问过用户并得到同意才带 true；未带会拒绝。list/eval 不需要。' },
             },
           },
         },
@@ -4371,33 +4372,6 @@ function clearAutoTimer(sessionId) {
   }
 }
 
-
-/**
- * Build a complete `UserMessage`. `agent.followup()` persists whatever it is
- * handed, and a message without a real id makes the whole session fail the
- * cold-restore validator — so use the shipped factory and backfill identity.
- */
-async function buildUserMessage(text) {
-  const content = [{ type: 'text', text }]
-  const source = { kind: 'powerdsh' }
-  let message
-  try {
-    const llm = await import('@deepseek-ai/dsh-llm')
-    if (typeof llm?.createUserMessage === 'function') message = llm.createUserMessage({ content, source })
-  } catch {
-    /* module table unavailable: fall through */
-  }
-  if (!message || typeof message.id !== 'string' || !message.id || message.role !== 'user') {
-    message = {
-      ...(message ?? {}),
-      id: (globalThis.crypto?.randomUUID?.() ?? `pdsh-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`),
-      role: 'user',
-      content: Array.isArray(message?.content) ? message.content : content,
-      source: message?.source && typeof message.source === 'object' ? message.source : source,
-    }
-  }
-  return message
-}
 
 export function continuationDirective(task, root, rounds, maxRounds, pressure) {
   const lines = [

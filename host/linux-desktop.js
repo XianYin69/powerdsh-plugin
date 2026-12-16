@@ -39,7 +39,7 @@ const EXEC_TIMEOUT = 20_000
 const SCREENSHOT_TIMEOUT = 20_000
 
 /** 非 Linux 平台没有 KWin/AT-SPI/spectacle：入口先给明确结论，别让 spawn 错误冒充驱动故障。 */
-export const DESKTOP_UNSUPPORTED_ERROR = '当前平台不支持 Linux 桌面驱动（KWin/AT-SPI/spectacle）；Windows 桌面支持需另行实现'
+export const DESKTOP_UNSUPPORTED_ERROR = '当前平台不支持 Linux 桌面驱动（KWin/AT-SPI/spectacle）；Windows 上请用 pdsh_run（pwsh/CLI）、CDP 文本与文件系统工具，桌面驱动仅 Linux 可用'
 
 /**
  * 平台判据（纯函数，platform 可注入）：linux 返回 null，其它平台返回统一的 unsupported 结果。
@@ -155,8 +155,28 @@ export async function linuxA11y({ app, maxDepth = 8, limit = 200, titleContains 
   })
 }
 
-/** 写操作统一从这里走：必须 confirm:true，否则只回一句「要确认」。 */
-export async function linuxInput(request, { confirm = false, ...opts } = {}) {
+/**
+ * 操作分级（用户定调 2026-12-16）：脚本 > 静默 > 抢占，抢占必须请示。
+ *   - script：AT-SPI doAction（invoke）、只读 cursor —— 事件发给应用/只读，不占用户鼠标键盘，走原有 confirm 闸门。
+ *   - silent：截图、a11y/OCR 文本 —— 不碰前台，正常做。
+ *   - preemptive：EIS 坐标输入与 KWin 窗口操作 —— Wayland 下无法后台化，会移动用户鼠标/键盘或切前台，必须 userApproved:true。
+ */
+/** 纯函数：给一个输入请求定级，供闸门与单测共用。 */
+export function approvalTier(request = {}) {
+  const op = request?.op
+  if (op === 'steps') {
+    const steps = Array.isArray(request.steps) ? request.steps : []
+    // 全是 atspi 步 = 脚本；含任一 EIS 步 = 抢占（会动用户鼠标/键盘）。
+    return steps.some((s) => s && s.op !== 'atspi') ? 'preemptive' : 'script'
+  }
+  if (op === 'atspi' || op === 'cursor') return 'script'
+  // 抢占型恰好就是既有写操作全集（click/key/.../minimize），复用一份定义，别抄第二份数组。
+  if (LINUX_WRITE_OPS.includes(op)) return 'preemptive'
+  return 'silent'
+}
+
+/** 写操作统一从这里走：必须 confirm:true；抢占类还要 userApproved:true（先请示用户）。 */
+export async function linuxInput(request, { confirm = false, userApproved = false, ...opts } = {}) {
   const unsupported = desktopUnsupported(opts?.platform)
   if (unsupported) return unsupported
   if (!confirm) {
@@ -164,6 +184,18 @@ export async function linuxInput(request, { confirm = false, ...opts } = {}) {
       ok: false,
       needsConfirm: true,
       error: `写操作 ${request?.op ?? '?'} 需要 confirm:true：它会真的移动鼠标/敲键盘。先确认目标窗口与动作，再带 confirm 重试。`,
+    }
+  }
+  const tier = approvalTier(request)
+  if (tier === 'preemptive' && !userApproved) {
+    return {
+      ok: false,
+      needsUserApproval: true,
+      tier,
+      op: request?.op ?? '?',
+      error:
+        `${request?.op ?? '?'} 会移动你的鼠标/键盘或切换前台窗口（KDE Wayland 下无法后台化）。` +
+        `优先用 invoke/脚本或 a11y/CDP 文本路径；确需抢占，先请示用户，得到同意后带 userApproved:true 重试。`,
     }
   }
   return runDriver({ driver: LINUX_INPUT_DRIVER, request, ...opts })

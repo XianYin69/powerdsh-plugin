@@ -2,6 +2,13 @@
 
 ## 未发布（task-005：computer use 大工程）
 
+### 操作优先级：脚本 > 静默 > 抢占，抢占必须请示（含 Windows 降级）
+
+- **三档闸门**：`pdsh_desktop` 的操作按用户定调分三级——`invoke`/AT-SPI 与只读 `cursor` 是脚本（`confirm:true` 即可，不占用户鼠标键盘），截图/OCR 是静默（不碰前台），`click/key/type/scroll/drag/pointer/activate/close/minimize` 与含坐标步的 `steps` 是抢占型（会抢前台/接管输入，Wayland 下无法后台化）。抢占型除 `confirm:true` 还须 `userApproved:true`——先请示用户拿到同意才带，未带返回 `needsUserApproval`，绝不偷偷抢。
+- **浏览器同口径**：`pdsh_run.browser` 的 `action=activate` 也按抢占处理，缺 `browser.userApproved:true` 直接拒绝，不碰 CDP `/json/activate/`。
+- **提示与测试**：`DESKTOP_RULES`、完整注入段、短能力段统一三档口径；`approvalTier()` 纯函数钉死分级，`test/linux-desktop.test.mjs` + `test/browser.test.mjs` 覆盖闸门（全量 841）。
+- **Windows 降级适配**：桌面驱动（`pdsh_desktop`/`pdsh_vision`）仅 Linux，非 linux 入口 early-return `unsupported`（不 spawn 驱动）；`DESKTOP_RULES` 与 `DESKTOP_UNSUPPORTED_ERROR` 措辞平台中性，README 写明 Windows 改用 `pdsh_run`（pwsh/CLI）与 CDP 文本。`test/windows.test.mjs` 补断言：win32 下抢占闸门三态不泄露、规则不含 KDE 专属措辞（Windows 无实机，仅 win32 形状单测覆盖）。
+
 ### burst 动作流：一次调用 20 步，中间零截图零往返
 
 - **`pdsh_desktop {action:"steps", steps:[...]}`（新，写闸门 confirm:true）**：按声明顺序执行最多 20 步——脚本优先 `{op:"invoke",app,role?,name?,actionName?}`（AT-SPI，不占物理输入）与坐标兜底 `{op:"click"|"key"|"type"|"scroll"|"drag"}` 混排；**任一步失败即中止整个序列**并报 `failedAt`（后续步骤依赖前面的状态，盲跑只会踩得更深）；末尾一次窗口列表回读做文本校验（不截图）。10 步任务从 ~20 次往返压成 1 次。

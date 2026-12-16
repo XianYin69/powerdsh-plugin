@@ -33,7 +33,10 @@ export const MAX_HISTORY = 10
 
 /** 计划里给出的硬规则：和注入的提示同一套口径，避免两处说法不一致。 */
 export const DESKTOP_RULES = [
-  '脚本优先：能用 pdsh_desktop {action:"invoke"}（AT-SPI 动作）或脚本直接做的，不做坐标点击；invoke 不占用户的鼠标键盘。',
+  '操作优先级：脚本 > 静默 > 抢占，抢占必须请示。能 invoke/脚本/a11y/CDP 文本做的，不点坐标、不切前台。',
+  '脚本=pdsh_desktop {action:"invoke"}（AT-SPI 动作，confirm:true，不占用户鼠标键盘）；静默=pdsh_vision 截图/OCR（不碰前台）。',
+  '抢占=click/key/type/scroll/drag/pointer/activate/close/minimize 或含坐标步的 steps：会接管鼠标键盘/切前台，无法后台化，除 confirm:true 还要 userApproved:true——必须先问过用户拿到同意才带，未带会被拒（needsUserApproval）。',
+  '平台边界：pdsh_desktop/pdsh_vision 的桌面驱动只支持 Linux；Windows 上这些工具 early-return unsupported，改用 pdsh_run（pwsh/CLI）、CDP 文本与文件系统工具，不要试图在 Windows 上找桌面驱动。',
   '先读文本后截图：UIA/控件树/OCR/DOM 能读到的，不截屏；截图只用于定位或验证。',
   '一张截图按面积计费：只截目标窗口，不截全屏、不截多屏。',
   '同一画面不重截；状态真的变了才补一张。',
@@ -332,7 +335,7 @@ export function computerPromptSection(ledger, { now = Date.now(), windowMs = DES
   const screen = screenOf()
   return [
     '桌面任务省 token（PowerDSH 正在记账）：',
-    '- 脚本优先：pdsh_desktop {action:"invoke"}（AT-SPI 动作）能做的不做坐标点击——不占用户的鼠标键盘。',
+    '- 优先级 脚本 > 静默 > 抢占（抢占必须先请示）：invoke/脚本不占鼠标键盘；截图/OCR 静默；click/key/activate 等抢占要问过用户再带 userApproved:true。',
     '- 桌面返回带三态 status：done=做完；blocked=被拦（换路径，别原地重试）；needDecision=必须停下问人。',
     '- 等应用/等状态用 pdsh_desktop {action:"wait", app|title, timeoutMs}：一次等待代替 N 次轮询截图；超时不要再等同一条件。',
     '- 先读文本后截图：UIA/控件树/OCR 能读到的，不截屏；截图只用于定位或验证。',
@@ -352,7 +355,8 @@ export function computerCapabilitySection(plugin, ledger, { now = Date.now(), li
   if (linux) {
     lines.push(
       '这台机器是 Linux 桌面，PowerDSH 自带驱动：pdsh_desktop（动）+ pdsh_vision（看）+ pdsh_computer（预算）。',
-      '- 先读文本（pdsh_desktop a11y 控件树 / pdsh_vision ocr）再截图；写操作（click/key/type/scroll/drag/activate/close）必须带 confirm:true，发送/支付/删除/登录前先问人。',
+      '- 优先级 脚本 > 静默 > 抢占，抢占必须请示：invoke（脚本，confirm:true）不占鼠标键盘；截图/OCR（静默）不碰前台；click/key/type/activate 等抢占型除 confirm:true 还要先问用户、带 userApproved:true（未带返回 needsUserApproval）。',
+      '- 先读文本（pdsh_desktop a11y 控件树 / pdsh_vision ocr）再截图；发送/支付/删除/登录等不可逆动作前先问人。',
       '- 截图走 pdsh_vision {action:"shot"}（带 id/title/className 定向截图会先做桌面预检）；图片不进上下文，只有明确需要才 read_image。',
       '- 坐标是 KWin 逻辑像素：shot 默认逻辑 1:1，图上 (x,y) 即点击坐标。',
     )
@@ -412,18 +416,6 @@ export async function detectComputerPlugin({ home = null, fresh = false } = {}) 
   }
   pluginCache = { at: now, home: base, value }
   return value
-}
-
-/** 面板/state 用的一行投影：把台账压成最小的数。 */
-export function computerLine(summary) {
-  if (!summary) return ''
-  if (!summary.run) return ''
-  const split = summary.kindsText ? '（' + summary.kindsText + '）' : ''
-  return '桌面 ' + summary.used + '/' + summary.budget + ' 截图' + split + ' ≈ ' + summary.tokens + ' tok'
-}
-
-export function computerStatePath(root) {
-  return computerPath(root)
 }
 
 export { nowIso }

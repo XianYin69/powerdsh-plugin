@@ -14,6 +14,7 @@ import path from 'node:path'
 import {
   LINUX_READ_OPS,
   LINUX_WRITE_OPS,
+  approvalTier,
   createMissGuard,
   desktopPrecheck,
   linuxAtspiAction,
@@ -42,6 +43,32 @@ test('write ops are gated: without confirm it refuses and never spawns a driver'
   assert.equal(result.ok, false)
   assert.equal(result.needsConfirm, true)
   assert.match(result.error, /confirm:true/)
+})
+
+test('优先级 脚本 > 静默 > 抢占：invoke/纯 atspi steps 是脚本，坐标步/窗口操作是抢占', () => {
+  assert.equal(approvalTier({ op: 'atspi', app: 'edge' }), 'script')
+  assert.equal(approvalTier({ op: 'cursor' }), 'script')
+  assert.equal(approvalTier({ op: 'probe' }), 'silent')
+  assert.equal(approvalTier({ op: 'click', x: 1, y: 2 }), 'preemptive')
+  assert.equal(approvalTier({ op: 'activate', id: 'x' }), 'preemptive')
+  assert.equal(approvalTier({ op: 'key', keys: 'Return' }), 'preemptive')
+  assert.equal(approvalTier({ op: 'steps', steps: [{ op: 'atspi', app: 'edge' }, { op: 'atspi', app: 'edge' }] }), 'script')
+  assert.equal(approvalTier({ op: 'steps', steps: [{ op: 'atspi', app: 'edge' }, { op: 'click', x: 1, y: 2 }] }), 'preemptive')
+})
+
+test('抢占型操作必须先请示：confirm 够了也不能抢，缺 userApproved 返回 needsUserApproval', async () => {
+  const click = await linuxInput({ op: 'click', x: 1, y: 2 }, { confirm: true })
+  assert.equal(click.ok, false)
+  assert.equal(click.needsUserApproval, true)
+  assert.equal(click.tier, 'preemptive')
+  assert.match(click.error, /userApproved/)
+  const mixed = await linuxInput({ op: 'steps', steps: [{ op: 'click', x: 1, y: 2 }] }, { confirm: true })
+  assert.equal(mixed.needsUserApproval, true)
+  // 纯脚本步骤不带 userApproved 不该被闸门拦——它会在 runDriver 阶段因假 python 失败，
+  // 但绝不能返回 needsUserApproval。
+  const script = await linuxInput({ op: 'steps', steps: [{ op: 'atspi', app: 'edge' }] }, { confirm: true, python: 'definitely-not-a-python' })
+  assert.equal(script.needsUserApproval, undefined, '脚本步骤不该要 userApproved')
+  assert.match(script.error, /no python|ENOENT/)
 })
 
 test('read and write op lists are disjoint and cover the documented set', () => {
@@ -259,7 +286,7 @@ test('linuxInput steps: burst 序列原样透传（fake driver）', async () => 
       { op: 'click', x: 100, y: 200 },
       { op: 'key', keys: 'ctrl+s' },
     ],
-  }, { confirm: true, driver: fake, python: 'python3' })
+  }, { confirm: true, userApproved: true, driver: fake, python: 'python3' })
   assert.equal(result.ok, true)
   assert.equal(result.count, 3)
   assert.deepEqual(result.ops, ['invoke', 'click', 'key'])

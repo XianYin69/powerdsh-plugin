@@ -300,14 +300,6 @@ export async function writeJson(p, value) {
   await writeText(p, `${JSON.stringify(value, null, 2)}\n`)
 }
 
-export async function listDir(p) {
-  try {
-    return await fs.readdir(p, { withFileTypes: true })
-  } catch {
-    return []
-  }
-}
-
 export const nowIso = () => new Date().toISOString()
 
 export function slug(input, max = 48) {

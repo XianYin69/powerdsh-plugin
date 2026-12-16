@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+
+<svg
+   width="210mm"
+   height="297mm"
+   viewBox="0 0 210 297"
+   version="1.1"
+   id="svg1"
+   inkscape:version="1.4.3 (0d15f75042, 2025-12-25)"
+   sodipodi:docname="pdsh_icon.svg"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview1"
+     pagecolor="#505050"
+     bordercolor="#ffffff"
+     borderopacity="1"
+     inkscape:showpageshadow="0"
+     inkscape:pageopacity="0"
+     inkscape:pagecheckerboard="1"
+     inkscape:deskcolor="#505050"
+     inkscape:document-units="mm"
+     inkscape:zoom="0.53585436"
+     inkscape:cx="346.17615"
+     inkscape:cy="567.31833"
+     inkscape:window-width="1707"
+     inkscape:window-height="1004"
+     inkscape:window-x="0"
+     inkscape:window-y="0"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svg1" />
+  <defs
+     id="defs1" />
+  <g
+     inkscape:label="图层 1"
+     inkscape:groupmode="layer"
+     id="layer1" />
+  <path
+     d="m 77.506,22.55505 a 61.79019,61.79019 0 0 0 -61.578789,58.548142 61.79019,61.79019 0 0 0 -0.127043,1.93974 V 87.590541 248.5462 H 37.776935 V 131.67116 A 61.79019,61.79019 0 0 0 77.506,146.13539 61.79019,61.79019 0 0 0 139.29617,84.345235 61.79019,61.79019 0 0 0 77.506,22.55505 Z m 0,21.089602 A 40.330124,40.330124 0 0 1 117.83527,83.975022 40.330124,40.330124 0 0 1 77.506,124.3054 40.330124,40.330124 0 0 1 37.776935,90.913612 a 40.330124,40.330124 0 0 1 -0.601307,-6.93859 40.330124,40.330124 0 0 1 0.102965,-2.87183 40.330124,40.330124 0 0 1 40.227416,-37.45854 z"
+     style="fill:#00e0d2;fill-opacity:1;stroke-width:0.560782"
+     id="path4" />
+  <path
+     d="m 88.25264,154.35888 a 46.831827,46.831827 0 0 0 -3.382222,0.12378 46.831827,46.831827 0 0 0 -43.430013,46.7082 46.831827,46.831827 0 0 0 43.430013,46.70817 46.831827,46.831827 0 0 0 3.401937,0.12378 H 136.15029 V 154.35888 H 88.292069 Z"
+     style="fill:#009ee0;stroke-width:0.306973"
+     id="path6" />
+  <rect
+     style="fill:#00e0a1;fill-opacity:1;stroke-width:0.560782"
+     id="rect6"
+     width="37.151505"
+     height="219.2462"
+     x="145.04587"
+     y="28.253447" />
+</svg>

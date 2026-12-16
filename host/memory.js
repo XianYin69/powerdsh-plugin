@@ -379,7 +379,94 @@ export async function search(root, query, limit = 10) {
     }
   }
   scored.sort((x, y) => y.score - x.score || String(y.created).localeCompare(String(x.created)))
-  return scored.slice(0, Math.max(1, Math.min(limit, 50)))
+  // 上限放宽到 500（原 50）：看板与深度检索一次拿全，别让「50 条上限」截断结果。
+  return scored.slice(0, Math.max(1, Math.min(limit, 500)))
+}
+
+// ------------------------------------------------------------ usage feedback
+
+/** 使用反馈台账：检索命中与取全文分开记。「长期命中却从不取全文」= 写了没人用。 */
+export const usagePath = (root) => path.join(pdshDir(root), 'usage.json')
+
+export async function loadUsage(root) {
+  const raw = await readJson(usagePath(root), null)
+  const nodes = raw && typeof raw === 'object' && raw.nodes && typeof raw.nodes === 'object' ? raw.nodes : {}
+  return { version: 1, nodes }
+}
+
+export async function saveUsage(root, usage) {
+  await fs.mkdir(pdshDir(root), { recursive: true })
+  await writeJson(usagePath(root), usage)
+}
+
+const usageEntry = (entry) => ({
+  hits: Math.max(0, Math.round(Number(entry?.hits) || 0)),
+  gets: Math.max(0, Math.round(Number(entry?.gets) || 0)),
+  lastHitAt: entry?.lastHitAt || null,
+  lastGetAt: entry?.lastGetAt || null,
+})
+
+/** 台账上限：按最近命中排，只留 keep 条，防膨胀。 */
+const trimUsage = (nodes, keep = 2000) => {
+  const rows = Object.entries(nodes).sort((a, b) => String(b[1]?.lastHitAt ?? '').localeCompare(String(a[1]?.lastHitAt ?? '')))
+  return rows.length <= keep ? nodes : Object.fromEntries(rows.slice(0, keep))
+}
+
+/** 记一次检索命中（pdsh_memory_search 的命中 id）。失败不影响检索本身。 */
+export async function recordHit(root, ids, { at = nowIso(), keep = 2000 } = {}) {
+  const list = [...new Set((Array.isArray(ids) ? ids : [ids]).map(String).filter(Boolean))]
+  if (!list.length) return { ok: false, recorded: 0 }
+  const usage = await loadUsage(root)
+  for (const id of list) {
+    const prev = usageEntry(usage.nodes[id])
+    usage.nodes[id] = { ...prev, hits: prev.hits + 1, lastHitAt: at }
+  }
+  usage.nodes = trimUsage(usage.nodes, keep)
+  await saveUsage(root, usage)
+  return { ok: true, recorded: list.length }
+}
+
+/** 记一次取全文（pdsh_memory_get）：这是「这条记忆帮上忙」的最强本地信号。 */
+export async function recordGet(root, id, { at = nowIso(), keep = 2000 } = {}) {
+  const key = String(id ?? '').trim()
+  if (!key) return { ok: false, recorded: 0 }
+  const usage = await loadUsage(root)
+  const prev = usageEntry(usage.nodes[key])
+  usage.nodes[key] = { ...prev, gets: prev.gets + 1, lastGetAt: at }
+  usage.nodes = trimUsage(usage.nodes, keep)
+  await saveUsage(root, usage)
+  return { ok: true, recorded: 1 }
+}
+
+/**
+ * 使用反馈：命中多次却从未取全文 = 检索到也不看，这条记忆没在帮忙。
+ * 距最后一次命中超过 staleDays 且无 get 正反馈的 live 节点列为 stale 候选，
+ * 由 pdsh_memory_verify {mark:true} 落标记（复用 drift 的 withStaleFlag）。
+ */
+export function usageFeedback(index, usage, { staleDays = 14, minUnreadHits = 3, now = Date.now() } = {}) {
+  const entries = Array.isArray(index) ? index : []
+  const nodes = usage?.nodes && typeof usage.nodes === 'object' ? usage.nodes : {}
+  const out = []
+  for (const entry of entries) {
+    if (String(entry.superseded ?? '').trim() || String(entry.stale ?? '').trim()) continue
+    const stat = usageEntry(nodes[entry.id])
+    const unreadHits = Math.max(0, stat.hits - stat.gets)
+    if (stat.hits === 0 || unreadHits < minUnreadHits) continue
+    const lastHit = stat.lastHitAt ? Date.parse(stat.lastHitAt) : NaN
+    const lastGet = stat.lastGetAt ? Date.parse(stat.lastGetAt) : NaN
+    if (!Number.isFinite(lastHit) || now - lastHit < staleDays * 24 * 3600 * 1000) continue
+    if (Number.isFinite(lastGet) && lastGet >= lastHit) continue
+    out.push({
+      id: entry.id,
+      title: entry.title,
+      hits: stat.hits,
+      unreadHits,
+      lastHitAt: stat.lastHitAt,
+      lastGetAt: stat.lastGetAt,
+      verdict: 'stale-candidate',
+    })
+  }
+  return out
 }
 
 /**

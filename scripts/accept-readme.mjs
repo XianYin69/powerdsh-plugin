@@ -124,7 +124,7 @@ check(
   'README 工具表 = 实际注册的工具',
   `README ${documentedTools.length} / 注册 ${registered.length}`,
 )
-check(registered.length === 36, '工具数量为 36', String(registered.length))
+check(registered.length === 37, '工具数量为 37', String(registered.length))
 
 const handlerSource = surface.createHandler({}, {}).toString()
 const actions = [...handlerSource.matchAll(/case '([a-z.]+)':/g)].map((match) => match[1])

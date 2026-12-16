@@ -96,13 +96,19 @@ import {
   injectText,
   trimJournal,
   loadIndex,
+  loadUsage,
   readNode,
   readNodeBody,
+  recordGet,
+  recordHit,
   search,
   startTask,
   upsertNode,
+  usageFeedback,
   writeNode,
 } from './memory.js'
+import { readText } from './read.js'
+import { createUpgradeRouter, upgradeKeyOf } from './upgrader.js'
 import { readRegistry } from './core.js'
 import { isNewTopic } from './similarity.js'
 import { buildDistillPrompt, parseDistilledNodes } from './distill.js'
@@ -330,6 +336,7 @@ const CODING_POLICY = [
   '- 改代码前先 `pdsh_code_map`（默认 delta：只列上次以来变化的文件）或 grep 定位，不要先整文件读。',
   '- 看具体实现用 `pdsh_code_slice {file, symbol}`（返回该符号 + 文件符号表 + 总行数）；只在新建文件或确实要通读大文件时才整读。',
   '- 改代码用 `pdsh_edit {file_path, old_string, new_string}` 做最小 patch（自建、唯一命中校验、原子写）；不重写整个文件，不复制大段未改内容回上下文。',
+  '- 读文件用 `pdsh_read {file_path, offset, limit}`（行号+\\t 格式，路径限项目根内，二进制/超大文件拒绝）；pdsh_edit 只写不读，两者配套。',
   '- 运行命令与测试只看失败摘要：命令后面接 2>&1 | tail -30，别把整份日志灌进来。',
   '- 同一个文件同一处不要重复读；文件没变就复用已有信息（`pdsh_code_map` 会把未变文件标成 unchanged）。',
   '- 改完只报：改了哪些文件、为什么、验证命令与结果；不要复述 diff 全文。',
@@ -693,6 +700,7 @@ export function createHandler(ctx, hooks) {
               calibration: reflectDebug.calibration ?? calibrationReport(await readScoreLedger().catch(() => null)),
             },
             cost: { ...summarizeCost(await readCostLedger(), Date.now(), { weekendValley: (status?.config?.peakWeekendValley ?? true) !== false }), debug: { ...costDebug } },
+            upgrade: upgradeRouter.snapshot(),
             guard: {
               ...guardNow,
               sample: guardNow.sample ?? null,
@@ -1255,13 +1263,15 @@ async function sessionRoot(ctx, exec) {
  * money, and a broken callback here would silently fall back to the auto node.
  */
 export function makeDistill(ctx, exec, config) {
-  return async ({ task, summary, journal }) => {
+  const runOnce = async ({ task, summary, journal }) => {
     const llm = ctx?.llm ?? (typeof ctx?.get === 'function' ? ctx.get('llm') : undefined)
     if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
     const context = exec?.agent?.session?.requestContext?.()
     const aux = auxRoute(config)
-    const provider = aux?.provider ?? context?.provider
-    const model = aux?.model ?? context?.model
+    // 升级路由：该目标连败 ≥N 时下一次调用自动换 reasoner 档；成功一次回落（upgrader.js）。
+    const upgrade = upgradeRouter.routeOf('distill')
+    const provider = upgrade.provider ?? aux?.provider ?? context?.provider
+    const model = upgrade.model ?? aux?.model ?? context?.model
     if (!provider || !model) throw new Error('no provider/model in this session context')
     const maxNodes = Number(config?.distillMaxNodes ?? 4)
     const prompt = buildDistillPrompt({ task, summary, journal })
@@ -1283,6 +1293,17 @@ export function makeDistill(ctx, exec, config) {
     const nodes = parseDistilledNodes(text, { max: maxNodes })
     if (!nodes.length) throw new Error('distill reply had no usable nodes')
     return nodes
+  }
+  // 验收记账：回不出节点 = 验收不过，算连败；成功即回落（路由在 runOnce 前已查过表）。
+  return async (input) => {
+    try {
+      const nodes = await runOnce(input)
+      upgradeRouter.recordSuccess('distill')
+      return nodes
+    } catch (error) {
+      upgradeRouter.recordFailure('distill', { reason: error?.message ?? String(error) })
+      throw error
+    }
   }
 }
 
@@ -1309,13 +1330,15 @@ export function auxRoute(config) {
  * Exported so the wiring can be tested with a fake `llm`（真模型要花钱）。
  */
 export function makeConsolidateRewrite(ctx, exec, config) {
-  return async ({ entries, bodies }) => {
+  const runOnce = async ({ entries, bodies }) => {
     const llm = ctx?.llm ?? (typeof ctx?.get === 'function' ? ctx.get('llm') : undefined)
     if (!llm || typeof llm.stream !== 'function') throw new Error('llm service unavailable')
     const context = exec?.agent?.session?.requestContext?.()
     const aux = auxRoute(config)
-    const provider = aux?.provider ?? context?.provider
-    const model = aux?.model ?? context?.model
+    // 升级路由：回查不过（verifyRewrite 拒绝）算失败，连败触发升级（upgrader.js）。
+    const upgrade = upgradeRouter.routeOf('consolidate')
+    const provider = upgrade.provider ?? aux?.provider ?? context?.provider
+    const model = upgrade.model ?? aux?.model ?? context?.model
     if (!provider || !model) throw new Error('no provider/model in this session context')
     const prompt = buildConsolidatePrompt({ entries, bodies })
     let text = ''
@@ -1334,6 +1357,17 @@ export function makeConsolidateRewrite(ctx, exec, config) {
       }
     }
     return text
+  }
+  // 验收记账：语义重写抛错（含 finish 非 stop）= 验收不过；成功即回落。
+  return async (input) => {
+    try {
+      const text = await runOnce(input)
+      upgradeRouter.recordSuccess('consolidate')
+      return text
+    } catch (error) {
+      upgradeRouter.recordFailure('consolidate', { reason: error?.message ?? String(error) })
+      throw error
+    }
   }
 }
 
@@ -1566,6 +1600,12 @@ export function createTools(ctx) {
         if (!projectRoot) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
         if (wanted === 'project') {
           const hits = await search(projectRoot, args.query, limit)
+          // 使用反馈：命中记台账；「长期命中却不取全文」的节点由 pdsh_memory_verify 打 stale。
+          try {
+            await recordHit(projectRoot, hits.map((hit) => hit.id))
+          } catch {
+            /* 台账失败不影响检索 */
+          }
           return JSON.stringify({ ok: true, scope: 'project', root: projectRoot, query: args.query, hits }, null, 2)
         }
         // scope=all：两处都搜，合并后按分数排，同分时项目优先（更具体）。
@@ -1576,6 +1616,11 @@ export function createTools(ctx) {
         ]
           .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || (a.scope === 'project' ? -1 : 1))
           .slice(0, Math.max(1, limit))
+        try {
+          await recordHit(projectRoot, merged.filter((hit) => hit.scope === 'project').map((hit) => hit.id))
+        } catch {
+          /* 台账失败不影响检索 */
+        }
         return JSON.stringify({ ok: true, scope: 'all', root: projectRoot, globalRoot: GLOBAL_SCOPE, query: args.query, hits: merged }, null, 2)
       },
     },
@@ -1601,6 +1646,12 @@ export function createTools(ctx) {
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
         const node = await readNode(root, args.id)
         if (!node) return JSON.stringify({ ok: false, reason: `no memory node "${args.id}"` })
+        // 使用反馈：取全文是「这条记忆帮上忙」的最强本地信号。
+        try {
+          await recordGet(root, node.id)
+        } catch {
+          /* 台账失败不影响取全文 */
+        }
         const cap = Number(args.maxChars ?? 4000)
         const body = String(node.body ?? '')
         const truncated = body.length > cap
@@ -2661,7 +2712,44 @@ export function createTools(ctx) {
         if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
         const report = await scanDrift(root, { limit: Number(args.limit ?? 500) })
         const marking = await markDrift(root, report.nodes, { apply: args.mark === true })
-        return JSON.stringify({ ...report, marked: marking.marked, summary: describeDrift(report) }, null, 2)
+        // 使用反馈：长期「命中却从不取全文」的 live 节点列为 stale 候选；mark=true 一并落标记。
+        let usage = null
+        let usageMarked = null
+        try {
+          const [ledger, index] = await Promise.all([loadUsage(root), loadIndex(root)])
+          const candidates = usageFeedback(index, ledger, {
+            staleDays: Number(args.staleDays ?? 14),
+            minUnreadHits: Number(args.minUnreadHits ?? 3),
+          })
+          usage = candidates
+          if (args.mark === true && candidates.length) {
+            usageMarked = await markDrift(
+              root,
+              candidates.map((row) => ({
+                id: row.id,
+                drifted: true,
+                stale: false,
+                missing: [{ ref: `长期无正反馈：${row.unreadHits} 次命中未被取全文` }],
+              })),
+              { apply: true },
+            )
+          }
+        } catch {
+          /* 反馈台账失败不影响漂移体检 */
+        }
+        return JSON.stringify(
+          {
+            ...report,
+            marked: marking.marked + (usageMarked?.marked ?? 0),
+            usageFeedback: usage,
+            usageSummary: usage?.length
+              ? `${usage.length} 个节点长期命中却不被取全文${args.mark === true ? '，已标 stale' : '（mark=true 可标 stale）'}`
+              : '',
+            summary: describeDrift(report),
+          },
+          null,
+          2,
+        )
       },
     },
     {
@@ -3505,6 +3593,10 @@ export function createTools(ctx) {
             key,
           })
           loopGuard.record({ key: guardKey, shell: args.shell, code: args.code, cwd, result })
+          // 升级路由记账：pdsh_run 连败是「该换更强模型」的代码级信号，不再靠模型自觉。
+          const runFailed = Boolean(result.timedOut || result.error || (result.code !== null && result.code !== undefined && result.code !== 0))
+          if (runFailed) upgradeRouter.recordFailure(upgradeKeyOf('run', guardKey), { reason: result.error ?? `exit ${result.code}` })
+          else upgradeRouter.recordSuccess(upgradeKeyOf('run', guardKey))
           if (policy.warnings.length) {
             const pre = formatPolicyWarnings(policy.warnings)
             return `${pre}\n--- 执行结果 ---\n${formatExec(result)}`
@@ -3594,6 +3686,39 @@ export function createTools(ctx) {
           new_string: args.new_string,
           replace_all: Boolean(args.replace_all),
         }))
+      },
+    },
+    {
+      name: 'pdsh_read',
+      description:
+        '读 UTF-8 文本文件的指定行段（自建，替代宿主 read）：行号+\\t 格式，offset 从 1 起，limit 控制行数，maxChars 控制返回字符数。路径限项目根内；二进制/超过 2MB 的文件直接拒绝，请用 pdsh_run 处理。与 pdsh_edit 配套：先 pdsh_read 确认原文，再 pdsh_edit 最小 patch。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          file_path: { type: 'string', description: '项目内相对路径（正斜杠）。' },
+          offset: { type: 'number', description: '起始行（1 起，默认 1）。' },
+          limit: { type: 'number', description: '最多读几行（默认到文件尾）。' },
+          maxChars: { type: 'number', description: '返回正文上限（默认 40000 字符，超出截断并标注）。' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+        },
+        required: ['file_path'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        return JSON.stringify(
+          await readText({
+            root,
+            file_path: args.file_path,
+            offset: args.offset,
+            limit: args.limit,
+            maxChars: args.maxChars,
+          }),
+          null,
+          2,
+        )
       },
     },
     {
@@ -3907,7 +4032,11 @@ const keyOf = (p) => {
 }
 
 /** Injection observability, surfaced through /pdsh/api?action=state. */
-/** 记忆段排在静态段之后：它是唯一会变的注入，变它不该连带废掉静态前缀的缓存。 */
+/**
+ * 注入分层（缓存友好化）：稳定规则段在前（10–18），编排段（200）、规则接力（240）、
+ * 全局记忆（240）、项目记忆（250），每轮最易变的工作台/待办放最尾（260）。
+ * 记忆段仍是唯一按项目变的注入；变它不该连带废掉静态前缀的缓存，动态段变也不该废掉记忆目录。
+ */
 const MEMORY_SECTION_ORDER = 250
 const injectPrefix = new Map() // root -> 上一轮注入的记忆段字节，用来判断前缀有没有漂
 const injectDebug = {
@@ -3953,10 +4082,12 @@ const sectionBudget = (memoryText, config = {}, relay = null) => {
     list.push({ name: 'powerdsh:learning', order: 17, chars: LEARNING_POLICY.length, tokens: sectionTokens(LEARNING_POLICY) })
   }
   if (relay?.rules) {
-    list.push({ name: 'powerdsh:rules', order: 240, chars: relay.rules.length, tokens: sectionTokens(relay.rules) })
+    list.push({ name: 'powerdsh:relay', order: 240, chars: relay.rules.length, tokens: sectionTokens(relay.rules) })
   }
-  if (relay?.todo) {
-    list.push({ name: 'powerdsh:todo', order: 241, chars: relay.todo.length, tokens: sectionTokens(relay.todo) })
+  // 工作台与待办每轮最易变：单独计在 order 260（记忆段之后、最尾部），变化时不打断前面的缓存前缀。
+  if (relay?.workbench || relay?.todo) {
+    const dynamicText = [relay.workbench ?? '', relay.todo ?? ''].filter(Boolean).join('\n\n')
+    list.push({ name: 'powerdsh:dynamic', order: 260, chars: dynamicText.length, tokens: sectionTokens(dynamicText) })
   }
   list.push({ name: 'powerdsh:orchestration', order: 200, chars: ORCHESTRATION_POLICY.length, tokens: sectionTokens(ORCHESTRATION_POLICY) })
   list.push({ name: 'powerdsh:memory', order: MEMORY_SECTION_ORDER, chars: memoryText.length, tokens: sectionTokens(memoryText) })
@@ -3973,6 +4104,21 @@ const desktopGate = createWorkspaceGate('desktop', { perWorkspace: DEFAULT_GUARD
 const missGuard = createMissGuard(2)
 const loopGuard = createExecGuard(DEFAULT_GUARD_CONFIG)
 
+/** 能力升级路由：同一目标连败 ≥N 次，下一次该目标的模型调用自动换 upgradeProvider/upgradeModel，成功回落。 */
+const upgradeRouter = createUpgradeRouter()
+
+/** 升级路由的一行动态提示：触发时让模型知道「已自动换更强模型，成功后回落」。 */
+const upgradeNotice = () => {
+  try {
+    const snap = upgradeRouter.snapshot()
+    const hit = (snap.targets ?? []).find((target) => target.upgradedAt !== null)
+    if (!hit || snap.provider === '' || snap.model === '') return ''
+    return `- ⚠ 能力升级已触发：目标 ${hit.key} 连续失败 ${hit.streak} 次，下一次辅助模型调用自动走 ${snap.provider}/${snap.model}，成功一次后回落。`
+  } catch {
+    return ''
+  }
+}
+
 function configureGuard(config = {}) {
   guardConfigured = { ...DEFAULT_GUARD_CONFIG }
   for (const key of Object.keys(DEFAULT_GUARD_CONFIG)) {
@@ -3981,6 +4127,11 @@ function configureGuard(config = {}) {
   execGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxExec, globalMax: guardConfigured.systemGuardMaxExecGlobal })
   desktopGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxDesktop, globalMax: guardConfigured.systemGuardMaxDesktopGlobal })
   loopGuard.configure(guardConfigured)
+  upgradeRouter.configure({
+    upgradeFailStreakMax: config.upgradeFailStreakMax,
+    upgradeProvider: config.upgradeProvider,
+    upgradeModel: config.upgradeModel,
+  })
 }
 
 /** 读一次（带 TTL）系统负载判定；所有失败 fail-open。 */
@@ -4676,6 +4827,8 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
     // event → end), and give up when no balanced cut exists.
     const context = agent?.session?.requestContext?.()
     const aux = auxRoute(config)
+    // 升级路由：压缩摘要连败同样触发（upgrader.js）。
+    const upgrade = upgradeRouter.routeOf('compaction')
     const llm = appCtx?.get?.('llm') ?? hostCtx?.get?.('llm')
     let lastSummary = ''
     const summarize = async ({ provider, model, system, prompt, signal }) => {
@@ -4711,8 +4864,8 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
       const result = await performCompaction({
         session: agent.session,
         summarize,
-        provider: aux?.provider ?? context?.provider,
-        model: aux?.model ?? context?.model,
+        provider: upgrade.provider ?? aux?.provider ?? context?.provider,
+        model: upgrade.model ?? aux?.model ?? context?.model,
         mechanicalFirst: config?.compactMechanicalFirst !== false,
         retainTail: Number(config?.compactionRetainTail ?? 24),
         minNodes: Number(config?.compactionMinNodes ?? 12),
@@ -4728,6 +4881,12 @@ async function maybeCompact({ agent, sessionId, root, config, pressure, turn = n
       if (result.ok) {
         compactDebug.runs += 1
         if (result.summaryKind === 'mechanical') compactDebug.mechanical += 1
+        // 升级路由记账：模型摘要成功（llm）= 回落；退回机械摘要（模型失败）= 验收不过，算连败。
+        if (result.summaryKind === 'fallback' || result.summaryError) {
+          upgradeRouter.recordFailure('compaction', { reason: result.summaryError ?? 'model summary fell back to mechanical' })
+        } else if (result.summaryKind === 'llm') {
+          upgradeRouter.recordSuccess('compaction')
+        }
         compactDebug.lastReason =
           result.summaryKind === 'mechanical'
             ? 'self-compacted (mechanical summary, no model call)'
@@ -6066,8 +6225,8 @@ export function wire(ctx, config = {}) {
     )
   })
 
-  // 项目规则与待办接力：压缩/重启后不必重新解释、重新列计划（默认开）。
-  if (config?.relayRules !== false || config?.relayTodos !== false) {
+  // 项目规则与工作流接力（较稳定，order 240）：压缩/重启后不必重新解释（默认开）。
+  if (config?.relayRules !== false) {
     ctx.inject(['systemPrompt'], (child) => {
       child.effect(() =>
         child.systemPrompt.section({
@@ -6082,11 +6241,37 @@ export function wire(ctx, config = {}) {
                 void refreshRelay(root)
                 return ''
               }
+              return [cached.rules, config?.workflows !== false ? cached.workflows : ''].filter(Boolean).join('\n\n')
+            } catch {
+              return ''
+            }
+          },
+        }),
+      )
+    })
+  }
+
+  // 工作台与待办（每轮最易变，order 260 排在记忆段之后）：动态状态放最尾部，
+  // 变化时不再打断静态前缀与记忆目录的缓存（缓存友好化）。
+  if (config?.relayTodos !== false || config?.workbench !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:dynamic',
+          order: 260,
+          text: (context) => {
+            try {
+              const root = resolveRootSync(context)
+              if (!root) return ''
+              const cached = relayCache.get(keyOf(root))
+              if (!cached) {
+                void refreshRelay(root)
+                return ''
+              }
               return [
-                config?.relayRules !== false ? cached.rules : '',
-                config?.workflows !== false ? cached.workflows : '',
-                cached.workbench ?? '',
+                config?.workbench !== false ? cached.workbench : '',
                 config?.relayTodos !== false ? cached.todo : '',
+                config?.workbench !== false ? upgradeNotice() : '',
               ]
                 .filter(Boolean)
                 .join('\n\n')

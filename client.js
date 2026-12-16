@@ -359,8 +359,10 @@ function pdshGroupByTask(nodes) {
   return groups.map(function (group) { return { task: group.task, nodes: group.nodes } })
 }
 
-/** How many nodes the board asks for; the header must not present it as a total. */
-var PDSH_BOARD_LIMIT = 50
+/** How many nodes the board asks for; the header must not present it as a total.
+ * 200：解除旧版 50 条上限（50 条之外的记忆在看板上根本看不到），仍留一层渲染护栏。
+ */
+var PDSH_BOARD_LIMIT = 200
 
 /**
  * Two style shorthands for the board's list geometry.

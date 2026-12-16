@@ -243,3 +243,24 @@ test('desktopPrecheck 的 blocked 与 missGuard 的 needDecision 是两个不同
   guard.hit('x')
   assert.equal(guard.hit('x').blocked, true)
 })
+
+test('linuxInput steps: burst 序列原样透传（fake driver）', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pdsh-steps-'))
+  const fake = path.join(dir, 'fake-steps.py')
+  await fs.writeFile(fake, [
+    'import sys, json',
+    'req=json.loads(sys.stdin.readline())',
+    'print(json.dumps({"ok": True, "op": req["op"], "count": len(req["steps"]), "ops": [s.get("op") for s in req["steps"]]}))',
+  ].join('\n'))
+  const result = await linuxInput({
+    op: 'steps',
+    steps: [
+      { op: 'invoke', app: 'edge', role: 'push button', name: '保存' },
+      { op: 'click', x: 100, y: 200 },
+      { op: 'key', keys: 'ctrl+s' },
+    ],
+  }, { confirm: true, driver: fake, python: 'python3' })
+  assert.equal(result.ok, true)
+  assert.equal(result.count, 3)
+  assert.deepEqual(result.ops, ['invoke', 'click', 'key'])
+})

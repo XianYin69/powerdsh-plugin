@@ -2,6 +2,14 @@
 
 ## 未发布（task-005：computer use 大工程）
 
+### burst 动作流：一次调用 20 步，中间零截图零往返
+
+- **`pdsh_desktop {action:"steps", steps:[...]}`（新，写闸门 confirm:true）**：按声明顺序执行最多 20 步——脚本优先 `{op:"invoke",app,role?,name?,actionName?}`（AT-SPI，不占物理输入）与坐标兜底 `{op:"click"|"key"|"type"|"scroll"|"drag"}` 混排；**任一步失败即中止整个序列**并报 `failedAt`（后续步骤依赖前面的状态，盲跑只会踩得更深）；末尾一次窗口列表回读做文本校验（不截图）。10 步任务从 ~20 次往返压成 1 次。
+- **驱动侧编排重写**：`linux-desktop-input.py` 的 steps 按声明顺序执行（之前 atspi 先于坐标跑，顺序错会踩状态）；EIS 连接懒开（首条坐标步才建），atspi 步不发输入；失败即停，不再「atspi 失败还继续跑剩下的 EIS 步」。
+- **真机验证**：3 步混排序列第 2 步（invoke 不存在动作）失败即中止，`failedAt=1`，第 3 步（ctrl+s 保存键）确实没有执行。
+- **测试**：steps 序列透传（fake driver，count/ops 钉死）；全量 804。
+- **computer use 大工程（task-005）四个切片至此全部落地**：0 截图止损 → 1 pdsh_vision 视觉分离 → 2 脚本优先 invoke → 3 事件驱动 wait + 三态 → 4 burst 动作流。往返次数：10 步任务 ~20 次 → 规划 1 + steps 1 + 校验 0-2 ≈ **2-4 次**；物理输入只在真坐标兜底时发生。
+
 ### 事件驱动 + 三态报告：等条件一次到位，不再轮询截图
 
 - **`pdsh_desktop {action:"wait"}`（新，读操作）**：等条件满足才回来——`{app|title, timeoutMs}` 等窗口出现（主路径：KWin windowList 轮询，实测命中 waitedMs≈33–42ms），`{event, app?, timeoutMs}` 等 AT-SPI 事件（备选：要求桌面开了辅助事件广播）。一次等待代替 N 次轮询截图；超时返回 `timedOut:true` + 「不要对同一条件再等一次」。

@@ -2860,6 +2860,8 @@ export function createTools(ctx) {
         'Linux 桌面驱动（KDE Wayland：KWin + EIS/libei + AT-SPI；X11 走 AT-SPI/spectacle）——只管**动**，截图走 pdsh_vision：' +
         'action=probe 看能力；windows 列窗口（含每个窗口的 desktop 虚拟桌面编号）；a11y 读控件树（文本，零图像成本，每个节点带 actions 可调用动作列表）；' +
         'invoke 走 AT-SPI doAction **直接触发控件动作**（脚本优先路径：发给应用的事件，不移动用户的鼠标/键盘，a11y 的 actions 里选动作名，写闸门 confirm:true）；' +
+        'wait 等窗口/事件出现再回来（一次等待代替 N 次轮询截图，超时报 timedOut）；' +
+        'steps 是 **burst 动作流**：一次调用按顺序执行最多 20 步（invoke+坐标输入混排），中间零截图零往返，任一步失败即中止报 failedAt，末尾一次窗口列表回读校验；' +
         'click/key/type/scroll/drag/pointer/activate/close/minimize 是**写操作**，必须带 confirm:true。' +
         '坐标一律是 KWin 逻辑像素（pdsh_vision 的 shot 默认就是这个尺寸，图上 (x,y) 即点击坐标）。' +
         '动作顺序：能 invoke（脚本）就不点坐标；动作前先 windows 看目标的 desktop 是否等于活动窗口的 desktop；不可逆动作（发送/支付/删除/登录）先问人。',
@@ -2869,8 +2871,9 @@ export function createTools(ctx) {
         properties: {
           action: {
             type: 'string',
-            description: 'probe | windows | a11y | invoke | wait | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
+            description: 'probe | windows | a11y | invoke | wait | steps | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
           },
+          steps: { type: 'array', description: 'steps（burst）：按顺序执行的动作数组，每步一个对象。脚本优先 {op:"invoke",app,role?,name?,actionName?}；坐标兜底 {op:"click",x,y,button?,count?}/{op:"key",keys}/{op:"type",text}/{op:"scroll",x,y,dx,dy}/{op:"drag",from,to}。任一步失败即中止序列并报 failedAt；上限 20 步。', items: { type: 'object' } },
           confirm: { type: 'boolean', description: '写操作必须 true：会真的移动鼠标/敲键盘。' },
           x: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 x' },
           y: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 y' },
@@ -2905,7 +2908,7 @@ export function createTools(ctx) {
 
         // 写操作起 KWin 子进程，机器忙时会把桌面拖住。
         // 负载过高直接拒绝；其余情况串行化，绝不让两个驱动叠着跑。
-        const guardedAction = ['a11y', 'cursor', 'invoke', 'click', 'key', 'type', 'scroll', 'drag', 'pointer', 'activate', 'close', 'minimize'].includes(action)
+        const guardedAction = ['a11y', 'cursor', 'invoke', 'steps', 'click', 'key', 'type', 'scroll', 'drag', 'pointer', 'activate', 'close', 'minimize'].includes(action)
         let deskSlot = null
         if (guardedAction) {
           const g = await currentGuard()
@@ -3043,6 +3046,42 @@ export function createTools(ctx) {
           })
         }
 
+        // burst 动作流：一次调用按顺序执行 N 个动作（invoke 脚本优先 + 坐标输入
+        // 兜底混排），中间零截图零往返，末尾一次窗口列表回读做文本校验。
+        if (action === 'steps') {
+          const steps = Array.isArray(args.steps) ? args.steps.filter((s) => s && typeof s === 'object') : null
+          if (!steps || !steps.length) {
+            return reply({
+              ok: false,
+              action,
+              status: 'blocked',
+              error: 'steps 需要 steps 数组，如 [{op:"invoke",app:"edge",role:"push button",name:"保存"},{op:"click",x:100,y:200},{op:"key",keys:"ctrl+s"}]。每步依赖前一步的状态，失败即中止整个序列。',
+            })
+          }
+          if (steps.length > 20) {
+            return reply({ ok: false, action, status: 'blocked', error: `一次最多 20 步（给了 ${steps.length}）。太长的序列拆成两段，中间用 wait/a11y 校验。` })
+          }
+          const result = await linuxInput({ op: 'steps', steps }, { confirm: true })
+          if (result.ok) await record('action')
+          // 末尾校验：一次文本回读（窗口列表），不截图。
+          let verify = null
+          if (result.ok) {
+            const win = await linuxWindows()
+            if (win.ok) {
+              verify = { count: win.count, active: win.active?.title ?? null, activeDesktop: win.active?.desktop ?? null }
+            }
+          }
+          return reply({
+            action,
+            ...result,
+            status: result.ok ? 'done' : 'blocked',
+            verify,
+            advice: result.ok
+              ? `序列 ${steps.length} 步全部完成，末尾窗口校验：${verify ? `${verify.count} 个窗口，活动「${verify.active}」` : '不可用'}。用文本/a11y 确认结果，不要补截图。`
+              : `第 ${result.failedAt + 1} 步失败：${result.error || ''}。前面的步骤已执行，先 a11y 看当前状态再决定重试哪一步——不要盲目重跑整个序列。`,
+          })
+        }
+
         let request = null
         if (action === 'click') {
           request = { op: 'click', x: args.x, y: args.y, button: args.button ?? 'left', count: args.count ?? 1, modifiers: args.modifiers ?? [] }
@@ -3069,7 +3108,7 @@ export function createTools(ctx) {
           }
           request = { op: action, id }
         } else {
-          return reply({ ok: false, action, error: `unknown action: ${action}` })
+          return reply({ ok: false, action, error: `unknown action: ${action}（可用：probe | windows | a11y | invoke | wait | steps | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor）` })
         }
         const result = await linuxInput(request, { confirm: true })
         if (result.ok) await record('action')

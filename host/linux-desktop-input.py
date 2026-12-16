@@ -662,29 +662,35 @@ def run_request(req):
         # 脚本优先路径：应用级动作，不碰 EIS/物理输入。单个请求一个节点动作。
         return atspi_action(req)
     steps = req.get("steps") if op == "steps" else [req]
-    # steps 里允许混排 atspi（脚本优先）与 EIS 输入（坐标兜底）。
-    remaining = []
+    # burst 编排：按声明顺序执行。atspi 步骤发事件给应用（不占 EIS 连接），
+    # EIS 步骤共享一条懒开的连接；任一步失败即中止整个序列（后续步骤依赖
+    # 前面的状态，盲跑下去只会把错误状态踩得更深）。
     results = []
+    eis = None
     try:
-        for step in steps:
-            if step.get("op") == "atspi":
+        for idx, step in enumerate(steps):
+            sop = step.get("op")
+            if sop == "atspi":
                 outcome = atspi_action(step)
-                results.append({"op": "atspi", "ok": outcome.get("ok", False)})
-                if not outcome.get("ok"):
-                    break
+                ok = bool(outcome.get("ok"))
+                entry = {"index": idx, "op": "atspi", "ok": ok}
+                if ok:
+                    entry["action"] = outcome.get("action")
+                else:
+                    entry["error"] = outcome.get("error")
+                results.append(entry)
+                if not ok:
+                    return {"ok": False, "op": op, "steps": results, "failedAt": idx,
+                            "error": outcome.get("error"), "node": outcome.get("node")}
             else:
-                remaining.append(step)
-        if remaining:
-            eis = Eis()
-            try:
-                for step in remaining:
-                    run_op(eis, step)
-                results.append({"op": "eis", "ok": True, "steps": len(remaining)})
-            finally:
-                eis.close()
+                if eis is None:
+                    eis = Eis()
+                run_op(eis, step)
+                results.append({"index": idx, "op": sop, "ok": True})
         return {"ok": True, "op": op, "steps": results}
-    except Exception:
-        raise
+    finally:
+        if eis is not None:
+            eis.close()
 
 
 def main():

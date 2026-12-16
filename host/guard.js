@@ -70,18 +70,22 @@ export function parsePsi(text) {
 }
 
 /**
- * 取一次系统快照。Linux 走 /proc，其他平台只拿 os.loadavg()；失败项留 null。
- * 依赖全部可注入，测试不用碰真机。
+ * 取一次系统快照。Linux 走 /proc，其他平台用 os.loadavg() + os.freemem/os.totalmem；
+ * /proc 读不到时也退回 os 口径——护栏不能在 Windows 上整体失效。失败项留 null。
+ * 依赖全部可注入，测试不用碰真机；platform 同样注入，Windows 形状可在 Linux 上覆盖。
  */
 export async function sampleSystem({
   readFile = (p) => fs.readFile(p, 'utf8'),
   loadavg = () => os.loadavg(),
   cpuCount = () => os.cpus().length,
+  freemem = () => os.freemem(),
+  totalmem = () => os.totalmem(),
   now = () => Date.now(),
+  platform = process.platform,
 } = {}) {
   const sample = {
     at: now(),
-    platform: process.platform,
+    platform,
     load1: null,
     perCpu: null,
     cpuCount: num(cpuCount?.(), 0) || 0,
@@ -94,7 +98,7 @@ export async function sampleSystem({
     sample.load1 = num(loadavg?.()[0])
   } catch { /* fail-open */ }
   if (sample.load1 !== null && sample.cpuCount > 0) sample.perCpu = sample.load1 / sample.cpuCount
-  if (process.platform === 'linux') {
+  if (platform === 'linux') {
     const read = async (p) => {
       try {
         return await readFile(p)
@@ -118,6 +122,15 @@ export async function sampleSystem({
     if (memInfo) sample.memRatio = memInfo.ratio
     sample.psiMem = parsePsi(memPsi)
     sample.psiIo = parsePsi(io)
+  }
+  // 非 Linux 或 /proc 读不到（容器/老内核）：退回 os.freemem/os.totalmem。
+  // freemem 含缓存，口径比 MemAvailable 宽松——兜底只会少误报，不会错误限流。
+  if (sample.memRatio === null) {
+    try {
+      const total = num(totalmem?.(), 0)
+      const free = num(freemem?.(), 0)
+      if (total > 0 && free >= 0 && free <= total) sample.memRatio = free / total
+    } catch { /* fail-open */ }
   }
   return sample
 }

@@ -60,8 +60,15 @@ function commands(code) {
 
 const isRm = (w) => w === 'rm' || w.endsWith('/rm')
 
-/** 一删就没救的目标：根、家、通配全量、当前目录。 */
-const ROOTY = new Set(['/', '/*', '~', '~/', '~/*', '$HOME', '${HOME}', '$HOME/', '*', '.', '..', './*'])
+/** Windows 盘根形状：`C:\`、`C:/`、`\`、`/`（其余盘符也认）。 */
+const WINDOWS_ROOT = /^(?:[a-zA-Z]:)?[\\/]$/
+
+/** 一删就没救的目标：根、家、通配全量、当前目录，以及 Windows 盘根。 */
+const ROOTY = new Set([
+  '/', '/*', '~', '~/', '~/*', '$HOME', '${HOME}', '$HOME/', '*', '.', '..', './*',
+  // Windows：盘根形状（git-bash 的 rm 一样致命）；其余盘符由 WINDOWS_ROOT 兜住。
+  'C:\\', 'C:/', '\\',
+])
 
 /** 灾难级删除：`rm -rf /`、`rm -rf ~`、`rm -rf *`、`rm -rf "$DIR"`（变量为空即删根）。 */
 function dangerousRm(code) {
@@ -88,8 +95,40 @@ function dangerousRm(code) {
     const target = list[j]
     if (!target || !recursive || !force) continue
     if (ROOTY.has(target)) return `${w} -rf ${target}`
+    // Windows 盘根（`D:\` 这类）：删掉就是整盘，和 `rm -rf /` 等价。
+    if (WINDOWS_ROOT.test(target)) return `${w} -rf ${target}`
     // `rm -rf "$DIR"/` 这类：变量未定义时展开成 `/`。
     if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?\/?\*?$/.test(target)) return `${w} -rf ${target}`
+  }
+  return null
+}
+
+/** PowerShell 的 `Remove-Item -Recurse` 作用于盘根：Windows 版的 `rm -rf /`。 */
+function winRemoveRoot(code) {
+  const list = words(code)
+  for (let i = 0; i < list.length; i += 1) {
+    if (!/^remove-item$/i.test(list[i])) continue
+    const rest = list.slice(i + 1)
+    // -Recurse 的参数缩写（-r / -re / -rec …）都认；只认盘根目标，普通目录不拦。
+    const recursive = rest.some((w) => /^-(r|re|rec|recu|recur|recurs|recurse)$/i.test(w))
+    if (!recursive) continue
+    for (const w of rest) {
+      if (WINDOWS_ROOT.test(w)) return `Remove-Item -Recurse ${w}`
+    }
+  }
+  return null
+}
+
+/** cmd 的 `rd /s /q` 作用于盘根：整盘目录树一次清空。 */
+function winRdRoot(code) {
+  const list = words(code)
+  for (let i = 0; i < list.length; i += 1) {
+    if (!/^(rd|rmdir)$/i.test(list[i])) continue
+    const rest = list.slice(i + 1)
+    if (!rest.some((w) => /^\/s$/i.test(w)) || !rest.some((w) => /^\/q$/i.test(w))) continue
+    for (const w of rest) {
+      if (WINDOWS_ROOT.test(w)) return `rd /s /q ${w}`
+    }
   }
   return null
 }
@@ -175,6 +214,36 @@ const RULES = [
       /\bpacman\s+(-S|-R|-Syu|-Syy|-Sc)\b/.test(code),
     hint: '别改系统已装的软件；要依赖就在项目内用 npm/pip 装到项目目录，或让用户自己装。',
   },
+  // ---- Windows 专属：只在 platform === 'win32' 时生效（默认 process.platform）----
+  {
+    id: 'win-remove-item-root',
+    level: HARD,
+    reason: 'PowerShell 的 Remove-Item -Recurse 作用于盘根（整盘清空）',
+    test: ({ code, platform }) => platform === 'win32' && Boolean(winRemoveRoot(code)),
+    hint: '换成具体路径并先 `Get-ChildItem` 看一眼范围（如 `Remove-Item -Recurse .\\dist`）；盘根删除不可恢复。',
+  },
+  {
+    id: 'win-format-volume',
+    level: HARD,
+    reason: 'Windows 格式化卷（Format-Volume 会整卷清空）',
+    test: ({ code, platform }) => platform === 'win32' && /\bFormat-Volume\b/i.test(code),
+    hint: '格式化卷不可逆且和当前任务无关；确需格式化请用户自己在磁盘管理里做。',
+  },
+  {
+    id: 'win-kill-dsh',
+    level: HARD,
+    reason: 'taskkill 按映像名杀 DSH（/IM dsh 会中断用户所有会话）',
+    test: ({ code, platform }) =>
+      platform === 'win32' && /\btaskkill\b[^\n\r]*\/IM\s+["']?dsh(\.exe)?["']?/i.test(code),
+    hint: '别按映像名杀 DSH；要结束自己起的进程用 pid（Stop-Process -Id）。',
+  },
+  {
+    id: 'win-rd-root',
+    level: HARD,
+    reason: 'rd /s /q 作用于盘根（整盘目录树删除）',
+    test: ({ code, platform }) => platform === 'win32' && Boolean(winRdRoot(code)),
+    hint: '换成具体目录（如 `rd /s /q .\\dist`）；盘根删除不可恢复。',
+  },
   {
     id: 'python-unsafe-exec',
     level: HARD,
@@ -252,10 +321,10 @@ const RULES = [
  *   { blocked: true, id, reason, hint, warnings }  —— 拒执行
  *   { blocked: false, warnings: [...] }            —— 放行（warnings 要在结果里明写）
  */
-export function scanCode({ shell, code } = {}) {
+export function scanCode({ shell, code, platform = process.platform } = {}) {
   const text = String(code ?? '')
   if (!text.trim()) return { blocked: false, warnings: [] }
-  const ctx = { shell: String(shell ?? ''), code: text }
+  const ctx = { shell: String(shell ?? ''), code: text, platform: String(platform ?? '') }
   const warnings = []
   for (const rule of RULES) {
     let hit = false

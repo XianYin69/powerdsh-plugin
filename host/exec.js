@@ -106,10 +106,45 @@ export const SHELL_NAMES = Object.keys(SHELLS)
  * 又没有 POSIX 回退，pdsh_run 表现为「什么命令都跑不了」。原生 shell 在哪类机器上都
  * 装着（Windows 有 PowerShell 5.1 起步，Linux/macOS 有 bash）。
  */
-export const DEFAULT_SHELL = process.platform === 'win32' ? 'pwsh' : 'bash'
+/**
+ * 默认解释器按平台走（纯函数）：override 非空时优先，win32 用 pwsh，其余 bash。
+ *
+ * 固定默认 pwsh 的代价在 Linux/macOS 上是致命的：机器上没装 pwsh，`spawn pwsh ENOENT`
+ * 又没有 POSIX 回退，pdsh_run 表现为「什么命令都跑不了」。原生 shell 在哪类机器上都
+ * 装着（Windows 有 PowerShell 5.1 起步，Linux/macOS 有 bash）。
+ */
+export function defaultShellFor(platform = process.platform, override = '') {
+  const explicit = String(override ?? '').trim()
+  if (explicit) return explicit
+  return platform === 'win32' ? 'pwsh' : 'bash'
+}
 
-/** python 解释器名：Windows 上有些安装只有 `py` 启动器；Debian/Ubuntu 只有 `python3`。 */
-export const PYTHON_CANDIDATES = ['python', 'py', 'python3']
+/** 旧常量名保留为别名：surface.js 的工具描述在模块加载时引用它。 */
+export const DEFAULT_SHELL = defaultShellFor()
+
+/**
+ * python 解释器候选按平台排序（纯函数）：win32 先 `py` 启动器——`python.exe`
+ * 在 Windows 上可能是 Microsoft Store 的占位假 python（执行只弹商店），
+ * 排最后兜底；其余平台维持原序（Debian/Ubuntu 只有 `python3`）。
+ */
+export function pythonCandidatesFor(platform = process.platform) {
+  return platform === 'win32' ? ['py', 'python3', 'python'] : ['python', 'py', 'python3']
+}
+
+/** 旧常量名保留为别名：按当前平台求值一次（运行期回退链用）。 */
+export const PYTHON_CANDIDATES = pythonCandidatesFor()
+
+// 模块级默认解释器覆盖：surface 不接（主线管），先留配置入口 + 单测。
+const execConfig = { defaultShell: '' }
+
+/**
+ * 配置 pdsh_run 的默认解释器覆盖（core.js 的 DEFAULT_CONFIG.execDefaultShell）。
+ * 空串 = 不覆盖，按平台选。返回当前生效配置的副本，便于测试断言。
+ */
+export function configureExec({ defaultShell } = {}) {
+  if (defaultShell !== undefined) execConfig.defaultShell = String(defaultShell ?? '').trim()
+  return { ...execConfig }
+}
 
 /** 截断是显式契约：调用方必须能从结果里看出「少了东西」。 */
 export function truncate(text, cap = MAX_CAPTURE) {
@@ -319,8 +354,8 @@ export function runCommand(command, args = [], { cwd, timeoutMs = 30_000, env, l
  * （PowerShell 与 bash 用包装脚本回放，node/python 用 spawn 的 cwd/env 回放）。
  * 不给 key 就是一次性执行——测试与一次性探针走这条路，永远干净。
  */
-export async function runProgram({ shell = DEFAULT_SHELL, code, cwd, timeoutMs = DEFAULT_TIMEOUT, env, key } = {}) {
-  const name = String(shell || DEFAULT_SHELL)
+export async function runProgram({ shell, code, cwd, timeoutMs = DEFAULT_TIMEOUT, env, key } = {}) {
+  const name = String(shell || defaultShellFor(process.platform, execConfig.defaultShell))
   const blank = { shell: name, code: null, stdout: '', stderr: '', durationMs: 0, timedOut: false, timeoutMs, adjustedTimeout: false }
   if (!SHELLS[name]) return { ...blank, error: `不支持的 shell: ${name}（可用：${SHELL_NAMES.join(' / ')}）` }
   if (!String(code ?? '').trim()) return { ...blank, error: 'code 为空' }

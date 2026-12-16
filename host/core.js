@@ -224,15 +224,35 @@ export const DEFAULT_CONFIG = {
   execRepeatMax: 3,
   execRepeatWindowMs: 120000,
   execFailStreakMax: 5,
+  // pdsh_run 的默认解释器覆盖（exec.js 的 configureExec 入口）；空串 = 按平台选
+  // （win32 → pwsh，其余 → bash）。surface 暂不接线，先留配置入口。
+  execDefaultShell: '',
 }
 
 // ---------------------------------------------------------------- utilities
 
+/**
+ * win32 上 execFile 不经过 shell：`.cmd` / `.bat` 是包装脚本，必须交给 cmd 解释器，
+ * 否则 CreateProcess 直接报 ENOENT/EINVAL。抽成纯函数，两个平台都能单测。
+ */
+export function needsCmdWrapper(command, platform = process.platform) {
+  return platform === 'win32' && /\.(cmd|bat)$/i.test(String(command ?? '').trim())
+}
+
 export function run(cmd, args, opts = {}) {
+  let bin = cmd
+  let argv = args
+  if (needsCmdWrapper(cmd, opts.platform ?? process.platform)) {
+    // /d 跳过 AutoRun；/s + /c 把整条命令当一行（参数原样排在命令之后，由 cmd 展开）。
+    bin = 'cmd'
+    argv = ['/d', '/s', '/c', cmd, ...(args ?? [])]
+  }
+  // exec 可注入：单测能钉住「win32 上 .cmd 被 cmd /d /s /c 包一层」而不真起进程。
+  const exec = opts.exec ?? execFile
   return new Promise((resolve) => {
-    execFile(
-      cmd,
-      args,
+    exec(
+      bin,
+      argv,
       {
         cwd: opts.cwd,
         windowsHide: true,

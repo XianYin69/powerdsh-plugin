@@ -6,9 +6,9 @@
  */
 import { run } from './core.js'
 
-/** 用户的命令本来就是一行 shell：Windows 走 cmd /c，POSIX 走 sh -c。 */
-function shellFor(command) {
-  return process.platform === 'win32' ? ['cmd', ['/d', '/s', '/c', command]] : ['sh', ['-c', command]]
+/** 用户的命令本来就是一行 shell：Windows 走 cmd /c，POSIX 走 sh -c。platform 可注入以便单测。 */
+export function shellFor(command, platform = process.platform) {
+  return platform === 'win32' ? ['cmd', ['/d', '/s', '/c', command]] : ['sh', ['-c', command]]
 }
 
 /** 命令输出的尾巴（stdout + stderr，从尾部截断）。 */

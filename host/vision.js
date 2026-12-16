@@ -24,6 +24,14 @@ export const VISION_DRIVER = path.join(here, 'vision.py')
 export const VISION_DIR = path.join(os.tmpdir(), 'pdsh-vision-shots')
 export const VISION_TIMEOUT = 20_000
 
+/**
+ * 视觉驱动的 python 解释器（纯函数，platform 可注入）：win32 用 `py` 启动器——
+ * `python.exe` 在 Windows 上可能是 Microsoft Store 的占位假 python；其余平台用 `python3`。
+ */
+export function pythonFor(platform = process.platform) {
+  return platform === 'win32' ? 'py' : 'python3'
+}
+
 /** 与 computer 同一口径的像素计价。 */
 export function visionTokens({ width, height } = {}) {
   return screenshotTokens({ width, height })
@@ -78,11 +86,25 @@ export function cropBox(input) {
 }
 
 /**
+ * OCR 缺 tesseract 时，驱动只会把 Python 的 FileNotFoundError 原样抛回来；
+ * 这里换成可执行的中文提示（.py 不动，包装在 JS 层）。
+ */
+export function normalizeVisionError(request, parsed) {
+  if (!parsed || parsed.ok !== false || request?.op !== 'ocr') return parsed
+  const error = String(parsed.error ?? '')
+  if (/FileNotFoundError/i.test(error) && /tesseract/i.test(error)) {
+    return { ...parsed, error: 'tesseract 未安装，请安装后重试', missingTesseract: true }
+  }
+  return parsed
+}
+
+/**
  * 跑一次 vision 驱动（一次性：请求进 argv[1]，结果取 stdout 第一行 JSON）。
  * 用 runCommand 复用超时/清理/退化语义，不自己写 spawn 循环。
+ * python 可显式注入；否则按平台选（win32 → py，其余 → python3）。
  */
-export async function runVisionOp(request, { timeoutMs = VISION_TIMEOUT, python = 'python3' } = {}) {
-  const res = await runCommand(python, ['-B', VISION_DRIVER, JSON.stringify(request)], { timeoutMs })
+export async function runVisionOp(request, { timeoutMs = VISION_TIMEOUT, python, platform = process.platform } = {}) {
+  const res = await runCommand(python ?? pythonFor(platform), ['-B', VISION_DRIVER, JSON.stringify(request)], { timeoutMs })
   if (res.error) return { ok: false, error: res.error }
   if (res.code !== 0) return { ok: false, error: `vision driver exit ${res.code}: ${(res.stderr || '').slice(0, 200)}` }
   const line = String(res.stdout || '').split('\n').map((l) => l.trim()).find(Boolean)
@@ -90,7 +112,7 @@ export async function runVisionOp(request, { timeoutMs = VISION_TIMEOUT, python 
   try {
     const parsed = JSON.parse(line)
     if (!parsed.ok && res.stderr && !parsed.error) parsed.error = String(res.stderr).slice(0, 300)
-    return parsed
+    return normalizeVisionError(request, parsed)
   } catch {
     return { ok: false, error: `vision driver returned non-JSON: ${line.slice(0, 200)}` }
   }

@@ -31,6 +31,34 @@ const SKIP_DIRS = new Set([BACKUP_DIR, 'downloads', 'pages'])
 const TEXT_EXT = new Set(['md', 'json', 'jsonl', 'yml', 'yaml', 'txt', 'csv'])
 const MAX_FILE_BYTES = 4 * 1024 * 1024
 
+/** tar 缺失时备份/恢复统一给这句（Windows 10+ 自带 bsdtar，更老系统确实没有）。 */
+export const TAR_MISSING_REASON = 'tar 不可用（Windows 10+ 自带 bsdtar，更老系统需安装）'
+
+// 探测结果模块级缓存：tar 不会中途出现/消失，每次备份都 spawn 一次 `tar --version` 不值。
+let tarProbe = null
+
+/**
+ * 探测 tar 是否可用（runImpl 可注入假 run，便于在 Linux 上覆盖 win32 缺失路径）。
+ * 缓存结果；测试用完调 resetTarProbe 清缓存。
+ */
+export async function probeTar({ run: runImpl = run } = {}) {
+  if (tarProbe) return tarProbe
+  let ok = false
+  try {
+    const result = await runImpl('tar', ['--version'])
+    ok = Boolean(result?.ok)
+  } catch {
+    ok = false
+  }
+  tarProbe = ok ? { ok: true } : { ok: false, reason: TAR_MISSING_REASON }
+  return tarProbe
+}
+
+/** 清掉 tar 探测缓存（只给测试与「装完 tar 后重试」用）。 */
+export function resetTarProbe() {
+  tarProbe = null
+}
+
 export function resolveBackupDir(root, setting) {
   const explicit = String(setting ?? '').trim()
   // 全局作用域没有「项目根」可拼：默认落到 ~/.dsh/powerdsh/backups。
@@ -159,6 +187,8 @@ async function copyTree(from, to) {
  * @param {{includePlugins?: boolean, includePluginCode?: boolean, pluginNames?: string[]|null, dir?: string|null, note?: string}} options
  */
 export async function createBackup(root, { includePlugins = false, includePluginCode = false, pluginNames = null, dir = null, note = '' } = {}) {
+  const tar = await probeTar()
+  if (!tar.ok) return { ok: false, reason: tar.reason }
   const createdAt = nowIso()
   const target = resolveBackupDir(root, dir)
   await fs.mkdir(target, { recursive: true })
@@ -330,6 +360,8 @@ export async function restoreReport(root, file, { mode = 'merge' } = {}) {
 
 /** 真的恢复：先自动存一份 pre-restore，再按报告写/删。 */
 export async function restoreBackup(root, file, { mode = 'merge' } = {}) {
+  const tar = await probeTar()
+  if (!tar.ok) return { ok: false, reason: tar.reason }
   const manifest = await readManifest(file)
   const report = await restoreReport(root, file, { mode })
   const safety = await createBackup(root, { note: 'pre-restore ' + report.createdAt })

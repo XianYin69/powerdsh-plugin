@@ -25,6 +25,7 @@
  */
 import { spawn } from 'node:child_process'
 import { statSync } from 'node:fs'
+import path from 'node:path'
 
 /** 默认连本机。CDP 端口是浏览器启动时 --remote-debugging-port 定的。 */
 export const DEFAULT_CDP_HOST = '127.0.0.1'
@@ -231,15 +232,21 @@ export const BROWSER_PATH_NAMES = [
   'microsoft-edge-stable', 'microsoft-edge', 'google-chrome-stable', 'google-chrome', 'chromium-browser', 'chromium',
 ]
 
+/** Windows 上 PATH 查找要补的扩展名（PATHEXT 缺失时的兜底）。 */
+export const WINDOWS_PATHEXT = '.COM;.EXE;.BAT;.CMD'
+
 /**
  * 找可执行文件。先按候选绝对路径找；都没有再沿 PATH 找启动名。
- * resolvePathImpl 可注入以便测试（默认按 PATH 逐个拼）。
+ * resolvePathImpl 可注入以便测试（默认按 PATH 逐个拼；win32 按 `;` 切 PATH 并补 PATHEXT）。
  */
 export function findBrowserExecutable({
   statImpl = (p) => statSync(p),
   candidates = BROWSER_CANDIDATES,
   pathNames = BROWSER_PATH_NAMES,
   resolvePathImpl,
+  pathEnv = process.env.PATH ?? '',
+  pathExt = process.env.PATHEXT ?? WINDOWS_PATHEXT,
+  platform = process.platform,
 } = {}) {
   for (const candidate of candidates) {
     try {
@@ -249,14 +256,20 @@ export function findBrowserExecutable({
     }
   }
   const resolve = resolvePathImpl ?? ((name) => {
-    const pathVar = process.env.PATH ?? ''
-    for (const dir of pathVar.split(path.delimiter)) {
+    // win32 的 PATH 用 `;` 分隔、路径用 `\`，且启动名通常没有扩展名（靠 PATHEXT 补）。
+    const win = platform === 'win32'
+    const delimiter = win ? ';' : path.delimiter
+    const sep = win ? '\\' : path.sep
+    const exts = win ? String(pathExt || '').split(';').map((ext) => ext.trim()).filter(Boolean) : ['']
+    for (const dir of String(pathEnv ?? '').split(delimiter)) {
       if (!dir) continue
-      const full = `${dir}${path.sep}${name}`
-      try {
-        if (statImpl(full).isFile()) return full
-      } catch {
-        /* keep looking */
+      for (const ext of exts) {
+        const full = `${dir}${sep}${name}${ext}`
+        try {
+          if (statImpl(full).isFile()) return full
+        } catch {
+          /* keep looking */
+        }
       }
     }
     return null

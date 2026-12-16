@@ -38,11 +38,25 @@ export const LINUX_PYTHON_CANDIDATES = ['python3', 'python']
 const EXEC_TIMEOUT = 20_000
 const SCREENSHOT_TIMEOUT = 20_000
 
+/** 非 Linux 平台没有 KWin/AT-SPI/spectacle：入口先给明确结论，别让 spawn 错误冒充驱动故障。 */
+export const DESKTOP_UNSUPPORTED_ERROR = '当前平台不支持 Linux 桌面驱动（KWin/AT-SPI/spectacle）；Windows 桌面支持需另行实现'
+
+/**
+ * 平台判据（纯函数，platform 可注入）：linux 返回 null，其它平台返回统一的 unsupported 结果。
+ * Windows 上直接返回这个，而不是去 spawn 一个只存在于 Linux 的 python 驱动。
+ */
+export function desktopUnsupported(platform = process.platform) {
+  if (platform === 'linux') return null
+  return { ok: false, unsupported: true, error: DESKTOP_UNSUPPORTED_ERROR }
+}
+
 /**
  * 跑一次 Python 驱动（JSONL：写一行、读一行）。
  * 返回解析后的 JSON；驱动没回一行或回的不是 JSON 时给 ok:false，不抛。
  */
-export function runDriver({ driver = LINUX_DRIVER, request, timeoutMs = EXEC_TIMEOUT, python } = {}) {
+export function runDriver({ driver = LINUX_DRIVER, request, timeoutMs = EXEC_TIMEOUT, python, platform = process.platform } = {}) {
+  const unsupported = desktopUnsupported(platform)
+  if (unsupported) return Promise.resolve(unsupported)
   const payload = JSON.stringify(request) + '\n'
   return new Promise((resolve) => {
     const candidates = python ? [python] : LINUX_PYTHON_CANDIDATES
@@ -119,16 +133,22 @@ export function runDriver({ driver = LINUX_DRIVER, request, timeoutMs = EXEC_TIM
 
 /** 探测这台机器能做什么：桌面类型、KWin/EIS/AT-SPI/spectacle/libei 是否就绪。 */
 export async function linuxDesktopProbe(opts = {}) {
+  const unsupported = desktopUnsupported(opts?.platform)
+  if (unsupported) return unsupported
   const result = await runDriver({ request: { op: 'probe' }, ...opts })
   if (!result.ok) return result
   return { ...result, supported: Boolean(result.input || result.a11y || result.screenshot) }
 }
 
 export async function linuxWindows(opts = {}) {
+  const unsupported = desktopUnsupported(opts?.platform)
+  if (unsupported) return unsupported
   return runDriver({ request: { op: 'windows' }, ...opts })
 }
 
 export async function linuxA11y({ app, maxDepth = 8, limit = 200, titleContains } = {}, opts = {}) {
+  const unsupported = desktopUnsupported(opts?.platform)
+  if (unsupported) return unsupported
   return runDriver({
     request: { op: 'a11y', app, max_depth: maxDepth, limit, title_contains: titleContains },
     ...opts,
@@ -137,6 +157,8 @@ export async function linuxA11y({ app, maxDepth = 8, limit = 200, titleContains 
 
 /** 写操作统一从这里走：必须 confirm:true，否则只回一句「要确认」。 */
 export async function linuxInput(request, { confirm = false, ...opts } = {}) {
+  const unsupported = desktopUnsupported(opts?.platform)
+  if (unsupported) return unsupported
   if (!confirm) {
     return {
       ok: false,
@@ -163,7 +185,9 @@ export async function linuxAtspiAction(request = {}, { confirm = false, ...opts 
  * 读 KWin 的屏幕拓扑（逻辑尺寸 + 缩放），用于把 spectacle 的物理像素截图
  * 缩回逻辑坐标空间。
  */
-export async function linuxScreenInfo() {
+export async function linuxScreenInfo({ platform = process.platform } = {}) {
+  const unsupported = desktopUnsupported(platform)
+  if (unsupported) return unsupported
   const script = `
 var s = [];
 for (var i = 0; i < workspace.screens.length; i++) {
@@ -273,7 +297,9 @@ export function screenshotArgs({ mode = 'full', out } = {}) {
   return args
 }
 
-export async function linuxScreenshot({ mode = 'full', maxEdge = 0, dir = LINUX_SCREENSHOT_DIR } = {}) {
+export async function linuxScreenshot({ mode = 'full', maxEdge = 0, dir = LINUX_SCREENSHOT_DIR, platform = process.platform } = {}) {
+  const unsupported = desktopUnsupported(platform)
+  if (unsupported) return unsupported
   await fs.mkdir(dir, { recursive: true })
   const stamp = `${Date.now()}-${Math.floor(Math.random() * 1000)}`
   const rawPath = path.join(dir, `shot-${stamp}-raw.png`)

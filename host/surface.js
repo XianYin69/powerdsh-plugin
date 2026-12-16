@@ -136,6 +136,7 @@ import {
 import {
   createMissGuard,
   desktopPrecheck,
+  LINUX_DRIVER,
   linuxA11y,
   linuxAtspiAction,
   linuxDesktopProbe,
@@ -143,6 +144,7 @@ import {
   linuxInput,
   linuxWindows,
   pickWindow,
+  runDriver,
 } from './linux-desktop.js'
 import { cropBox, runVisionOp, visionPlan, visionShot, VISION_DIR } from "./vision.js"
 import {
@@ -2867,7 +2869,7 @@ export function createTools(ctx) {
         properties: {
           action: {
             type: 'string',
-            description: 'probe | windows | a11y | invoke | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
+            description: 'probe | windows | a11y | invoke | wait | click | key | type | scroll | drag | pointer | activate | close | minimize | cursor',
           },
           confirm: { type: 'boolean', description: '写操作必须 true：会真的移动鼠标/敲键盘。' },
           x: { type: 'number', description: 'click/pointer/scroll/drag 起点：逻辑像素 x' },
@@ -2987,6 +2989,34 @@ export function createTools(ctx) {
         if (action === 'cursor') {
           const result = await linuxInput({ op: 'cursor' }, { confirm: true })
           return reply({ action, ...result })
+        }
+
+        // 事件驱动：等条件满足再回来，把「等应用打开」的 N 次轮询截图压成一次等待。
+        // waitWindow 是主路径（KWin windowList 轮询，实测可用）；waitEvent（AT-SPI
+        // 事件）要求桌面开了辅助事件广播（QT_ACCESSIBILITY=1 等），没开则如实超时。
+        if (action === 'wait') {
+          const timeoutMs = Math.min(15000, Math.max(500, Number(args.timeoutMs) || 8000))
+          let request
+          if (args.event) {
+            request = { op: 'waitEvent', events: [args.event], app: args.app, timeoutMs }
+          } else {
+            if (!args.app && !args.title) {
+              return reply({ ok: false, action, status: 'blocked', error: 'wait 需要 app 或 title（等什么窗口？），或 event + app 等事件' })
+            }
+            request = { op: 'waitWindow', app: args.app, title: args.title, desktop: args.desktop, timeoutMs }
+          }
+          const result = await runDriver({ driver: LINUX_DRIVER, request, timeoutMs: timeoutMs + 5000 })
+          if (result.ok) await record('wait')
+          return reply({
+            action,
+            ...result,
+            status: result.ok ? 'done' : (result.timedOut ? 'blocked' : 'blocked'),
+            advice: result.ok
+              ? `条件满足（等了 ${result.waitedMs ?? '?'}ms）。继续执行计划，不要重复 wait 同一条件。`
+              : (result.timedOut
+                ? '超时没等到。不要对同一条件再等一次——换路径（先看看窗口列表）或停下问人。'
+                : (result.error || '等待失败')),
+          })
         }
 
         // ---- 以下都是写操作：必须 confirm:true（提示层闸门，不走宿主审批）----
@@ -3135,13 +3165,14 @@ export function createTools(ctx) {
                   return reply({
                     ok: false,
                     action,
+                    status: 'needDecision',
                     needDecision: true,
                     error: `连续 ${hits} 次截不到目标：${pre.error} 这是第 ${hits} 次，已停。` +
                       `不要再截图。二选一：① 让我 pdsh_desktop activate 该窗口（写操作，我会带 confirm:true）切到当前桌面；` +
                       `② 你切回目标所在桌面，回我一句「切好了」我再截。`,
                   })
                 }
-                return reply({ ok: false, action, blocked: true, error: pre.error, hits })
+                return reply({ ok: false, action, status: 'blocked', blocked: true, error: pre.error, hits })
               }
               missGuard.clear(key)
             }
@@ -3153,7 +3184,7 @@ export function createTools(ctx) {
               tokens: shot.tokens,
             })
           }
-          return reply({ action, ...shot })
+          return reply({ action, status: 'done', ...shot })
         }
 
         if (action === 'crop') {

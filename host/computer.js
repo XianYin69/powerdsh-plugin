@@ -333,6 +333,8 @@ export function computerPromptSection(ledger, { now = Date.now(), windowMs = DES
   return [
     '桌面任务省 token（PowerDSH 正在记账）：',
     '- 脚本优先：pdsh_desktop {action:"invoke"}（AT-SPI 动作）能做的不做坐标点击——不占用户的鼠标键盘。',
+    '- 桌面返回带三态 status：done=做完；blocked=被拦（换路径，别原地重试）；needDecision=必须停下问人。',
+    '- 等应用/等状态用 pdsh_desktop {action:"wait", app|title, timeoutMs}：一次等待代替 N 次轮询截图；超时不要再等同一条件。',
     '- 先读文本后截图：UIA/控件树/OCR 能读到的，不截屏；截图只用于定位或验证。',
     '- 一张 ' + screen.width + '×' + screen.height + ' 截图 ≈ ' + summary.perShot + ' tokens；同一画面不重截，状态变了才截。',
     '- 先一次规划到目标，再连续执行；别走一步截一张。',

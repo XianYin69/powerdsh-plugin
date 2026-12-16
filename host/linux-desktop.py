@@ -111,12 +111,125 @@ def windows():
             "count": len(native), "source": "kwin-scripting"}
 
 
+def wait_window(req):
+    """Block until a matching window shows up (KWin windowList polling).
+
+    事件驱动的第一块：「等应用打开」从 N 次轮询截图压成一次驱动侧等待。
+    条件：app（WM_CLASS 子串）、title（标题子串），至少给一个。纯观察，
+    不碰物理输入。超时 ok:false 带 timedOut——调用方收到后该停下换路径，
+    不是再等一轮。
+    """
+    import time as _time
+    needle_app = str(req.get("app") or "").lower()
+    needle_title = str(req.get("title") or "").lower()
+    if not needle_app and not needle_title:
+        return {"ok": False, "error": "wait 需要 app 或 title 至少一个（等什么？）"}
+    timeout = min(15.0, max(0.5, float(req.get("timeoutMs", 8000)) / 1000.0))
+    desktop_needle = req.get("desktop")
+    started = _time.monotonic()
+    while True:
+        try:
+            ws = kwin_script(WINDOW_SCRIPT, timeout=4.0)
+        except Exception as exc:
+            return {"ok": False, "error": "KWin windowList failed: %s" % exc}
+        for w in ws:
+            ok_app = not needle_app or needle_app in str(w.get("class") or "").lower()
+            ok_title = not needle_title or needle_title in str(w.get("title") or "").lower()
+            ok_desktop = desktop_needle is None or str(w.get("desktop")) == str(desktop_needle)
+            if ok_app and ok_title and ok_desktop:
+                waited = int((_time.monotonic() - started) * 1000)
+                return {"ok": True, "window": w, "waitedMs": waited, "timedOut": False}
+        if _time.monotonic() >= started + timeout:
+            break
+        _time.sleep(0.2)
+    return {
+        "ok": False, "timedOut": True,
+        "error": "等了 %dms 没等到窗口（app=%r title=%r）。不要再等同一条件——换路径或停下问人。" % (
+            int(timeout * 1000), needle_app, needle_title),
+    }
+
+
+def wait_event(req):
+    """Block until an AT-SPI event fires (window:activate / window:create /
+    object:text-changed:insert ...). 纯观察；驱动侧订阅，一次调用=一次等待。"""
+    import time as _time
+
+    import dbus.mainloop.glib
+    try:
+        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    except Exception:
+        pass
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+
+    kinds = req.get("events") or ["window:activate"]
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    kinds = [str(k) for k in kinds if k]
+    if not kinds:
+        return {"ok": False, "error": "waitEvent 需要 events（如 window:activate / object:text-changed:insert）"}
+    timeout = min(15.0, max(0.5, float(req.get("timeoutMs", 8000)) / 1000.0))
+    app_needle = str(req.get("app") or "").lower()
+
+    received = []
+
+    def _on_event(_listener, event):
+        try:
+            src = event.source
+            app_name = ""
+            if src is not None:
+                app_name = str(src.get_name() or "") if hasattr(src, "get_name") else ""
+            received.append({
+                "type": str(event.type or ""),
+                "app": app_name,
+                "name": str(getattr(event, "kind", "") or ""),
+            })
+        except Exception:
+            received.append({"type": str(getattr(event, "type", "") or ""), "app": "", "name": ""})
+        return False  # 让 GLib 继续派发；由 timeout/主流程退出循环
+
+    listener = Atspi.EventListener.new(_on_event)
+    registered = []
+    for kind in kinds:
+        try:
+            listener.register_full(kind)
+            registered.append(kind)
+        except Exception:
+            pass
+    if not registered:
+        return {"ok": False, "error": "事件注册失败（AT-SPI EventListener 不可用）"}
+    ctx = GLib.MainContext.default()
+    deadline = _time.monotonic() + timeout
+    fired = None
+    while _time.monotonic() < deadline and not received:
+        ctx.iteration(False) or _time.sleep(0.005)
+    for kind in registered:
+        try:
+            listener.deregister(kind)
+        except Exception:
+            pass
+    if received:
+        hit = received[0]
+        if app_needle and app_needle not in hit.get("app", "").lower():
+            # 事件来了但不是等的应用：如实报告，不算命中
+            return {"ok": False, "timedOut": False, "event": hit,
+                    "error": "事件到了但应用不匹配（等 %r，来的是 %r）" % (app_needle, hit.get("app", ""))}
+        fired = hit
+        return {"ok": True, "event": fired, "waitedMs": int(timeout * 1000 - (deadline - _time.monotonic()) * 1000), "timedOut": False}
+    return {
+        "ok": False, "timedOut": True,
+        "error": "等了 %dms 没等到事件 %s。不要再等同一条件——换路径或停下问人。" % (int(timeout * 1000), registered),
+    }
+
+
 def probe():
     caps = {}
     caps["wayland"] = os.environ.get("XDG_SESSION_TYPE") == "wayland"
     caps["kwin"] = False
     caps["kwin_eis"] = False
     caps["atspi"] = False
+    caps["atspi_events"] = False
     caps["libei"] = bool(shutil.which("libei.so.1") or _libei_present())
     caps["spectacle"] = bool(shutil.which("spectacle"))
     caps["python3_gi"] = False
@@ -126,6 +239,8 @@ def probe():
         from gi.repository import Atspi
         caps["python3_gi"] = True
         caps["atspi"] = Atspi.get_desktop(0).get_child_count() >= 0
+        # 事件订阅能力（waitEvent 的前提）：EventListener 工厂可用即算
+        caps["atspi_events"] = bool(getattr(Atspi, "EventListener", None) and Atspi.EventListener.new_full)
     except Exception:
         pass
     try:
@@ -262,6 +377,10 @@ def main():
                 result = a11y(app=req.get("app"), max_depth=int(req.get("max_depth", 8)),
                               limit=int(req.get("limit", 200)),
                               title_contains=req.get("title_contains"))
+            elif op == "waitWindow":
+                result = wait_window(req)
+            elif op == "waitEvent":
+                result = wait_event(req)
             else:
                 result = {"ok": False, "error": "unknown op: %s" % op}
         except Exception as exc:

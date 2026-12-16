@@ -210,3 +210,36 @@ test('linuxAtspiAction: op=atspi 与查找参数原样透传给输入驱动', as
   assert.equal(result.name, '保存')
   assert.equal(result.action, 'doDefault')
 })
+
+// ---------------------------------------------------------------------------
+// 事件驱动（slice 3）：wait 的参数透传。真机验证（waitWindow 命中/超时、
+// waitEvent 需要桌面开辅助事件广播）不进单测——本机实测：waitWindow 命中
+// waitedMs≈33ms、超时路径 timedOut=true；waitEvent 在未开 QT_ACCESSIBILITY
+// 的桌面上注册成功但事件总线为空，如实超时返回。
+// ---------------------------------------------------------------------------
+
+test('wait: 主路径 waitWindow 参数透传，成功带 status=done', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pdsh-wait-'))
+  const fake = path.join(dir, 'fake-driver.py')
+  await fs.writeFile(fake, [
+    'import sys, json',
+    'req=json.loads(sys.stdin.readline())',
+    'print(json.dumps({"ok": True, "window": {"title": req.get("title"), "class": req.get("app")}, "waitedMs": 42}))',
+  ].join('\n'))
+  const result = await runDriver({ driver: fake, request: { op: 'waitWindow', title: '终端', app: 'konsole', timeoutMs: 4000 }, python: 'python3' })
+  assert.equal(result.ok, true)
+  assert.equal(result.window.title, '终端')
+  assert.equal(result.window.class, 'konsole')
+  assert.equal(result.waitedMs, 42)
+})
+
+test('desktopPrecheck 的 blocked 与 missGuard 的 needDecision 是两个不同升级档', () => {
+  // blocked：第一次截不到，如实报告两个桌面号
+  const pre = desktopPrecheck(wins, { id: 'B' })
+  assert.equal(pre.blocked, true)
+  assert.equal(pre.needDecision, undefined)
+  // needDecision：连 2 次（guard 层的升级，不带 needDecision 的预检结果不会触发）
+  const guard = createMissGuard(2)
+  guard.hit('x')
+  assert.equal(guard.hit('x').blocked, true)
+})

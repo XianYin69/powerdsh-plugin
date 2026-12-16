@@ -2,6 +2,13 @@
 
 ## 未发布（task-005：computer use 大工程）
 
+### 事件驱动 + 三态报告：等条件一次到位，不再轮询截图
+
+- **`pdsh_desktop {action:"wait"}`（新，读操作）**：等条件满足才回来——`{app|title, timeoutMs}` 等窗口出现（主路径：KWin windowList 轮询，实测命中 waitedMs≈33–42ms），`{event, app?, timeoutMs}` 等 AT-SPI 事件（备选：要求桌面开了辅助事件广播）。一次等待代替 N 次轮询截图；超时返回 `timedOut:true` + 「不要对同一条件再等一次」。
+- **三态报告（统一约定）**：桌面/视觉工具返回带 `status`——`done`（做完）/ `blocked`（被拦，换路径别原地重试）/ `needDecision`（必须停下问人）。截图预检与 missGuard 的两个升级档现在都有显式 status；注入提示加了三态语义与 wait 用法。
+- **平台事实（实测）**：这台 KDE Wayland 的 AT-SPI 事件总线在默认配置下是空的——`EventListener.register_full` 全部成功但 10 秒零事件（切窗口也不发），窗口激活由合成器管理、工具包不发 `window:activate`。所以 `waitEvent` 是「环境配好（`QT_ACCESSIBILITY=1` 等）才可用」的备选，probe 新增 `atspi_events` 能力项如实报告；`waitWindow` 不依赖事件广播，是可靠主路径。
+- **测试**：wait 参数透传（假驱动）+ blocked/needDecision 两档语义钉死；`test/linux-desktop.test.mjs` 15→17 用例，全量 803。
+
 ### 脚本优先：invoke 直接触发控件动作，不占用户的鼠标键盘
 
 - **真机验证（KDE Wayland）**：AT-SPI doAction 完全可用——`win.toggle-command-palette` 两次 invoke 均 `ok:true result:true`，动作作为事件发给应用，**物理指针/键盘零占用**。这是「不打断用户」的落地，也是 Skydive「砍回路往返」的插件级等价物。

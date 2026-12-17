@@ -2,6 +2,27 @@
 
 ## 未发布
 
+### 工具注入层去重：pdsh 已替代的 DSH 工具不进 systemPrompt
+
+- **为什么需要**：`web_search`/`web_fetch` 原先只有「调用时拒绝 + preset 不挂」两层，模型仍可能在其他 preset 下看到它们的 schema。用户要求：**注入大模型时只注入 pdsh 工具，不注入已被 pdsh 替代的 DSH 原生工具**。
+- **注入层正解是 `tools.restrict()`**：宿主的 `ctx.tools.restrict({ allow/deny })` 作用在** agent 作用域**（`agent.ctx`），让被禁工具的 schema 直接从 `systemPrompt` 的注入描述里消失——不是调用时才拒。工具服务明确禁止 context-global 的 restrict（会遮掉所有 agent），所以必须挂在 `agent/created` 里用 `agent.ctx.effect(...)` 绑定该 agent 生命周期。
+- **用 `deny` 而非 `allow` 白名单**：`restrict` 的 `allow`/`deny` 名字必须是「全局/祖先已注册」的工具名，`allow` 写漏/版本变动即抛错；`deny` 对未知名字不抛错，新增 pdsh 工具不会误伤，切 preset 带回工具也无妨。单一清单 `PDSH_REPLACED_HOST_TOOLS`（当前 `web_search`/`web_fetch`）同时驱动**注入层 restrict**与**执行层 `guardDecision`**，两道闸不再各写一份。
+- **范围只列完全等价替代**：`web_search`/`web_fetch` → `pdsh_search`/`pdsh_fetch`。`read`/`write`/`glob`/`grep`/`todo`/`subagent`/`ask_user_question`/`skill`/`present` 等**无 pdsh 等价物**，不进此列（砍掉会废掉编排、提问、技能加载与交付链路）。
+- **测试**：`test/wiring.test.mjs` 给 fakeHost 的 `agent.ctx` 补 `tools.restrict` 记录，新增断言「`agent/created` 触发一次 agent 作用域 restrict、deny 为 `web_search`/`web_fetch`、用 deny 而非 allow」。全量 877 pass / 0 fail。
+- **生效条件**：`host/surface.js` 改动在宿主 HMR 根内或需重启宿主；新会话生效（已开会话的注入段是旧的，需重开或重启）。
+
+### 重复输出 / 重复思考熔断（新增 `host/repetition-guard.js`）
+
+- **为什么需要**：`pdsh_run` 的跳出护栏只拦**工具调用**（同一命令反复重发）。但模型还有另一种卡死形态——**在一次生成内部复读**：答着答着把同一段话重复 N 遍，或思维链绕进同一段推演出不来。这期间工具还没被调用，任何工具层护栏都拦不住。上一条记忆节点记的现象（思维链里出现 `mash`/`msh` 这类编造的假工具名，随后是 `2/2/2`、`1,1,1` 式符号复读）就是这一类。
+- **判据（确定性、零模型调用、零网络）**：盯宿主的 `agent/assistant-stream` 增量，只看**尾部**——尾部是同一个单元连续重复才算命中。输出单元 ≥1 字符、连续 ≥4 次；思考单元 ≥6 字符、连续 ≥5 次（阈值更宽：思维链里反复引用同一结论是合理的，误杀代价更大）。原文不成块时再走一次「去空白」的兜底（`2/2/\n2/2/…` 这种被换行切开的复读靠这条路命中）。只看尾部是为了不误伤正文中间的合理重复。
+- **熔断动作**：`agent.cancel({kind:'hook', reason:'powerdsh:repeat-output|thinking'}, {keepInbox:true})` 中止这一轮生成。持久日志不动（可追溯），只是不再为复读的垃圾继续计费；`keepInbox` 保证用户在此期间的输入不丢。
+- **熔断之后不是沉默**：排一条恢复指令——禁止复述上一轮任何句子，直接把已想清楚的部分作为结论输出，思维链要短、绕圈就立刻停笔。同一条会话最多恢复 3 次，用完就停（不让熔断本身变成新的循环）。这一轮**不蒸馏**（复读的垃圾不该进记忆），也**不叠**普通/反思续推（两条指令同时到只会更乱）。
+- **思维链防塌（第二层）**：`host/thinking.js` 新增「思维链防塌」段——工具不可用时直接说「缺 X」，不要猜工具名硬编一次调用再解释它失败；思维链有硬性长度上限，推演超过十来句还没落地就停下收敛成结论；发现自己正在重复同一句就立刻停笔交结论。
+- **为什么不是新工具**：熔断必须发生在**生成过程中**，而模型没法调用一个工具去监控自己正在生成的内容。宿主也没有「限制输出长度 / 限制思考长度」的运行时开关（`agent/request` 已标 deprecated，`AgentOptions.maxTokens` 只在创建时生效）。所以只能挂在 `agent/assistant-stream` 事件上——**工具数不变（36）**。
+- **配置**（项目 `.pdsh/config.json`，走 `config.save` 白名单）：`repeatGuard` / `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` / `repeatThinkingMinRepeats` / `repeatThinkingMinUnit` / `repeatThinkingPeriodMax` / `repeatWindowChars` / `repeatThinkingMaxChars`（默认 0 = 关，不按长度熔断）。
+- **诊断**：`/pdsh/api?action=state` 新增 `repeat` 投影（命中次数、输出/思考分列、最近一次命中的单元与次数、当前阈值、诊断一行）。README（中英）新增「重复输出 / 重复思考熔断」一节与配置表条目。
+- **测试**：`test/repetition-guard.test.mjs`（17 例：尾部判据、去空白兜底、重复次数回溯、通道阈值差异、开关关闭、会话隔离、缓冲生命周期、长度上限、恢复指令文案、诊断行）；`test/wiring.test.mjs` 新增 3 例（复读真的 cancel、正常输出不误杀、熔断轮排恢复指令且不叠续推）。全量 875 pass / 0 fail，accept 122/122。
+
 ### 工具整合：pdsh_git / pdsh_file / pdsh_search
 
 - **`pdsh_git`（新，替换 `pdsh_push`）**：把推送能力并入统一 git 工具，新增 action `status`（ahead/behind）、`push`（1×/2× 退避重试）、`install-guard`（pre-push 钩子拦记忆分支外推）、`pull`（`--ff-only`，记忆分支拒拉）、`fetch --all`、`log`、`branch`、`diff`、`commit`。记忆分支只在本机的约定贯穿 push/pull；`host/git-tools.js` 注入 runner、纯逻辑可单测。同步改 `pdsh_doctor` 提示为 `pdsh_git`。

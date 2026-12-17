@@ -47,6 +47,11 @@ import { buildCodeMap, loadCodeMap, saveCodeMap, sliceFile } from './codemap.js'
 import { estimateUsage, extractUsage } from './tokens.js'
 import { DEFAULT_SHELL, SHELL_NAMES, formatExec, resetShellState, runProgram } from './exec.js'
 import { createExecGuard, formatBlocked } from './exec-guard.js'
+import {
+  createRepeatGuard,
+  repeatGuardLine,
+  repetitionRecoveryDirective,
+} from './repetition-guard.js'
 import { formatPolicyBlock, formatPolicyWarnings, scanCode } from './exec-policy.js'
 import { runBrowser } from './browser.js'
 import { thinkingPromptSection } from './thinking.js'
@@ -731,6 +736,12 @@ export function createHandler(ctx, hooks) {
               line: guardLine(guardNow),
               slots: { exec: execGate.snapshot(), desktop: desktopGate.snapshot() },
             },
+            repeat: {
+              ...repeatDebug,
+              limit: repeatGuard.limit,
+              snapshot: sessionId ? repeatGuard.snapshot(sessionId) : repeatGuard.snapshot(),
+              line: repeatGuardLine({ snapshot: sessionId ? repeatGuard.snapshot(sessionId) : repeatGuard.snapshot() }),
+            },
       dedupe: { ...readCacheDebug, entries: readCache.size() },
             stats: summarizeStats(await readStats()),
             // 学习面观测：节点总数 / 现行结论 / 已被取代 / 由合并而来 / 盲区。
@@ -1281,7 +1292,16 @@ const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 
  * 统一改走 pdsh_search / pdsh_fetch。preset 里已经不挂 tool-web，
  * 这里是第二道闸——防止 standard/其他 preset 再把它们带回来。
  */
-const DISABLED_HOST_TOOLS = new Set(['web_search', 'web_fetch'])
+/**
+ * pdsh 已有等价替代、因此不该出现在（pdsh 会话的）工具注入面里的 DSH 原生工具。
+ * 两道闸共用这一份清单：
+ *   1. 注入层 `agent.ctx.tools.restrict({ deny })`——schema 不进 systemPrompt（agent/created）;
+ *   2. 执行层 `guardDecision`——即使别的 preset 把工具带回来也拒调用。
+ * 只列「完全等价替代」的工具：web_search/web_fetch → pdsh_search/pdsh_fetch。
+ * read/write/glob/grep/todo/subagent/ask_user 等无 pdsh 等价物，不在此列。
+ */
+export const PDSH_REPLACED_HOST_TOOLS = ['web_search', 'web_fetch']
+const DISABLED_HOST_TOOLS = new Set(PDSH_REPLACED_HOST_TOOLS)
 
 export function guardDecision(toolName, mode) {
   if (DISABLED_HOST_TOOLS.has(String(toolName ?? ''))) {
@@ -4161,6 +4181,22 @@ const desktopGate = createWorkspaceGate('desktop', { perWorkspace: DEFAULT_GUARD
 /** 截图连续 miss 计数：同一目标连 2 次预检不过就升级 needDecision 停下等人。 */
 const missGuard = createMissGuard(2)
 const loopGuard = createExecGuard(DEFAULT_GUARD_CONFIG)
+/** 重复输出 / 思考熔断：盯 agent/assistant-stream，复读一到阈值就 cancel 这一轮生成。 */
+const repeatGuard = createRepeatGuard(DEFAULT_CONFIG)
+/** 重复熔断的记账（/state 诊断用）。 */
+const repeatDebug = {
+  enabled: true,
+  frames: 0,
+  trips: 0,
+  output: 0,
+  thinking: 0,
+  recovered: 0,
+  exhausted: 0,
+  last: null,
+  lastError: '',
+}
+/** 每个会话已连续用了几次「重复熔断」的恢复轮次；超过上限就停，别无限烧。 */
+const repeatRecoveryRounds = new Map()
 
 /** 能力升级路由：同一目标连败 ≥N 次，下一次该目标的模型调用自动换 upgradeProvider/upgradeModel，成功回落。 */
 const upgradeRouter = createUpgradeRouter()
@@ -4185,6 +4221,7 @@ function configureGuard(config = {}) {
   execGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxExec, globalMax: guardConfigured.systemGuardMaxExecGlobal })
   desktopGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxDesktop, globalMax: guardConfigured.systemGuardMaxDesktopGlobal })
   loopGuard.configure(guardConfigured)
+  repeatGuard.configure(config)
   upgradeRouter.configure({
     upgradeFailStreakMax: config.upgradeFailStreakMax,
     upgradeProvider: config.upgradeProvider,
@@ -4591,13 +4628,19 @@ export function isNoWorkTurn(lastAssistant, reason) {
   return /无(待办|未完成|新输入|新工作|后续)|没有(未完成|待办|新输入|新工作)|无新工作|任务(已|早已)?完成|已(全部)?交付|没有(需要|要)(做|改|补)|无未办|无未办事项/.test(tail)
 }
 
-export function reflectOnTurn({ lastAssistant, tools, reason, config, mutated } = {}) {
+export function reflectOnTurn({ lastAssistant, tools, reason, config, mutated, cancelCause } = {}) {
   const cfg = config ?? {}
   if (cfg.reflectEnabled === false) return { unfulfilled: false, why: 'disabled', forceContinue: false, distill: false }
   const used = Array.isArray(tools) ? tools.map((name) => String(name)) : []
   const distill = cfg.reflectDistill !== false
   if (used.some((name) => ASK_TOOLS.includes(name))) {
     return { unfulfilled: true, why: 'decision-card', forceContinue: false, distill }
+  }
+  // 插件自己掐断的一轮（重复熔断）：不是「没办完」，而是「这一轮的输出已经废了」。
+  // 反思续推在这里必须让位——恢复指令已经排好了，再叠一条反思续推就是两条打架。
+  const cause = String(cancelCause?.reason ?? cancelCause?.cause ?? '')
+  if (cause.startsWith('powerdsh:repeat-')) {
+    return { unfulfilled: false, why: 'repeat-guard', forceContinue: false, distill: false }
   }
   if (detectQuestion(lastAssistant)) {
     return { unfulfilled: true, why: 'question', forceContinue: cfg.reflectForceContinue !== false, distill }
@@ -5648,6 +5691,48 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
     const lastAssistant = recorded?.lastAssistant
     const askedUser = detectQuestion(lastAssistant)
+    // 重复熔断：这一轮被 assistant-stream 的复读检测掐断，turn/end 带着
+    // `{kind:'aborted', reason:{kind:'hook', reason:'powerdsh:repeat-output'}}`。
+    // 取走证据 → 排一条「不复述、直接给结论」的恢复轮次。
+    const cancelCause = payload?.reason?.reason ?? payload?.reason?.cause ?? null
+    const cancelReason = String(cancelCause?.reason ?? cancelCause?.cause ?? '')
+    const repeatHit = cancelReason.startsWith('powerdsh:repeat-') ? repeatGuard.take(sessionId) : null
+    // 这一轮是不是「重复熔断掐断的」：这一轮的输出已作废，恢复指令已排好，
+    // 所以既不蒸馏它、也不再叠一条普通/反思续推。
+    let repeatTurn = Boolean(repeatHit)
+    // 干净收尾（completed）说明模型已经回到正轨：恢复计数归零，下一次真复读
+    // 又能拿到完整的 3 次预算。不归零的话，一次偶发复读会用掉全部预算。
+    if (!repeatTurn && String(payload?.reason?.kind ?? '') === 'completed') {
+      repeatRecoveryRounds.delete(sessionId)
+    }
+    if (repeatHit) {
+      const maxRecovery = 3
+      const used = Number(repeatRecoveryRounds.get(sessionId) ?? 0)
+      if (used < maxRecovery) {
+        repeatRecoveryRounds.set(sessionId, used + 1)
+        repeatDebug.recovered += 1
+        // 恢复轮次豁免「被用户中止」的判定：这是插件自己按的取消，不是用户喊停。
+        try {
+          const directive = repetitionRecoveryDirective({ kind: repeatHit.kind, detection: repeatHit.detection, round: used + 1, maxRounds: maxRecovery })
+          // 复用续推队列的投递链路，但这是一条恢复指令：不需要用户再点头。
+          enqueueContinue(sessionId, {
+            text: directive,
+            taskId: (await loadState(root))?.activeTask?.id ?? '__session__',
+            round: used,
+            ...stampContinue({}),
+            kind: 'continue',
+            needConsent: false,
+          })
+          autoDebug.queued += 1
+          autoDebug.lastReason = `repeat-recovery-${repeatHit.kind}`
+        } catch (error) {
+          repeatDebug.lastError = String(error?.message ?? error)
+        }
+      } else {
+        repeatDebug.exhausted += 1
+        repeatRecoveryRounds.delete(sessionId)
+      }
+    }
     // 新任务自动开始：真实用户指令（非自动续推）且当前没有活动任务时，
     // 直接用这条指令当 goal 开一个任务并切进 worktree，然后照常续推让它进行下去。
     // 与旧语义的区别：不需要手动 pdsh_task_start，也不需要用户喊"继续"。
@@ -5751,6 +5836,7 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         tools: recorded?.tools,
         mutated: recorded?.mutated,
         reason: payload?.reason?.kind,
+        cancelCause,
         config,
       })
       // 机器判据压过启发式：项目自己的自检命令红了，就是"没办完"，而且必须续推。
@@ -5813,10 +5899,17 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
       })
       reflectDebug.score = score
       reflect = { ...reflect, score }
+      // 重复熔断的那一轮：输出已经作废，恢复指令已排好。普通续推与反思续推都
+      // 不许再叠一条——两条指令同时到，只会让模型更乱。
+      if (reflect.why === 'repeat-guard') {
+        reflectDebug.deferred += 1
+        reflectDebug.lastReason = 'repeat-guard'
+        // 直接跳过蒸馏与续推判定（下面的 distill / scheduleContinue 靠这个标志）。
+        repeatTurn = true
+      }
       // 概率说「还有活没干完」时也算没办完：待办未清、工具刚失败这类证据能自己触发续推，
       // 而不是等某条启发式规则刚好撞上。
-      if (score.decision && !reflect.unfulfilled && askedUser !== true) {
-        reflect = {
+      if (score.decision && !reflect.unfulfilled && askedUser !== true) {        reflect = {
           ...reflect,
           unfulfilled: true,
           why: 'score',
@@ -5831,7 +5924,7 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         reflectDebug.lastReason = reflect.why
         if (!reflect.forceContinue) reflectDebug.deferred += 1
       }
-      if (reflect.distill && recorded?.ok !== false) {
+      if (reflect.distill && recorded?.ok !== false && !repeatTurn) {
         await reflectDistill({
           agent,
           root,
@@ -5873,7 +5966,10 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         `pdsh: snapshot ${nowIso()}${state.activeTask ? ` (${state.activeTask.id})` : ''}`,
       )
     }
-    await scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality, decisionCard, questionPenalty: qPenalty })
+    // 重复熔断的那一轮：恢复指令已经排进队列，不再叠一条普通/反思续推。
+    if (!repeatTurn) {
+      await scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality, decisionCard, questionPenalty: qPenalty })
+    }
     // 省调用账本：取本轮的计数器差值落进当天，供面板回答"今天省了几次模型调用"。
     try {
       const current = { reflect: reflectDebug, compact: compactDebug, auto: autoDebug }
@@ -6483,8 +6579,9 @@ export function wire(ctx, config = {}) {
           agent = { session }
           journalDebug.skipAgentFallback += 1
         }
-        const kind = event?.data?.reason?.kind ?? event?.reason?.kind
-        void handleTurnEnd(agent, sid, agentRoots.get(sid), { reason: { kind }, turn: event?.data?.turn })
+        const reason = event?.data?.reason ?? event?.reason
+        const kind = reason?.kind
+        void handleTurnEnd(agent, sid, agentRoots.get(sid), { reason, turn: event?.data?.turn })
       }),
     )
     child.effect(() => {
@@ -6539,6 +6636,43 @@ export function wire(ctx, config = {}) {
       }
     })
   })
+
+  // 重复输出 / 重复思考熔断：模型在一次生成内部复读时，工具护栏管不到——
+  // 这里盯流式增量，判定尾部是同一单元连续重复就 cancel 这一轮。
+  // `agent/assistant-stream` 与 `agent/pre-step` 一样由 agent loop 自己的 dispatch
+  // 发出，必须挂在插件 ROOT ctx（注入的子 ctx 收不到）。命中只中止生成、不删持久日志；
+  // 恢复指令在 turn/end 里排，让下一轮「不复述、直接给结论」。
+  ctx.effect(() =>
+    ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      try {
+        const sid = agent?.session?.id ?? agent?.session?.header?.id
+        if (!sid || !isSessionActive(sid)) return
+        repeatDebug.frames += 1
+        if (frame?.type === 'start') {
+          repeatGuard.start(sid)
+          return
+        }
+        if (frame?.type === 'end') {
+          repeatGuard.end(sid)
+          return
+        }
+        const hit = repeatGuard.observe(sid, frame)
+        if (!hit) return
+        // 一次尝试只熔断一次；cancel 后本轮生成被中止，turn/end 会带着
+        // aborted(hook) 收尾。证据留到那一轮取走并排恢复指令。
+        const reason = `powerdsh:repeat-${hit.kind}`
+        repeatDebug.trips += 1
+        if (hit.kind === 'thinking') repeatDebug.thinking += 1
+        else repeatDebug.output += 1
+        repeatDebug.last = { session: sid, kind: hit.kind, repeats: hit.detection?.repeats ?? 0, at: nowIso() }
+        // keepInbox：只中止这一轮生成，用户在这期间输入的东西不丢（下一轮由
+        // wake 或转出的恢复指令接住，而不是被清空）。
+        if (typeof agent?.cancel === 'function') agent.cancel({ kind: 'hook', reason }, { keepInbox: true })
+      } catch {
+        // 熔断是增益，不能反过来拖垮正常生成。
+      }
+    }),
+  )
 
   // Before the model sees the history: distil + compact when the window is full.
   //
@@ -6609,6 +6743,18 @@ export function wire(ctx, config = {}) {
   // Per-agent project cache.
   ctx.on('agent/created', ({ agent }) => {
     void rememberAgent(agent)
+    // 注入层去重：pdsh 已有等价替代的 DSH 工具，schema 不进 systemPrompt。
+    // 用 agent.ctx（agent 作用域）——工具服务禁止 context-global 的 restrict
+    // （会遮掉所有 agent）；deny 未知名字不抛错，切 preset 带回工具也无妨。
+    // disposer 交给 agent.ctx.effect，随该 agent 销毁自动解除。
+    try {
+      const agentCtx = agent?.ctx
+      if (typeof agentCtx?.tools?.restrict === 'function') {
+        agentCtx.effect(() => agentCtx.tools.restrict({ deny: PDSH_REPLACED_HOST_TOOLS }))
+      }
+    } catch {
+      /* 宿主没有 restrict 或作用域不合法：fail-open，执行层 guard 仍是第二道闸 */
+    }
     // Opening a conversation is a turn boundary too: if it is already at the line,
     // fold it now instead of making the user send a message to trigger it. Delayed
     // once because the session's directory may not be settled yet.

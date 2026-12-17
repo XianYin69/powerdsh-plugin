@@ -1,0 +1,269 @@
+/**
+ * 重复输出 / 重复思考熔断（本地、离线、零模型调用）。
+ *
+ * 这解决的是「模型自己停不下来」的那一类问题：答到一半开始复读同一段文字，
+ * 或思维链绕进同一段推演里出不来。`pdsh_run` 的跳出护栏只拦**工具调用**，
+ * 拦不住模型在**一次生成内部**原地打转；这类循环在流式阶段就能看出来——
+ * 最后若干个字符/句子是同一个单元重复出来的。
+ *
+ * 这里挂的是宿主的 `agent/assistant-stream`（`text-delta` / `reasoning-delta`），
+ * 逐帧累积一个会话的输出与思考缓冲，一旦判定「尾部是同一个单元连续重复」，
+ * 就调用 `agent.cancel({ kind: 'hook', reason })` 中止这一轮生成。
+ * 熔断后由 surface.js 在本轮结束时排一条「不要复述、直接给结论」的恢复指令，
+ * 而不是把复读的垃圾继续蒸馏进记忆。
+ *
+ * 判据是确定性的纯字符串运算，不调模型、不联网；阈值刻意保守——宁可漏判
+ * 也不能把正常文本里的偶发重复误杀。
+ */
+
+export const DEFAULT_REPEAT_GUARD_CONFIG = Object.freeze({
+  repeatGuard: true,
+  // 输出（text-delta）的判据：单元最短长度、最少连续重复次数、周期上限。
+  repeatOutputMinUnit: 1,
+  repeatOutputMinRepeats: 4,
+  repeatOutputPeriodMax: 120,
+  // 思考（reasoning-delta）比输出更容易出现合理重复（反复引用同一结论），阈值更宽。
+  repeatThinkingMinUnit: 6,
+  repeatThinkingMinRepeats: 5,
+  repeatThinkingPeriodMax: 240,
+  // 两个通道各自留多长的尾部做判据（字符）。
+  repeatWindowChars: 4096,
+  // 单次尝试里思考的字符上限，超限直接熔断（0 = 不按长度熔断，只按重复熔断）。
+  // 默认关：长而有意义的推理不该被长度误杀。
+  repeatThinkingMaxChars: 0,
+})
+
+const num = (value, fallback) => {
+  if (value === null || value === undefined || value === '') return fallback
+  const n = Number(value)
+  return Number.isFinite(n) ? n : fallback
+}
+
+function normalize(config = {}) {
+  const cfg = { ...DEFAULT_REPEAT_GUARD_CONFIG, ...(config ?? {}) }
+  return {
+    enabled: cfg.repeatGuard !== false,
+    outputMinUnit: Math.max(1, num(cfg.repeatOutputMinUnit, DEFAULT_REPEAT_GUARD_CONFIG.repeatOutputMinUnit)),
+    outputMinRepeats: Math.max(2, num(cfg.repeatOutputMinRepeats, DEFAULT_REPEAT_GUARD_CONFIG.repeatOutputMinRepeats)),
+    outputPeriodMax: Math.max(1, num(cfg.repeatOutputPeriodMax, DEFAULT_REPEAT_GUARD_CONFIG.repeatOutputPeriodMax)),
+    thinkingMinUnit: Math.max(1, num(cfg.repeatThinkingMinUnit, DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingMinUnit)),
+    thinkingMinRepeats: Math.max(2, num(cfg.repeatThinkingMinRepeats, DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingMinRepeats)),
+    thinkingPeriodMax: Math.max(1, num(cfg.repeatThinkingPeriodMax, DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingPeriodMax)),
+    windowChars: Math.max(256, num(cfg.repeatWindowChars, DEFAULT_REPEAT_GUARD_CONFIG.repeatWindowChars)),
+    thinkingMaxChars: Math.max(0, num(cfg.repeatThinkingMaxChars, DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingMaxChars)),
+  }
+}
+
+/**
+ * 在一段文本的尾部找「同一单元连续重复」的证据。
+ *
+ * 只看尾部：`text` 的最后 `minRepeats` 个等长块是否完全一致，一致就把重复
+ * 次数往前数。同时在**去掉空白**的文本上再查一次——`2/2/ 2/2/ 2/2/` 这种
+ * 带空格的形式在原文上会被换行切开，去空白后就能命中。
+ *
+ * @returns {{unit: string, repeats: number, period: number, stripped: boolean} | null}
+ */
+export function findRepetition(text, { minUnit = 1, minRepeats = 4, periodMax = 120 } = {}) {
+  const run = (source) => {
+    const n = source.length
+    const minLen = Math.max(1, Number(minUnit))
+    const repeats = Math.max(2, Number(minRepeats))
+    const maxPeriod = Math.max(1, Number(periodMax))
+    if (n < minLen * repeats) return null
+    const limit = Math.min(maxPeriod, Math.floor(n / repeats))
+    for (let period = minLen; period <= limit; period += 1) {
+      const block = source.slice(n - period)
+      const start = n - period * repeats
+      let ok = true
+      for (let k = 0; k < repeats; k += 1) {
+        if (source.slice(start + k * period, start + (k + 1) * period) !== block) {
+          ok = false
+          break
+        }
+      }
+      if (!ok) continue
+      let count = repeats
+      let pos = start
+      while (pos - period >= 0 && source.slice(pos - period, pos) === block) {
+        count += 1
+        pos -= period
+      }
+      return { unit: block, repeats: count, period }
+    }
+    return null
+  }
+
+  const raw = run(String(text ?? ''))
+  if (raw) return { ...raw, stripped: false }
+  const compact = String(text ?? '').replace(/\s+/g, '')
+  if (compact && compact !== String(text ?? '')) {
+    const stripped = run(compact)
+    if (stripped) return { ...stripped, stripped: true }
+  }
+  return null
+}
+
+/** 一个会话某一通道的判据参数。 */
+const outputRules = (cfg) => ({
+  minUnit: cfg.outputMinUnit,
+  minRepeats: cfg.outputMinRepeats,
+  periodMax: cfg.outputPeriodMax,
+})
+const thinkingRules = (cfg) => ({
+  minUnit: cfg.thinkingMinUnit,
+  minRepeats: cfg.thinkingMinRepeats,
+  periodMax: cfg.thinkingPeriodMax,
+})
+
+/**
+ * 创建一个流式复读检测器。每个会话一份状态，`start` / `end` 重置缓冲。
+ *
+ * 用法（在 `agent/assistant-stream` 监听里）：
+ *   guard.observe(sid, frame)  → 命中返回 { kind, detection }，否则 null；
+ *   命中时调用 `agent.cancel({ kind: 'hook', reason })`，
+ *   再用 `guard.take(sid)` 在本轮结束时取走证据并复位。
+ *
+ * 不依赖任何宿主 API，纯函数 + Map，可单测。
+ */
+export function createRepeatGuard(config = {}, { now = () => Date.now() } = {}) {
+  let cfg = normalize(config)
+  const sessions = new Map() // sid -> { text, think, tripped }
+
+  const stateOf = (sid) => {
+    const id = String(sid ?? 'default')
+    let state = sessions.get(id)
+    if (!state) {
+      state = { text: '', think: '', thinkTotal: 0, tripped: null }
+      sessions.set(id, state)
+    }
+    return state
+  }
+
+  const clip = (value) => (value.length > cfg.windowChars ? value.slice(-cfg.windowChars) : value)
+
+  return {
+    configure(next = {}) {
+      cfg = normalize(next)
+    },
+    get limit() {
+      return cfg
+    },
+    /**
+     * 一次尝试开始（frame.type === 'start'）：清掉上一轮的缓冲与**未被取走的**命中证据。
+     *
+     * 为什么在这里清：`end` 帧先于 turn/end 到达，所以 `end` 不能清（证据要留到
+     * turn/end 才被取走）；但如果上一轮的证据没人取（比如那一轮不是以 hook 原因
+     * 收尾），它必须在这里被清掉——否则 `tripped` 永远挂着，这个会话的检测就再也不会
+     * 触发（observe 见到 tripped 就直接返回 null）。
+     */
+    start(sid) {
+      const id = String(sid ?? 'default')
+      const state = stateOf(id)
+      state.text = ''
+      state.think = ''
+      state.thinkTotal = 0
+      state.tripped = null
+    },
+    /**
+     * 一次尝试结束（frame.type === 'end'）：缓冲作废，避免跨尝试拼接出假重复。
+     * 命中的证据**保留**——它要到 turn/end 才被取走（end 帧先于 turn/end 到达）。
+     */
+    end(sid) {
+      const id = String(sid ?? 'default')
+      const state = sessions.get(id)
+      if (state) {
+        state.text = ''
+        state.think = ''
+        state.thinkTotal = 0
+      }
+    },
+    /**
+     * 处理一个 chunk 帧。`chunk` 是 StreamChunk；只有文本与思考增量进缓冲。
+     * @returns {{kind: 'output'|'thinking', detection: object} | null}
+     */
+    observe(sid, frame) {
+      if (!cfg.enabled) return null
+      const chunk = frame?.chunk
+      if (!chunk || chunk.type !== 'text-delta' && chunk.type !== 'reasoning-delta') return null
+      const state = stateOf(sid)
+      if (state.tripped) return null
+      const delta = String(chunk.text ?? '')
+      if (!delta) return null
+      const thinking = chunk.type === 'reasoning-delta'
+      const key = thinking ? 'think' : 'text'
+      state[key] = clip(`${state[key]}${delta}`)
+
+      // 长度熔断（默认关）：长到离谱且没结案的思考也是一种崩溃，按上限掐断。
+      // 计数用**累计**字符数，不用裁剪后的缓冲——缓冲只有 windowChars 那么长，
+      // 上限比它还大时就永远触发不了（那是真 bug，不是保守）。
+      if (thinking) {
+        state.thinkTotal += delta.length
+        if (cfg.thinkingMaxChars > 0 && state.thinkTotal >= cfg.thinkingMaxChars) {
+          const detection = { unit: state.think.slice(-40), repeats: 0, period: 0, reason: 'thinking-too-long' }
+          state.tripped = { kind: 'thinking', detection, at: now() }
+          return { kind: 'thinking', detection }
+        }
+      }
+
+      const detection = findRepetition(state[key], thinking ? thinkingRules(cfg) : outputRules(cfg))
+      if (!detection) return null
+      const kind = thinking ? 'thinking' : 'output'
+      state.tripped = { kind, detection, at: now() }
+      return { kind, detection }
+    },
+    /** 取走并复位一次命中的证据；没有命中返回 null。 */
+    take(sid) {
+      const state = sessions.get(String(sid ?? 'default'))
+      const tripped = state?.tripped
+      if (!tripped) return null
+      state.tripped = null
+      return tripped
+    },
+    /** 只读：当前会话的缓冲规模，用于诊断。 */
+    snapshot(sid) {
+      const state = sid === undefined ? null : sessions.get(String(sid ?? 'default'))
+      return {
+        enabled: cfg.enabled,
+        sessions: sessions.size,
+        windowChars: cfg.windowChars,
+        output: { minUnit: cfg.outputMinUnit, minRepeats: cfg.outputMinRepeats, periodMax: cfg.outputPeriodMax },
+        thinking: { minUnit: cfg.thinkingMinUnit, minRepeats: cfg.thinkingMinRepeats, periodMax: cfg.thinkingPeriodMax },
+        thinkingMaxChars: cfg.thinkingMaxChars,
+        textChars: state?.text.length ?? 0,
+        thinkChars: state?.think.length ?? 0,
+        tripped: state?.tripped ?? null,
+      }
+    },
+    reset(sid) {
+      if (sid === undefined) sessions.clear()
+      else sessions.delete(String(sid ?? 'default'))
+    },
+  }
+}
+
+/**
+ * 把熔断证据拼成一句给模型的恢复指令（由 surface.js 排进续推）。
+ * 刻意要求「换思路、不复述」，而不是让它接着上一次的文本继续——后者只会再复读一遍。
+ */
+export function repetitionRecoveryDirective({ kind = 'output', detection = {}, round = 1, maxRounds = 3 } = {}) {
+  const label = kind === 'thinking' ? '思考' : '输出'
+  const unit = String(detection.unit ?? '').slice(0, 60).replace(/\s+/g, ' ')
+  const lines = [
+    `[PowerDSH 重复熔断 ${round}/${maxRounds}] 上一轮的${label}陷入复读（同一单元「${unit || '（空）'}」连续重复 ${Number(detection.repeats) || '?'} 次），已被熔断中止，没有继续计费。`,
+    '这一轮两条硬要求：',
+    '1. 禁止复述上一轮的任何句子或推演——先把它当已丢弃，直接从「现在该做什么」开始；',
+    '2. 思维链要短：有结论就写结论，需要推演只做一次，发现同一句话/同一个推理在绕圈就立刻停下来给结论或动手。',
+  ]
+  if (Number(maxRounds) > 1 && Number(round) >= Number(maxRounds)) {
+    lines.push('3. 上一段仍复述的话，直接交付你已有的结论并停下，不要再展开。')
+  }
+  return lines.join('\n')
+}
+
+/** 给状态面板/诊断用的一行结论。 */
+export function repeatGuardLine({ snapshot, kind = null } = {}) {
+  if (!snapshot) return ''
+  const tripped = kind ? snapshot.tripped ?? null : snapshot.tripped
+  if (!tripped) return `重复熔断：开（缓冲 ${snapshot.thinkChars || snapshot.textChars || 0} 字，未命中）`
+  return `重复熔断：命中 ${tripped.kind}（「${String(tripped.detection.unit ?? '').slice(0, 30)}」×${tripped.detection.repeats}）`
+}

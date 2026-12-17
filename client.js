@@ -733,6 +733,12 @@ window.__ModuleLoader__.load({
       'settings.guardMaxExecGlobal': '跨工作区并发总上限',
       'settings.guardMaxDesktop': '每工作区并发桌面操作',
       'settings.guardHint2': '判定以可用内存为准：只有内存低于阈值才判"忙"，负载与 IO 只在内存也吃紧时加重（磁盘慢是常态，不该误拦）。并发按工作区各分一份配额，另有跨工作区总上限兜底——一个工作区的长命令不会再让其它工作区干等。',
+      'settings.groupRepeat': '重复熔断（防模型自己转圈）',
+      'settings.repeat': '开启重复输出 / 重复思考熔断',
+      'settings.repeatHint': '模型在一次生成内部把同一段话复读时，在流式阶段就掐断这一轮，并排一条「不复述、直接给结论」的恢复轮次；这一轮不蒸馏、不叠普通续推。思考通道的阈值比输出宽，避免误杀正常的反复引用。',
+      'settings.repeatNow': '当前状态',
+      'settings.repeatOutput': '输出连续重复几次算复读',
+      'settings.repeatThinking': '思考连续重复几次算复读',
       'settings.costTitle': '峰谷省流（本地计量，不联网）',
       'settings.costNow': '当前档位',
       'settings.costPeak': '高峰 ×2',
@@ -1052,6 +1058,12 @@ window.__ModuleLoader__.load({
       'settings.guardMaxExecGlobal': 'Global concurrent command cap',
       'settings.guardMaxDesktop': 'Concurrent desktop actions per workspace',
       'settings.guardHint2': 'Free memory drives the verdict: only low memory counts as busy, and load/IO merely add weight when memory is also tight (slow disks are normal and should not throttle). Concurrency is per workspace with a global cap, so one workspace long command no longer starves the others.',
+      'settings.groupRepeat': 'Repetition breaker (anti self-spinning)',
+      'settings.repeat': 'Enable the output / thinking repetition breaker',
+      'settings.repeatHint': 'When the model repeats the same text inside one generation, abort that turn during streaming and queue one recovery turn that forbids restating and asks for a conclusion; the aborted turn is not distilled and gets no extra continuation. The thinking threshold is wider than the output one so legitimate re-quoting is not killed.',
+      'settings.repeatNow': 'Current state',
+      'settings.repeatOutput': 'Consecutive output repeats counted as spinning',
+      'settings.repeatThinking': 'Consecutive thinking repeats counted as spinning',
       'settings.costTitle': 'Peak/valley savings (local metering, offline)',
       'settings.costNow': 'Current tier',
       'settings.costPeak': 'Peak ×2',
@@ -3658,6 +3670,19 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ systemGuardMaxDesktop: Math.floor(parsed) })
                   }, { width: 80 }), t('settings.guardHint2')),
+                  foldMark(t('settings.groupRepeat'), null, false),
+                  row(t('settings.repeat'), toggle(config.repeatGuard !== false, function (value) {
+                    saveConfig({ repeatGuard: value })
+                  }), t('settings.repeatHint')),
+                  row(t('settings.repeatNow'), h('span', { style: { fontSize: 11, color: C.sub } }, (data && data.repeat && data.repeat.line) || '—')),
+                  row(t('settings.repeatOutput'), input(String(config.repeatOutputMinRepeats ?? 4), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 2) saveConfig({ repeatOutputMinRepeats: Math.floor(parsed) })
+                  }, { width: 80 })),
+                  row(t('settings.repeatThinking'), input(String(config.repeatThinkingMinRepeats ?? 5), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 2) saveConfig({ repeatThinkingMinRepeats: Math.floor(parsed) })
+                  }, { width: 80 })),
                   foldMark(t('settings.groupRules'), null, false),
                   row(t('settings.rulesTokens'), input(String(config.rulesTokens || 900), function (value) {
                     var parsed = Number(value)

@@ -26,12 +26,22 @@ after(cleanupAll)
  * child, and the child records what the plugin registers on it.
  */
 function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 }, platformCompaction = true, llm, rejectTools = [], web } = {}) {
-  const recorded = { listeners: {}, agentListeners: {}, tools: [], definitions: [], guards: [], commands: [], routes: [], sections: [], effects: 0, compaction: [] }
+  const recorded = { listeners: {}, agentListeners: {}, tools: [], definitions: [], guards: [], commands: [], routes: [], sections: [], effects: 0, compaction: [], cancels: [], restrictions: [] }
   const agent = {
     session,
+    // 宿主真实的 Agent 有 cancel(cause, options)；熔断就靠它中止这一轮生成。
+    cancel(cause, options) {
+      recorded.cancels.push({ cause, options })
+    },
     ctx: {
       inject: () => () => {},
-      effect: () => () => {},
+      effect: (fn) => typeof fn === "function" ? fn() : fn,
+      tools: {
+        restrict: (filter) => {
+          recorded.restrictions.push(filter)
+          return () => {}
+        },
+      },
       on: (event, handler) => {
         recorded.agentListeners[event] = handler
         return () => {}
@@ -382,6 +392,15 @@ describe('wire()', () => {
     assert.equal(guardDecision('write_file', { name: 'x', tools: [] }), undefined, '空白名单 = 不限制')
   })
 
+  test('注入层 restrict：agent/created 时把 pdsh 已替代的 DSH 工具从 schema 摘掉', () => {
+    const { recorded, agent, ctx } = fakeHost()
+    wire(ctx, {})
+    recorded.listeners['agent/created']({ agent })
+    assert.equal(recorded.restrictions.length, 1, '挂了一次 agent 作用域 restrict')
+    assert.deepEqual(recorded.restrictions[0].deny, ['web_search', 'web_fetch'], 'deny pdsh 已替代的工具')
+    assert.equal(recorded.restrictions[0].allow, undefined, '用 deny 而非 allow：新工具默认不误伤')
+  })
+
   test('memory is written in the user language (Chinese), and the prompts say so', async () => {
     const { recorded } = await wiredProject()
     const done = recorded.definitions.find((definition) => definition.name === 'pdsh_task_done')
@@ -698,6 +717,70 @@ describe('wire()', () => {
     // give the fire-and-forget handler a chance to (incorrectly) run
     await new Promise((resolve) => setTimeout(resolve, 400))
     assert.deepEqual(await listFiles(journalDir(root)), [])
+  })
+})
+
+describe('重复熔断：模型在一次生成内部复读时把它掐断', () => {
+  /** 造一个流式增量帧。 */
+  const delta = (text) => ({ type: 'chunk', chunk: { type: 'text-delta', text } })
+
+  test('复读到阈值就中止这一轮生成（agent.cancel 带 hook 原因）', async () => {
+    const { session, recorded } = await wiredProject({ name: 'wiring-repeat-cancel' })
+    const listener = recorded.listeners['agent/assistant-stream']
+    assert.equal(typeof listener, 'function', 'assistant-stream 监听挂在插件 ROOT ctx 上')
+    listener({ agent: { session, cancel: (cause, options) => recorded.cancels.push({ cause, options }) }, frame: { type: 'start' } })
+    // 「结论。结论。结论。结论。」= 同一单元连续 4 次 → 命中输出复读。
+    listener({ agent: { session, cancel: (cause, options) => recorded.cancels.push({ cause, options }) }, frame: delta('结论。结论。结论。结论。') })
+    assert.equal(recorded.cancels.length, 1, '复读被掐断了一次')
+    assert.equal(recorded.cancels[0].cause.kind, 'hook')
+    assert.match(recorded.cancels[0].cause.reason, /^powerdsh:repeat-output$/)
+  })
+
+  test('正常输出不触发熔断', async () => {
+    const { session, recorded } = await wiredProject({ name: 'wiring-repeat-calm' })
+    const listener = recorded.listeners['agent/assistant-stream']
+    const agent = { session, cancel: (cause, options) => recorded.cancels.push({ cause, options }) }
+    listener({ agent, frame: { type: 'start' } })
+    listener({ agent, frame: delta('先说结论：配置项有三个。') })
+    listener({ agent, frame: delta('下面是各自的含义与默认值。') })
+    listener({ agent, frame: delta('需要的话我再逐项展开。') })
+    assert.deepEqual(recorded.cancels, [], '正常文本不熔断')
+  })
+
+  test('熔断的这一轮：排恢复指令、不蒸馏、不叠一条普通续推', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-repeat-recovery' })
+    await authorizeProject(root)
+    const session = makeFakeSession(
+      [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '讲讲这个模块' }] } },
+        { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '结论。结论。结论。结论。' }] } } },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'powerdsh:repeat-output' } } } },
+      ],
+      { id: 'ses-repeat-recovery' },
+    )
+    const { ctx, recorded } = fakeHost({ root, session })
+    wire(ctx, {})
+    // 真实顺序：流式复读先被检测到 → cancel → turn/end 带着 hook 原因收尾。
+    const stream = recorded.listeners['agent/assistant-stream']
+    const liveAgent = { session, cancel: (cause, options) => recorded.cancels.push({ cause, options }) }
+    stream({ agent: liveAgent, frame: { type: 'start' } })
+    stream({ agent: liveAgent, frame: delta('结论。结论。结论。结论。') })
+    assert.equal(recorded.cancels.length, 1, '复读先被熔断')
+    recorded.listeners['session/event'](session, {
+      type: 'turn/end',
+      seq: 4,
+      data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'powerdsh:repeat-output' } } },
+    })
+    const queued = await settle(async () => {
+      const entry = (await readContinueQueue())[session.id]
+      return entry?.text ? entry : false
+    })
+    assert.match(queued.text, /重复熔断/, '排了一条恢复指令')
+    assert.match(queued.text, /禁止复述/, '恢复指令要求不复述')
+    // 这一轮被熔断掐断，不是「事没办完」：不该再叠一条反思续推。
+    assert.equal(queued.text.includes('反思续推'), false, '没有叠反思续推')
   })
 })
 

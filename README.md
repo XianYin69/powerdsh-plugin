@@ -58,7 +58,7 @@
 
 ### 工具（面向智能体）
 
-> **联网统一走 pdsh**：DSH 自带的 `web_search` / `web_fetch` 走 DeepSeek base URL 的 `/v1/tools/search`，欠费时整个请求 402。PowerDSH 的 `pdsh` 预设不挂载这两个工具，并在全局 guard 里硬禁；外部搜索/求解用 `pdsh_search`（`mode=search` 搜网页、`mode=solve` 求解）、抓页面用 `pdsh_fetch`、浏览器操作用 `pdsh_run {browser:{...}}`（无独立 `pdsh_browser` 工具）。
+> **联网统一走 pdsh**：DSH 自带的 `web_search` / `web_fetch` 走 DeepSeek base URL 的 `/v1/tools/search`，欠费时整个请求 402。PowerDSH 在 `agent/created` 里对每个 agent 做 `tools.restrict({deny:[...]})`，把 pdsh 已替代的工具**从工具注入面直接摘掉**（schema 不进 systemPrompt，不是调用时才拒）；执行层 guard 是第二道闸。外部搜索/求解用 `pdsh_search`（`mode=search` 搜网页、`mode=solve` 求解）、抓页面用 `pdsh_fetch`、浏览器操作用 `pdsh_run {browser:{...}}`（无独立 `pdsh_browser` 工具）。清单见 `PDSH_REPLACED_HOST_TOOLS`，只列完全等价替代者；无等价物的内置工具（todo/subagent/ask_user/skill 等）仍照常注入。
 
 | 工具 | 作用 |
 |---|---|
@@ -229,6 +229,24 @@ note: 重启后复查
 | `systemGuardMaxExecGlobal` / `systemGuardMaxDesktopGlobal` | `6` / `3` | 跨工作区的总并发封顶：总上限随活跃工作区数增长，但不超过这里，工作区再多也不会把机器叠爆 |
 | `systemGuardWaitMs` | `20000` | 拿不到并发槽时先轮询等这么久再拒（立刻拒会打断正在推进的任务） |
 | `systemGuardDeferRetryMs` / `systemGuardDeferMaxWaitMs` | `30000` / `600000` | 系统忙时自动续推改为**推迟重试**的间隔与总预算——忙只是晚一会儿，不是不做了 |
+| `repeatGuard` | `true` | **重复输出 / 重复思考熔断**：模型在一次生成内部复读同一段文字时，在流式阶段就掐断这一轮（`agent.cancel` 带 hook 原因），并排一条「不复述、直接给结论」的恢复轮次；这一轮不蒸馏、不叠普通续推 |
+| `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` | `4` / `1` / `120` | 输出复读判据：同一单元至少连续重复几次、单元最短多少字符、周期上限多少字符（超出就不是复读，是正常长文） |
+| `repeatThinkingMinRepeats` / `repeatThinkingMinUnit` / `repeatThinkingPeriodMax` | `5` / `6` / `240` | 思考复读判据（阈值比输出宽：思维链里反复引用同一结论是合理的，不能误杀） |
+| `repeatWindowChars` | `4096` | 两个通道各自留多长的尾部做判据（字符）；只留尾部是为了不误伤正文中间的合理重复 |
+| `repeatThinkingMaxChars` | `0`（关） | 单次尝试的思考字符上限，超限直接熔断；默认关（长而有意义的推理不该被长度误杀） |
+
+### 重复输出 / 重复思考熔断：让模型别在自己身上转圈
+
+「模型卡在原地」有两种形态，工具护栏只管得了第一种：
+
+- **反复做同一件事**（同一条命令重发几十次、同一文件反复读）→ `pdsh_run` 的跳出护栏按命令指纹拦。
+- **在一次生成内部复读**（答着答着开始把同一段话重复 N 遍；或思维链绕进同一段推演出不来）→ 工具还没被调用，**任何工具层护栏都拦不住**。
+
+第二种只能用流式判据：盯 `agent/assistant-stream` 的增量，判定**尾部是同一个单元连续重复**（输出 4 次 / 思考 5 次，且思考的单元门槛更高），就 `agent.cancel({kind:'hook'})` 中止这一轮生成——不删持久日志，只是不再为复读的垃圾继续计费。
+
+熔断之后不是沉默，而是**排一条恢复指令**：禁止复述上一轮的任何句子，先把已想清楚的部分作为结论输出，思维链要短、绕圈就立刻停笔。同一条会话最多恢复 3 次，用完就停（不让熔断本身变成新的循环）。
+
+长思考的思维链崩溃（模型在没有可用工具时开始编造工具名、陷入符号复读）另有一层防护：注入的「思维链防塌」段要求**工具不可用就直说缺什么、不要猜名字硬编调用**，并给思维链一个硬性长度上限——写到上限必须收敛成结论输出。
 
 ### 防止 DSH 把系统拖到假死/卡顿
 

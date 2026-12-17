@@ -232,6 +232,19 @@ export const DEFAULT_CONFIG = {
   execRepeatMax: 3,
   execRepeatWindowMs: 120000,
   execFailStreakMax: 5,
+  // ---- 重复输出 / 重复思考熔断（一次生成内部的复读，在流式阶段就掐断）----
+  // 输出判据：单元最短长度、最少连续重复次数、周期上限（字符）。
+  repeatGuard: true,
+  repeatOutputMinUnit: 1,
+  repeatOutputMinRepeats: 4,
+  repeatOutputPeriodMax: 120,
+  // 思考判据：阈值更宽，避免把合理的反复引用误判成复读。
+  repeatThinkingMinUnit: 6,
+  repeatThinkingMinRepeats: 5,
+  repeatThinkingPeriodMax: 240,
+  // 两个通道各自留多长的尾部做判据；思考字符上限默认 0（不按长度熔断）。
+  repeatWindowChars: 4096,
+  repeatThinkingMaxChars: 0,
   // pdsh_run 的默认解释器覆盖（exec.js 的 configureExec 入口）；空串 = 按平台选
   // （win32 → pwsh，其余 → bash）。surface 暂不接线，先留配置入口。
   execDefaultShell: '',

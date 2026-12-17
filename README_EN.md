@@ -251,6 +251,24 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `peakCostMode` / `peakWeekendValley` | `false` / `true` | Optional peak/off-peak cost accounting. |
 | `systemGuard` | `true` | System load guard (fail-open when metrics are unavailable). |
 | `junkContentFilter` | `false` | Identify (never execute or block) junk/prompt-injection content. |
+| `repeatGuard` | `true` | **Repetition circuit-breaker**: abort a generation that repeats the same text (output ×4 / thinking ×5), then queue one recovery turn that forbids restating and asks for a conclusion. The aborted turn is not distilled and gets no extra continuation. |
+| `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` | `4` / `1` / `120` | Output repetition rule: minimum consecutive repeats, minimum unit length, maximum period. |
+| `repeatThinkingMinRepeats` / `repeatThinkingMinUnit` / `repeatThinkingPeriodMax` | `5` / `6` / `240` | Thinking repetition rule (wider than output: re-quoting one conclusion is legitimate). |
+| `repeatWindowChars` | `4096` | Tail length kept per channel for the check (characters). |
+| `repeatThinkingMaxChars` | `0` (off) | Cap on reasoning characters per attempt; over it the attempt is aborted. Off by default. |
+
+## Repetition circuit-breaker
+
+A model can get stuck in two ways, and tool-level guardrails only cover the first:
+
+- **Repeating the same action** (re-sending one command, re-reading one file) → the `pdsh_run` loop guard blocks it by command fingerprint.
+- **Repeating itself inside one generation** (answering the same sentence over and over, or reasoning in circles) → no tool has been called yet, so no tool guard can stop it.
+
+The second needs a streaming rule: watch `agent/assistant-stream` deltas, and when the **tail is the same unit repeated consecutively**, abort the turn with `agent.cancel({kind:'hook'})`. The durable log stays intact; only the runaway generation stops.
+
+After the abort the plugin does not go silent — it queues one recovery directive: do not restate anything from the aborted turn, output the conclusion you already reached, and keep the reasoning short. A session gets at most 3 recoveries, so the breaker cannot become a loop of its own.
+
+A second layer covers reasoning-chain collapse (a model with no usable tool starts inventing tool names and repeating symbols): the injected "anti-collapse" rules require saying "I cannot call that, X is missing" instead of guessing a tool name, and put a hard cap on how long the reasoning may run before it must converge into a conclusion.
 
 ## Self-testing
 

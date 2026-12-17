@@ -754,6 +754,21 @@ window.__ModuleLoader__.load({
       'settings.groupProject': '项目与任务',
       'settings.groupMemory': '记忆与注入',
       'settings.groupRules': '规则、工作流与全局记忆',
+      'settings.groupSearch': '网络搜索（pdsh_search）',
+      'settings.searchEnabled': '启用外部搜索',
+      'settings.searchEnabledHint': '关掉后 pdsh_search 直接拒绝；这是全局开关。',
+      'settings.searchWebEngine': '网页搜索引擎',
+      'settings.searchWebEngineHint': 'auto=免 key 的 360+Bing 兜底；brave=强制走 Brave API，需先填 Brave key。',
+      'settings.searchAcademicProvider': '学术库',
+      'settings.searchAcademicProviderHint': 'crossref 默认免 key；openalex 2026 起按美元计费；arxiv 免 key；semanticscholar 无 key 会限流。',
+      'settings.searchGithubType': 'GitHub 默认类型',
+      'settings.searchLimit': '默认返回条数',
+      'settings.searchTimeoutMs': '请求超时 (ms)',
+      'settings.searchGithubKey': 'GitHub Token',
+      'settings.searchBraveKey': 'Brave Search key',
+      'settings.searchSemanticScholarKey': 'Semantic Scholar key',
+      'settings.searchOpenAlexKey': 'OpenAlex key',
+      'settings.searchKeyHint': 'key 存在 ~/.dsh/powerdsh/search.json（不进 git、不进备份）。留空并点保存即清除；环境变量优先级更高。掩码显示，绝不回显明文。',
       'settings.groupCoding': '编程与桌面',
       'settings.groupPrompt': '自定义提示词（Kilo Code 风格）',
       'settings.groupModel': '模型参数与思考',
@@ -1058,6 +1073,21 @@ window.__ModuleLoader__.load({
       'settings.groupProject': 'Project and tasks',
       'settings.groupMemory': 'Memory and injection',
       'settings.groupRules': 'Rules, workflows and global memory',
+      'settings.groupSearch': 'Web search (pdsh_search)',
+      'settings.searchEnabled': 'Enable external search',
+      'settings.searchEnabledHint': 'Off makes pdsh_search refuse immediately; global switch.',
+      'settings.searchWebEngine': 'Web search engine',
+      'settings.searchWebEngineHint': 'auto = keyless 360+Bing fallback; brave = forced Brave API, needs a Brave key first.',
+      'settings.searchAcademicProvider': 'Academic provider',
+      'settings.searchAcademicProviderHint': 'crossref keyless by default; openalex bills in USD since 2026; arxiv keyless; semanticscholar throttles without a key.',
+      'settings.searchGithubType': 'GitHub default type',
+      'settings.searchLimit': 'Default result limit',
+      'settings.searchTimeoutMs': 'Request timeout (ms)',
+      'settings.searchGithubKey': 'GitHub Token',
+      'settings.searchBraveKey': 'Brave Search key',
+      'settings.searchSemanticScholarKey': 'Semantic Scholar key',
+      'settings.searchOpenAlexKey': 'OpenAlex key',
+      'settings.searchKeyHint': 'Keys live in ~/.dsh/powerdsh/search.json (not in git, not in backups). Leave blank and save to clear; env vars take priority. Masked display only, never echoes plaintext.',
       'settings.groupCoding': 'Coding and desktop',
       'settings.groupPrompt': 'Custom instructions (Kilo Code style)',
       'settings.groupModel': 'Model parameters and thinking',
@@ -1533,6 +1563,24 @@ window.__ModuleLoader__.load({
           outline: 'none',
         },
       })
+    }
+
+    function select(value, options, onChange, width) {
+      return h(
+        'select',
+        {
+          value: value,
+          onChange: function (event) { onChange(event.target.value) },
+          style: {
+            height: 28, padding: '0 8px', borderRadius: 7, border: '1px solid ' + C.line,
+            background: C.bg, color: C.text, fontSize: 12, width: width || 140,
+            boxSizing: 'border-box', outline: 'none', cursor: 'pointer',
+          },
+        },
+        options.map(function (opt) {
+          return h('option', { key: opt.value, value: opt.value }, opt.label)
+        }),
+      )
     }
 
     function textarea(value, onChange, options) {
@@ -3177,6 +3225,17 @@ window.__ModuleLoader__.load({
           var updateInfoState = React.useState(null)
           var updateInfo = updateInfoState[0]
           var setUpdateInfo = updateInfoState[1]
+          // pdsh_search 的 key 输入草稿：掩码回显来自 data.search.keys，明文只在本地草稿里。
+          var searchKeyDraftState = React.useState({})
+          var searchKeyDraft = searchKeyDraftState[0]
+          var setSearchKeyDraft = searchKeyDraftState[1]
+          function setSearchKey(name, value) {
+            setSearchKeyDraft(function (prev) {
+              var next = Object.assign({}, prev)
+              next[name] = value
+              return next
+            })
+          }
 
           var load = React.useCallback(function () {
             apiGet('state').then(function (payload) {
@@ -3286,6 +3345,38 @@ window.__ModuleLoader__.load({
             if (!raw) return fallback || '?'
             if (/unknown action/i.test(String(raw))) return t('settings.restartNeeded')
             return String(raw)
+          }
+
+          // 搜索 key 走独立全局文件（~/.dsh/powerdsh/search.json），不带 root、不进 git。
+          function saveSearchKey(name) {
+            var patch = {}
+            patch[name] = searchKeyDraft[name] === undefined ? '' : searchKeyDraft[name]
+            apiPost('search.config.save', patch)
+              .then(function (result) {
+                if (result && result.ok === true) {
+                  setNotice('')
+                  setSearchKey(name, '')
+                  load()
+                  return
+                }
+                setNotice(t('settings.saveFailed') + ': ' + failureText(result))
+              })
+              .catch(function (error) {
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
+          }
+
+          function searchKeyRow(label, name) {
+            var masked = (data && data.search && data.search.keys && data.search.keys[name]) || ''
+            var fromEnv = Boolean(data && data.search && data.search.envSet && data.search.envSet[name])
+            var control = h(
+              'div',
+              { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+              input(searchKeyDraft[name] || masked || '', function (value) { setSearchKey(name, value) }, { width: 180 }),
+              button(t('settings.customPromptSave'), function () { saveSearchKey(name) }),
+              fromEnv ? h('span', { style: { fontSize: 10, color: C.sub } }, 'env') : null,
+            )
+            return row(label, control)
           }
 
           // 重试配置是全局的（~/.dsh/powerdsh/retry.json），不走 config.save。
@@ -3593,6 +3684,43 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ computerBudget: Math.floor(parsed) })
                   }, { width: 80 }), t('settings.computerBudgetHint')),
+                  foldMark(t('settings.groupSearch'), null, false),
+                  row(t('settings.searchEnabled'), toggle(config.searchEnabled !== false, function (value) {
+                    saveConfig({ searchEnabled: value })
+                  }), t('settings.searchEnabledHint')),
+                  row(t('settings.searchWebEngine'), select(config.searchWebEngine || 'auto', [
+                    { value: 'auto', label: 'auto（免 key）' },
+                    { value: 'brave', label: 'brave（需 key）' },
+                  ], function (value) { saveConfig({ searchWebEngine: value }) }, 130), t('settings.searchWebEngineHint')),
+                  row(t('settings.searchAcademicProvider'), select(config.searchAcademicProvider || 'crossref', [
+                    { value: 'crossref', label: 'crossref' },
+                    { value: 'openalex', label: 'openalex' },
+                    { value: 'arxiv', label: 'arxiv' },
+                    { value: 'semanticscholar', label: 'semanticscholar' },
+                  ], function (value) { saveConfig({ searchAcademicProvider: value }) }, 140), t('settings.searchAcademicProviderHint')),
+                  row(t('settings.searchGithubType'), select(config.searchGithubType || 'repos', [
+                    { value: 'repos', label: 'repos' },
+                    { value: 'issues', label: 'issues' },
+                    { value: 'code', label: 'code（需 token）' },
+                    { value: 'users', label: 'users' },
+                  ], function (value) { saveConfig({ searchGithubType: value }) }, 120)),
+                  row(t('settings.searchLimit'), input(String(config.searchLimit || 10), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 100) saveConfig({ searchLimit: Math.floor(parsed) })
+                  }, { width: 70 })),
+                  row(t('settings.searchTimeoutMs'), input(String(config.searchTimeoutMs || 20000), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ searchTimeoutMs: Math.floor(parsed) })
+                  }, { width: 90 })),
+                  searchKeyRow(t('settings.searchGithubKey'), 'githubToken'),
+                  searchKeyRow(t('settings.searchBraveKey'), 'braveSearchKey'),
+                  searchKeyRow(t('settings.searchSemanticScholarKey'), 'semanticScholarKey'),
+                  searchKeyRow(t('settings.searchOpenAlexKey'), 'openAlexKey'),
+                  h(
+                    'div',
+                    { style: { fontSize: 11, color: C.sub, margin: '6px 0 2px' } },
+                    t('settings.searchKeyHint'),
+                  ),
                   foldMark(t('settings.groupPrompt'), null, false),
                   textarea(promptText, function (value) { setPromptText(value) }, { rows: 5, placeholder: t('settings.customPromptHint') }),
                   h(

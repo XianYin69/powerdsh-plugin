@@ -71,6 +71,7 @@ import {
 import { hmrStatus, setHmr } from './hotreload.js'
 import { runGitAction } from './git-tools.js'
 import { runSearch } from './search-tools.js'
+import { loadSearchKeys, maskKey, saveSearchKeys, SEARCH_KEY_NAMES } from './search-config.js'
 import { createReadCache } from './dedup.js'
 import { SKILL_TARGETS, convertSkill, isValidSkillName, listSkills, readSkill, skillsRoot, smsSkeleton, writeSkill } from './skills.js'
 import { callEntity, createEntity, readEntities, routeEntities, smsHomeOf } from './sms.js'
@@ -333,8 +334,8 @@ const CODING_POLICY = [
   '## 编程省 token（默认开）',
   '- 改代码前先 `pdsh_code_map`（默认 delta：只列上次以来变化的文件）或 grep 定位，不要先整文件读。',
   '- 看具体实现用 `pdsh_code_slice {file, symbol}`（返回该符号 + 文件符号表 + 总行数）；只在新建文件或确实要通读大文件时才整读。',
-  '- 改代码用 `pdsh_edit {file_path, old_string, new_string}` 做最小 patch（自建、唯一命中校验、原子写）；不重写整个文件，不复制大段未改内容回上下文。',
-  '- 读文件用 `pdsh_read {file_path, offset, limit}`（行号+\\t 格式，路径限项目根内，二进制/超大文件拒绝）；pdsh_edit 只写不读，两者配套。',
+  '- 改代码用 `pdsh_file {action:\"edit\", file_path, old_string, new_string}` 做最小 patch（自建、唯一命中校验、原子写）；不重写整个文件，不复制大段未改内容回上下文。',
+  '- 读文件用 `pdsh_file {action:\"read\", file_path, offset, limit}`（行号+\\t 格式，路径限项目根内，二进制/超大文件拒绝）；pdsh_file 读写一体，edit 只写不读，两者配套。',
   '- 运行命令与测试只看失败摘要：命令后面接 2>&1 | tail -30，别把整份日志灌进来。',
   '- 同一个文件同一处不要重复读；文件没变就复用已有信息（`pdsh_code_map` 会把未变文件标成 unchanged）。',
   '- 改完只报：改了哪些文件、为什么、验证命令与结果；不要复述 diff 全文。',
@@ -653,6 +654,31 @@ export function createHandler(ctx, hooks) {
           // fresh 说的是"这条指令还在正常投递窗口里"；接回来的陈旧指令即使刚把投递
           // 时钟拨回来，也仍然要人点头，所以按最初那次判定算，不按拨过的算。
           const liveFresh = Boolean(live) && queueVerdict === 'fresh'
+          // pdsh_search 配置投影：非敏感项直接给（config.save 白名单），
+          // key 只给掩码 + 是否由环境变量提供，明文绝不进 Web/日志。
+          const searchCfg = status?.config ?? {}
+          const searchSaved = await loadSearchKeys().catch(() => ({}))
+          const searchKeysMasked = {}
+          for (const name of SEARCH_KEY_NAMES) searchKeysMasked[name] = maskKey(searchSaved[name])
+          const searchEnvSet = {
+            githubToken: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN),
+            braveSearchKey: Boolean(process.env.BRAVE_SEARCH_API_KEY),
+            semanticScholarKey: Boolean(process.env.SEMANTIC_SCHOLAR_API_KEY),
+            openAlexKey: Boolean(process.env.OPENALEX_KEY),
+          }
+          const searchProjection = {
+            config: {
+              searchEnabled: searchCfg.searchEnabled !== false,
+              searchWebEngine: String(searchCfg.searchWebEngine ?? '').trim() || 'auto',
+              searchAcademicProvider: String(searchCfg.searchAcademicProvider ?? '').trim() || 'crossref',
+              searchGithubType: String(searchCfg.searchGithubType ?? '').trim() || 'repos',
+              searchTimeoutMs: Number(searchCfg.searchTimeoutMs) || 20000,
+              searchLimit: Number(searchCfg.searchLimit) || 10,
+            },
+            keys: searchKeysMasked,
+            envSet: searchEnvSet,
+            keysSource: SEARCH_KEY_NAMES.some((n) => searchSaved[n]) ? 'global' : (Object.values(searchEnvSet).some(Boolean) ? 'env' : 'none'),
+          }
           return send(res, 200, {
             ok: true,
             projects,
@@ -712,6 +738,7 @@ export function createHandler(ctx, hooks) {
             learning: root ? learningCache.get(keyOf(root)) ?? null : null,
             // 求解面：几次研究、命中缓存几次、抓了多少来源、落盘几份。
             research: { ...researchDebug, dir: RESEARCH_DIR },
+            search: searchProjection,
         retry: { ...retryController.snapshot(), config: await readRetryConfig() },
             computer: root ? await computerProjection(root, status?.config ?? {}) : null,
             prompt: root ? await promptProjection(root, status?.config ?? {}) : null,
@@ -1204,6 +1231,26 @@ export function createHandler(ctx, hooks) {
           const taskId = state.activeTask?.id ?? 'ad-hoc'
           const file = await appendJournal(root, taskId, String(pick('text') ?? ''))
           return send(res, 200, { ok: true, file: path.relative(root, file) })
+        }
+        case 'search.config.get': {
+          // 只回掩码 + 是否设置，绝不把明文 key 送进 Web 客户端/日志。
+          const saved = await loadSearchKeys()
+          const keys = {}
+          for (const name of SEARCH_KEY_NAMES) keys[name] = maskKey(saved[name])
+          const envSet = {
+            githubToken: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN),
+            braveSearchKey: Boolean(process.env.BRAVE_SEARCH_API_KEY),
+            semanticScholarKey: Boolean(process.env.SEMANTIC_SCHOLAR_API_KEY),
+            openAlexKey: Boolean(process.env.OPENALEX_KEY),
+          }
+          return send(res, 200, { ok: true, keys, envSet, source: SEARCH_KEY_NAMES.some((n) => saved[n]) ? 'global' : (Object.values(envSet).some(Boolean) ? 'env' : 'none') })
+        }
+        case 'search.config.save': {
+          // key 走独立全局文件，不带 root、不进项目 git、不进备份。
+          const patch = {}
+          for (const name of SEARCH_KEY_NAMES) if (name in body) patch[name] = body[name]
+          const result = await saveSearchKeys(patch)
+          return send(res, 200, result)
         }
         default:
           return send(res, 404, { ok: false, error: `unknown action ${action}` })
@@ -2183,7 +2230,10 @@ export function createTools(ctx) {
       output,
       execute: async (args, exec) => {
         const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
-        const config = root ? await loadConfig(root).catch(() => ({})) : {}
+        const projectConfig = root ? await loadConfig(root).catch(() => ({})) : {}
+        // 全局 key 文件兜底：优先级 config > env > 全局文件（见 search-tools.apiKey）。
+        const savedKeys = await loadSearchKeys().catch(() => ({}))
+        const config = { ...projectConfig, _fallbackKeys: savedKeys }
         const result = await runSearch(args, { config })
         return JSON.stringify(result, null, 2)
       },

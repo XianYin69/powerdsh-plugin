@@ -8,6 +8,7 @@
 - **`pdsh_file`（新，合并 `pdsh_read` + `pdsh_edit`）**：`action=read` 读 UTF-8 行段、`action=edit` 唯一命中的字面量替换，路径限项目根内。工具数不变（两旧工具→一新工具）。
 - **`pdsh_search`（新，外部搜索）**：`scope=github`（repos/issues/users 免 key，code 需 `GITHUB_TOKEN`/`config.githubToken`；限流 10/30 次每分钟）、`web`（高级语法 `site:`/`filetype:`/`"短语"`/`-排除` 原样透传；默认 360+Bing 免 key 兜底，配 `braveSearchKey` 走 Brave API）、`academic`（`crossref` 默认免 key、`openalex`（2026 起按美元计费，需 key 提额）、`arxiv`（免 key，Atom→JSON）、`semanticscholar`（无 key 会 429））。key 只从 config/环境变量读、不硬编码；外部结果标注不可信、只抽精简字段。`host/search-tools.js` 注入 fetch，全单测不真联网。
 - 工具数保持 **37**；wiring/accept/README（中英）/wiring 名册同步。全量 855 pass / 0 fail，accept 119/119。
+- **pdsh_search 配置与 key 落盘**：非敏感项（`searchEnabled/searchWebEngine/searchAcademicProvider/searchGithubType/searchTimeoutMs/searchLimit`）进项目 `DEFAULT_CONFIG`，走 `config.save` 白名单；4 个 API key 存独立全局文件 `~/.dsh/powerdsh/search.json`（不进 git/备份、不回显明文，掩码显示）。优先级：`config > 环境变量 > 全局 key 文件`。设置页「网络搜索」折叠块：select/toggle/input + 每个 key 的保存按钮，回显掩码，`state.search` 投影带 `config/keys/envSet/keysSource`。编码提示里的工具名同步为 `pdsh_file`（原 `pdsh_read`/`pdsh_edit` 已并入）。
 
 ## 未发布（task-005：computer use 大工程）
 

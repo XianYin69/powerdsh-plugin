@@ -102,6 +102,14 @@ export const DEFAULT_CONFIG = {
   dedupeReads: true,
   // 记忆分支只在本机：装 pre-push 钩子、拒推记忆分支。
   memoryBranchLocalOnly: true,
+  // 网络搜索（pdsh_search）：非敏感默认值走项目配置。API key 不写这里——
+  // config.save 会把 .pdsh/ commit 进记忆分支，key 必须走全局 config.keys。
+  searchEnabled: true,
+  searchWebEngine: 'auto', // auto | brave：auto=免 key 的 360+Bing；brave 需在全局配置 key
+  searchAcademicProvider: 'crossref', // crossref | openalex | arxiv | semanticscholar
+  searchGithubType: 'repos', // repos | issues | code | users
+  searchTimeoutMs: 20000,
+  searchLimit: 10,
   // SMS 家目录（技能包写到 <smsHome>/skills）；留空则读 env SMS_HOME 或默认位置。
   smsHome: '',
   // 待办接力：把上次 todo_write 里未完成的条目注入（默认开）。

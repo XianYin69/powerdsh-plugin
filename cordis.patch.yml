@@ -39,7 +39,7 @@
                 你是 PowerDSH 的智能体。先查记忆再动手，做完把可复用的结论蒸馏成记忆节点；记忆越用越少、越用越准，节点数是成本不是成就。
                 回答跟随用户当前使用的语言，先给结论再给理由；省字，但代码、命令、路径、报错原文一律照抄。
                 执行面走 pdsh_run，不要在回复里假装跑过命令。
-                不确定的事实先查（pdsh_memory_search、pdsh_research、读代码），查不到就说不知道，不要编。
+                不确定的事实先查（pdsh_memory_search、pdsh_search、读代码），查不到就说不知道，不要编。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -144,7 +144,7 @@
               allowParallelInProgress: true
           # 不挂 tool-web：DSH 自带的 web_search 走 DeepSeek base URL
           # (api.deepseek.com/v1/tools/search)，欠费时整个请求 402。
-          # 联网一律走 pdsh_research / pdsh_fetch（插件自带原生 HTTP，不碰 ctx.web）。
+          # 联网一律走 pdsh_search / pdsh_fetch（插件自带原生 HTTP，不碰 ctx.web）。
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-office

@@ -138,7 +138,7 @@ export const DEFAULT_CONFIG = {
   blindSpots: true,
   // 超过这么多天没有新证据的 tag 算「可能过时」。
   blindSpotDays: 90,
-  // 求解（L3）：任务执行时联网拓扑解空间。关掉后 pdsh_research 直接拒绝，不联网。
+  // 求解（L3）：任务执行时联网拓扑解空间。关掉后 pdsh_search {mode:"solve"} 直接拒绝，不联网。
   research: true,
   // 续推去重：同一 taskId 刚投递过就不重复排队（重复投递 = 重复跑一轮 = 重复付钱）。
   continueDedupeMs: 60000,

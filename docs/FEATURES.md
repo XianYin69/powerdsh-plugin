@@ -19,7 +19,7 @@
 | 写入时查重（同一件事改写旧节点，`writeDedupeThreshold`） | ✅ 已实现 `upsertNode` / `rewriteNode`，收尾时自动生效 |
 | L4 盲区（thin / gap / cold） | ✅ 已实现，进 `powerdsh:relay` 段 + `/state.learning` |
 | L2 顺应（冲突检测 + 两边撤出 + supersede/coexist 裁决） | ✅ 已实现 `host/accommodate.js` + `pdsh_memory_accommodate` |
-| L3 求解（任务内 research） | ✅ 已实现 `host/research.js` + `pdsh_research`（优先 `ctx.web`，裸 HTTP 兜底） |
+| L3 求解（任务内 research） | ✅ 已实现 `host/research.js` + `pdsh_search {mode:"solve"}`（原生 HTTP，不碰 `ctx.web`） |
 | Agent 预设 `pdsh`（`preset-pdsh`） | ✅ 已实现 `cordis.patch.yml`，结构由 `test/preset.test.mjs` 卡住 |
 
 ## 先划清边界
@@ -110,7 +110,7 @@
 
 不是收藏夹，是**当前任务的解空间**：不会做的时候，先去把别人怎么做摸清楚。
 
-- 工具：`pdsh_research {goal?, error?, queries?, depth?, save?}`
+- 工具：`pdsh_search {mode:"solve", goal?, error?, queries?, depth?, save?}`
 - 输入拼装：任务目标 + 最近报错原文 + 仓库特征（语言/依赖/最近改动的文件）+ 记忆里没命中的事实。
 - 查询：2–4 条，覆盖「症状 / 方案 / 反例」三类。
 - 检索通道：**优先宿主的 `ctx.web.search()`**（DeepSeek 搜索 provider，按整条查询检索）；
@@ -173,7 +173,7 @@ Bing 的 `?format=rss` 端点会把多词查询**悄悄降级成单个词**：�
   - 被 `superseded` 后没有替代的 tag（知识断层）；
   - 被 `stale` 标记的节点（漂移）。
 - 输出：一行「本项目没覆盖/不可靠的方面：并发控制（1 条）、Windows 打包（90 天无新证据）」。
-- 行为要求写进规则段：**动手前先看盲区；命中盲区就先 `pdsh_research` 或先问人，不要自信瞎猜。**
+- 行为要求写进规则段：**动手前先看盲区；命中盲区就先 `pdsh_search {mode:"solve"}` 或先问人，不要自信瞎猜。**
 
 ### 验收
 
@@ -208,8 +208,8 @@ Bing 的 `?format=rss` 端点会把多词查询**悄悄降级成单个词**：�
 - `pdsh_memory_merge` 保留为**快速路径**（同标题机械合并）；L1 是它的超集，同标题的情况先走 merge。
 - `pdsh_memory_verify` 的 `stale` 保留为**外部事实漂移**信号；L2 的 `superseded` 是**认知被推翻**信号，两者独立，权重都低于正常节点。
 - 注入目录的 `injectSlim`（同标题去重）保留；L1 落地后它命中率会下降，这是好事——说明在存储层就收敛了。
-- `pdsh_fetch` 与 `pdsh_research` 分工不同：前者是「把这个 URL 的正文拿回来」，后者是「这类问题别人怎么解决的」。
-  research 内部会用到 fetch 的那套摘录逻辑，但不复用它的缓存键（同一批查询 ≠ 同一个 URL）。
+- `pdsh_fetch` 与 `pdsh_search {mode:"solve"}` 分工不同：前者是「把这个 URL 的正文拿回来」，后者是「这类问题别人怎么解决的」。
+  solve 内部会用到 fetch 的那套摘录逻辑，但不复用它的缓存键（同一批查询 ≠ 同一个 URL）。
 
 ## 待拍板
 

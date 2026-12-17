@@ -52,10 +52,10 @@ describe('surface guards', () => {
   test('DSH 自带的 web_search/web_fetch 在任何模式下都被硬禁', () => {
     for (const tool of ['web_search', 'web_fetch']) {
       const denial = guardDecision(tool, null)
-      assert.ok(denial && /pdsh_research/.test(denial), `${tool} 应被拒并指向 pdsh_research`)
+      assert.ok(denial && /pdsh_search/.test(denial), `${tool} 应被拒并指向 pdsh_search`)
       assert.ok(guardDecision(tool, { name: 'x', tools: [tool] }), `即使白名单含 ${tool} 也应被拒`)
     }
-    assert.equal(guardDecision('pdsh_research', null), undefined)
+    assert.equal(guardDecision('pdsh_search', null), undefined)
   })
 
   test('cross-origin requests are refused', async () => {

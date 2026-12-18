@@ -5,7 +5,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 36 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，36 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
+这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 39 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，36 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -41,7 +41,7 @@
 
 | | 来自哪 | 切预设会变吗 |
 |---|---|---|
-| **36 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
+| **39 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
 | **fs / todo / subagent / skill / present 这些内置行** | 预设声明 | 会。预设决定挂哪些 |
 
 所以预设不是「解锁 pdsh」，而是**给 pdsh 配齐它需要的东西**：
@@ -58,11 +58,13 @@
 
 ### 工具（面向智能体）
 
-> **联网统一走 pdsh**：DSH 自带的 `web_search` / `web_fetch` 走 DeepSeek base URL 的 `/v1/tools/search`，欠费时整个请求 402。PowerDSH 在 `agent/created` 里对每个 agent 做 `tools.restrict({deny:[...]})`，把 pdsh 已替代的工具**从工具注入面直接摘掉**（schema 不进 systemPrompt，不是调用时才拒）；执行层 guard 是第二道闸。外部搜索/求解用 `pdsh_search`（`mode=search` 搜网页、`mode=solve` 求解）、抓页面用 `pdsh_fetch`、浏览器操作用 `pdsh_run {browser:{...}}`（无独立 `pdsh_browser` 工具）。清单见 `PDSH_REPLACED_HOST_TOOLS`，只列完全等价替代者；无等价物的内置工具（todo/subagent/ask_user/skill 等）仍照常注入。
+> **联网统一走 pdsh**：DSH 自带的 `web_search` / `web_fetch` 走 DeepSeek base URL 的 `/v1/tools/search`，欠费时整个请求 402。PowerDSH 在 `agent/created` 里对每个 agent 做 `tools.restrict({deny:[...]})`，把 pdsh 已替代的工具**从工具注入面直接摘掉**（schema 不进 systemPrompt，不是调用时才拒）；执行层 guard 是第二道闸。外部搜索/求解用 `pdsh_search`（`mode=search` 搜网页、`mode=solve` 求解）、抓页面用 `pdsh_fetch`、浏览器操作用 `pdsh_run {browser:{...}}`（无独立 `pdsh_browser` 工具）。清单见 `PDSH_REPLACED_HOST_TOOLS`：web_search/web_fetch → pdsh_search/pdsh_fetch、glob/grep → pdsh_find、read → pdsh_file(read)；无替代物的内置工具（todo/subagent/ask_user/skill/present/read_image/write 等）仍照常注入。
 
 | 工具 | 作用 |
 |---|---|
 | `pdsh_run {code?, shell?, cwd?, timeoutMs?, persist?, browser?}` | 直接执行代码，或与浏览器直通数据。返回纯文本（不是 JSON）。**跑代码**：默认解释器按平台选（Linux/macOS 是 bash，Windows 是 PowerShell），也能 `shell=node` / `shell=python` / `shell=sh`；首行 `exit <码> · <耗时> · <解释器>`。`persist` 默认开：本会话里 `cd` 到的目录与被改过的环境变量带到下一次调用（PowerShell/bash 用包装脚本回放，node/python 用 spawn 的 cwd/env；bash 的环境差值走 `declare -A` + base64，老 bash 自动降级为只回目录）。单流上限 200000 字符、默认超时 120 秒。**`browser`（对象）**：CDP 与 Chrome/Edge 双向直通（默认 `127.0.0.1:9222`）——`action=launch` 起独立工位实例（`--user-data-dir` 固定在 `<DSH_HOME>/powerdsh/browser-profile`，登录态持久，不碰正在用的浏览器）、`action=list` 列标签页、`action=eval` 在目标页执行 JS 并取回结果（读；表达式里写 DOM/变量即写回页面）、`action=activate` 把目标页置前（**抢占前台，须先请示用户并带 `browser.userApproved:true`**）；`target` 用 id 或 url/title 子串选页，省略即第一个 page。附着已开浏览器要求它自己带了调试端口——Chrome/Edge 136 起在默认用户目录上开不了（安全收紧），所以 136+ 的主路径是先 `launch` |
+| `pdsh_issue {action, title?, question?, options?, context?, id?, answer?, option?, status?, root?}` | 提问通道（替代 ask_user_question 的交互）：host 把问题与选项落 `.pdsh/issues/`，对话流渲染成可点选卡，用户回答经 `/pdsh/api` 回写。`action=ask` 提问（返回 id，应停下等用户在卡上回答）；`list` 列（可 `status=open\|answered\|closed`）；`get` 详情；`answer` 代写；`close` 关闭已答。可追溯、可被任务收尾蒸馏。 |
+| `pdsh_multimind {action, id?, topic?, agenda?, roles?, role?, text?, view?, limit?, summary?, scope?, distill?, decisions?, actions?, root?}` | 多角色会议托管：`open` 建会并给出每座位发言提示词（架构/风险走真子智能体、产品/开发/测试主线分饰）；`speak` 记一条发言；`close` 收敛成决议+行动项，**自动蒸馏成记忆并把行动项派成工单**；`status`/`list` 看进度。会议落 `.pdsh/meetings/`。 |
 | `pdsh_workflow {action, name?, root?}` | 工作流（Kilo Code 的 workflows）：`.pdsh/workflows/<name>.md`（全局版在 `~/.dsh/powerdsh/workflows/`）。`list` 列名字 + 一行说明 + 来源，`get` 取正文照着做；同名时项目覆盖全局 |
 | `pdsh_distill {title, summary, body?, tags?, root?}` | 项目级蒸馏：随时把一条事实写进当前项目的 `.pdsh` 记忆，**不需要先开任务、也不关闭任务**；同题改写旧节点而不是新建。蒸馏是收尾的正常步骤，不要反问「要不要蒸馏」 |
 | `pdsh_global_distill {title, text, summary?, tags?}` | 全局蒸馏：把不属于某个具体项目的经验（工具坑、环境约定、通用流程）写进 `~/.dsh/powerdsh/nodes`，跨项目可用；不碰任何仓库、不提交 git |
@@ -397,7 +399,7 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 ## 和 DSH 本体的融合
 
 - **系统提示**：`powerdsh:global-memory` / `powerdsh:memory` / `powerdsh:relay`（规则 + 工作流索引 + 工作台 + 待办）/ `pdsh:exec` 都是宿主 `systemPrompt` 的真实段，按 `order` 排序注入。
-- **工具面**：36 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
+- **工具面**：39 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
 - **面板**：设置页挂在 DSH 的 `settings.section`，看板挂在 `sidebar.right.pane.tab`；设置页 9 个可折叠分组。
 - **模型参数**：经 `agent/request` 瀑布真正下发到请求 config，不是在提示里假装。
 - **更新开关**：`pdsh_update_guard` 改的是桌面壳的 `resources/app-update.yml`（见上节）。

@@ -111,7 +111,7 @@ describe('client module boot', () => {
     })
     assert.equal(mod.name, 'powerdsh')
     // spread: the array is created in the vm realm, whose Array.prototype differs
-    assert.deepEqual([...mod.inject], ['slots', 'locale'])
+    assert.deepEqual([...mod.inject], ['slots', 'locale', 'theme'])
     assert.equal(typeof mod.apply, 'function')
 
     // no side effects while defining: nothing is registered before apply()
@@ -138,8 +138,8 @@ describe('client module boot', () => {
     assert.deepEqual(left.map((entry) => entry.order).sort(), [20, 21])
 
     const dock = byName('conversation.composer.dock')
-    assert.deepEqual(dock.map(key).sort(), ['powerdsh-continue', 'powerdsh-status'])
-    assert.deepEqual(dock.map((entry) => entry.order).sort(), [900, 901])
+    assert.deepEqual(dock.map(key).sort(), ['powerdsh-continue', 'powerdsh-status', 'powerdsh-theme'])
+    assert.deepEqual(dock.map((entry) => entry.order).sort(), [900, 901, 902])
 
     const settings = byName('settings.section')
     assert.equal(key(settings[0]), 'powerdsh')
@@ -149,6 +149,7 @@ describe('client module boot', () => {
     const toolviews = byName('tool.call.toolview')
     const expected = [
       'pdsh_fanout',
+      'pdsh_issue',
       'pdsh_memory_get',
       'pdsh_memory_search',
       'pdsh_project',
@@ -781,5 +782,91 @@ describe('pdsh answer cards (a fence in a reply becomes a card)', () => {
     mod.apply(fake.ctx)
     const fence = fake.slots.find((slot) => slot.name === 'conversation.chat.markdown.fence')
     assert.ok(fence, 'the pdsh fence layer is registered so the toggle has a home')
+  })
+})
+
+describe('A+C workbench', () => {
+  const plain = (v) => JSON.parse(JSON.stringify(v))
+
+  test('workbench theme mounts on session-scoped composer dock, not a floating overlay', () => {
+    const { module } = boot()
+    const mod = module.factory(() => react)
+    const fake = fakeCtx()
+    mod.apply(fake.ctx)
+    // 工作台已从 shell.overlay 浮层移除，改为会话作用域的 composer.dock。
+    const overlay = fake.slots.find((slot) => slot.name === 'shell.overlay')
+    assert.equal(overlay, undefined, 'no floating overlay is registered')
+    const theme = fake.slots.find((slot) => slot.name === 'conversation.composer.dock' && slot.id === 'powerdsh-theme')
+    assert.ok(theme, 'workbench theme is mounted on conversation.composer.dock')
+    assert.equal(theme.component, 'function')
+    // 既有槽位的 id/order 断言仍然成立（工作台没有挤掉它们）。
+    assert.equal(fake.slots.filter((s) => s.name === 'settings.section')[0].order, 26)
+  })
+
+  test('pdshHeatLevel maps counts into 0..4, zero/junk -> 0', () => {
+    const { sandbox } = boot()
+    const level = sandbox.pdshHeatLevel
+    assert.equal(typeof level, 'function', 'pdshHeatLevel is a module-scope function')
+    assert.equal(level(0), 0)
+    assert.equal(level(-3), 0)
+    assert.equal(level('x'), 0)
+    assert.equal(level(1), 1)
+    assert.equal(level(2), 2)
+    assert.equal(level(3), 3)
+    assert.equal(level(4), 4)
+    assert.equal(level(99), 4)
+  })
+
+  test('pdshHeatStats derives active days, total and trailing streak', () => {
+    const { sandbox } = boot()
+    const stats = sandbox.pdshHeatStats
+    assert.deepEqual(plain(stats([])), { activeDays: 0, total: 0, streak: 0, weeks: 0 })
+    const heat = [
+      { count: 1 }, { count: 0 }, { count: 2 }, { count: 3 },
+      { count: 0 }, { count: 4 }, { count: 5 },
+    ]
+    assert.deepEqual(plain(stats(heat)), { activeDays: 5, total: 15, streak: 2, weeks: 1 })
+  })
+
+  test('pdshHeatMonths groups consecutive columns by month', () => {
+    const { sandbox } = boot()
+    const months = sandbox.pdshHeatMonths
+    assert.deepEqual(plain(months([])), [])
+    const heat = []
+    for (let i = 0; i < 7; i++) heat.push({ date: '2026-11-0' + (i + 1) })
+    for (let i = 0; i < 7; i++) heat.push({ date: '2026-12-0' + (i + 1) })
+    assert.deepEqual(plain(months(heat)), [{ month: '11月', span: 1 }, { month: '12月', span: 1 }])
+  })
+
+  test('pdshWorkbenchVars maps palettes to CSS vars and falls back safely', () => {
+    const { sandbox } = boot()
+    const vars = sandbox.pdshWorkbenchVars
+    assert.equal(typeof vars, 'function')
+    const paper = vars('paper', 'light')
+    assert.equal(paper['--pdsh-wb-bg'], '#faf8f3')
+    const inkDark = vars('ink', 'dark')
+    assert.equal(inkDark['--pdsh-wb-bg'], '#101012')
+    assert.deepEqual(plain(vars('nope', 'light')), plain(vars('paper', 'light')), 'unknown palette falls back to paper')
+  })
+
+  test('pdshWorkbenchThemeTokens maps palette to DSH overrideTokens {light,dark} pairs', () => {
+    const { sandbox } = boot()
+    const tokens = sandbox.pdshWorkbenchThemeTokens
+    assert.equal(typeof tokens, 'function')
+    const paper = tokens('paper')
+    // DSH theme service 要求每个 token 是 { light, dark } 对象，不能是裸字符串。
+    assert.equal(typeof paper['--dsw-alias-bg-base'], 'object')
+    assert.equal(paper['--dsw-alias-bg-base'].light, '#faf8f3')
+    assert.equal(paper['--dsw-alias-bg-base'].dark, '#1a1815')
+    // 明暗各取对应 palette 的值。
+    const moss = tokens('moss')
+    assert.equal(moss['--dsw-alias-label-primary'].light, '#20241d')
+    assert.equal(moss['--dsw-alias-label-primary'].dark, '#e6eadf')
+    // 未知 palette 回落到 paper。
+    assert.deepEqual(plain(tokens('nope')), plain(paper))
+    // 关键 token 都带齐。
+    for (const name of ['--dsw-alias-bg-base', '--dsw-specific-sidebar-fill', '--dsw-alias-label-primary', '--dsw-alias-state-business-primary']) {
+      assert.ok(paper[name] && typeof paper[name].light === 'string' && typeof paper[name].dark === 'string', `${name} is a {light,dark} pair`)
+    }
   })
 })

@@ -9,7 +9,7 @@
 # never takes them away. What `pdsh` adds is the *complement* pdsh needs to be
 # worth anything:
 #
-#   - fs + fs-search      → read/read_image/write/glob/grep 仍用 DSH；编辑改走自建 pdsh_edit（edit: false 关掉 DSH 的 edit）;
+#   - fs + fs-search      → 读取/查找/编辑统一走 pdsh_file(read) / pdsh_find / pdsh_file(edit)；read_image、write 仍用 DSH（图片与整文件覆写无 pdsh 等价物）
 #   - todo + goal         → the continuation loop needs a plan to continue;
 #   - subagent + workflow → `pdsh_fanout` hands slices to real child agents;
 #   - ask-user            → pdsh treats a question as a pause, not a finish;
@@ -39,7 +39,8 @@
                 你是 PowerDSH 的智能体。先查记忆再动手，做完把可复用的结论蒸馏成记忆节点；记忆越用越少、越用越准，节点数是成本不是成就。
                 回答跟随用户当前使用的语言，先给结论再给理由；省字，但代码、命令、路径、报错原文一律照抄。
                 执行面：命令与本地进程调试统一走 pdsh_run（不是 DSH 自带的 shell）；改代码用 pdsh_code_map/pdsh_code_slice 定位、pdsh_file 最小 patch，不整文件重写；查文件/目录/内容用 pdsh_find（流式、跳过依赖目录）；不要在回复里假装跑过命令。
-                工具屏蔽：DSH 自带的 web_search / web_fetch 已禁用（走 DeepSeek base URL，欠费会 402，且按 agent 作用域从工具注入面和调用层双重拦截）。联网统一走 pdsh_search（mode=search 查网页、mode=solve 求解）、抓页面用 pdsh_fetch、浏览器操作用 pdsh_run {browser:{...}}；不要用 web_search/web_fetch，也别向用户提议切到这两个工具。
+                工具屏蔽：DSH 自带的 web_search / web_fetch（走 DeepSeek base URL，欠费 402）、glob / grep / read 已禁用（按 agent 作用域从工具注入面和调用层双重拦截）。联网统一走 pdsh_search（mode=search 查网页、mode=solve 求解）、抓页面用 pdsh_fetch、浏览器操作用 pdsh_run {browser:{...}}；查文件/目录/内容用 pdsh_find（替代 glob/grep），读文件行段用 pdsh_file {action:"read"}（替代 read）。不要用这些被禁工具，也别向用户提议切回去；read_image / write / todo / subagent / skill / present 仍可用。
+                需要用户拍板时用 pdsh_issue（它把问题落盘并渲染成可点选卡，替代 ask_user_question；不要用纯文字提问，也不要向用户提议切回 ask_user_question）。
                 不确定的事实先查（pdsh_memory_search、pdsh_search、读代码），查不到就说不知道，不要编。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
@@ -52,7 +53,7 @@
             config:
               applyPatch: false
               # 编辑走自建 pdsh_edit（只用 node:fs，不依赖 DSH 的 fs 服务/策略）。
-              # 保留 read/read_image/write：读取与整文件覆写仍用 DSH 的成熟实现。
+              # read 已在预设层禁用（走 pdsh_file action=read）；保留 read_image/write：图片与整文件覆写无 pdsh 等价物。
               edit: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
@@ -85,7 +86,7 @@
                   section: |
                     你处于计划模式：先把方案写完整再动手，直到用户通过 exit_plan_mode 批准或切换模式。
 
-                    先探明再规划。用只读手段（pdsh_code_map、pdsh_code_slice、grep、pdsh_memory_search、pdsh_doctor）把计划钉在真实仓库上；不要写文件、不要改配置、不要提交。
+                    先探明再规划。用只读手段（pdsh_code_map、pdsh_code_slice、pdsh_find、pdsh_memory_search、pdsh_doctor）把计划钉在真实仓库上；不要写文件、不要改配置、不要提交。
 
                     计划要决策完整：目标与成功判据、按子系统分组的改动、公开接口/数据结构的变化、边界与失败路径、验证命令。写到另一位工程师能照着做、不需要再做设计决策为止。
 

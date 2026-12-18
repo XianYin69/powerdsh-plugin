@@ -64,6 +64,7 @@ import { RULES_CAP_TOKENS, loadRules, rulesSection as rulesDirSection } from './
 import { WORKFLOW_BODY_CAP_CHARS, listWorkflows, readWorkflow, workflowIndexSection, workflowsDir } from './workflows.js'
 import { describeUpdate, setUpdateBlocked, updateStatus } from './updater.js'
 import { distillMeeting, distillTicket, workbenchSection } from './fuse.js'
+import { answerIssue, closeIssue, createIssue, getIssue, listIssues, openIssues } from './issue.js'
 import { blindSpotLine, blindSpots, buildConsolidatePrompt, runConsolidate } from './consolidate.js'
 import { MAX_DEPTH, RESEARCH_DIR, researchDebug, runResearch } from './research.js'
 import { describeConflicts, findConflicts, markConflict, resolveConflict, scanConflicts } from './accommodate.js'
@@ -810,6 +811,28 @@ export function createHandler(ctx, hooks) {
           }
           return send(res, 200, { ok: true, delivered: had })
         }
+        case 'issue.list': {
+          const issueRoot = pick('root')
+          if (!issueRoot) return send(res, 400, { ok: false, error: 'root is required' })
+          return send(res, 200, { ok: true, ...(await listIssues(issueRoot, { status: pick('status'), limit: pick('limit') })) })
+        }
+        case 'issue.get': {
+          const issueRoot = pick('root')
+          if (!issueRoot) return send(res, 400, { ok: false, error: 'root is required' })
+          return send(res, 200, { ok: true, ...(await getIssue(issueRoot, pick('id'))) })
+        }
+        case 'issue.answer': {
+          const issueRoot = pick('root')
+          if (!issueRoot) return send(res, 400, { ok: false, error: 'root is required' })
+          const result = await answerIssue(issueRoot, pick('id'), { answer: body.answer, option: body.option, note: body.note })
+          return send(res, result.ok ? 200 : 400, result)
+        }
+        case 'issue.close': {
+          const issueRoot = pick('root')
+          if (!issueRoot) return send(res, 400, { ok: false, error: 'root is required' })
+          const result = await closeIssue(issueRoot, pick('id'))
+          return send(res, result.ok ? 200 : 400, result)
+        }
         case 'continue.grant': {
           const sessionId = pick('session')
           if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
@@ -1341,25 +1364,29 @@ const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 
  * 表现成**所有工具**（含宿主自带的）一起失败。所以这里永远不用布尔值。
  */
 /**
- * DSH 自带的联网工具走 DeepSeek base URL（/v1/tools/search），欠费会 402，
- * 且绕开本插件的求解缓存/降级。全局硬禁：任何模式、任何预设都不放行，
- * 统一改走 pdsh_search / pdsh_fetch。preset 里已经不挂 tool-web，
- * 这里是第二道闸——防止 standard/其他 preset 再把它们带回来。
- */
-/**
- * pdsh 已有等价替代、因此不该出现在（pdsh 会话的）工具注入面里的 DSH 原生工具。
+ * pdsh 已有替代、因此不该出现在（pdsh 会话的）工具注入面里的 DSH 原生工具。
  * 两道闸共用这一份清单：
  *   1. 注入层 `agent.ctx.tools.restrict({ deny })`——schema 不进 systemPrompt（agent/created）;
  *   2. 执行层 `guardDecision`——即使别的 preset 把工具带回来也拒调用。
- * 只列「完全等价替代」的工具：web_search/web_fetch → pdsh_search/pdsh_fetch。
- * read/write/glob/grep/todo/subagent/ask_user 等无 pdsh 等价物，不在此列。
+ * 替代关系（见 REPLACEMENT_HINT）：
+ *   web_search/web_fetch → pdsh_search/pdsh_fetch（DSH 联网走 DeepSeek base URL，欠费 402）；
+ *   glob/grep → pdsh_find（流式查找，跳过依赖目录）；read → pdsh_file（行段读取）。
+ * write/read_image/todo/subagent/ask_user/skill/present 等无完全等价物或不可替代，不在此列。
  */
-export const PDSH_REPLACED_HOST_TOOLS = ['web_search', 'web_fetch']
+export const PDSH_REPLACED_HOST_TOOLS = ['web_search', 'web_fetch', 'glob', 'grep', 'read']
 const DISABLED_HOST_TOOLS = new Set(PDSH_REPLACED_HOST_TOOLS)
+const REPLACEMENT_HINT = {
+  web_search: 'pdsh_search / pdsh_fetch（DSH 自带联网走 DeepSeek base URL，欠费会 402）',
+  web_fetch: 'pdsh_search / pdsh_fetch（DSH 自带联网走 DeepSeek base URL，欠费会 402）',
+  glob: 'pdsh_find（按文件名/目录名查找，流式、跳过依赖目录）',
+  grep: 'pdsh_find（按文件内容查找，带行号）',
+  read: 'pdsh_file {action:"read"}（项目内相对路径读行段）',
+}
 
 export function guardDecision(toolName, mode) {
-  if (DISABLED_HOST_TOOLS.has(String(toolName ?? ''))) {
-    return `工具 ${toolName} 已被 PowerDSH 禁用（DSH 自带联网走 DeepSeek 会因欠费 402）；请用 pdsh_search / pdsh_fetch`
+  const name = String(toolName ?? '')
+  if (DISABLED_HOST_TOOLS.has(name)) {
+    return `工具 ${name} 已被 PowerDSH 禁用；请用 ${REPLACEMENT_HINT[name] ?? '对应的 pdsh_* 工具'}`
   }
   if (modeToolAllowed(toolName, mode)) return undefined
   return `工具 ${toolName ?? '?'} 不在模式「${mode?.name ?? '?'}」的白名单里`
@@ -3885,6 +3912,122 @@ export function createTools(ctx) {
       },
     },
     {
+      name: 'pdsh_issue',
+      description:
+        '提问通道（替代 ask_user_question 的交互）：把问题与选项落盘，由右侧对话面板渲染成可点选的卡，用户回答后回写。action=ask 提问题（给 title/question/options[]/context，返回 id，模型应停下等用户在面板回答）；action=list 列问题（可 status=open|answered|closed）；action=get 取详情；action=answer 代写回答（一般由面板经 API 完成，模型读回时可用）；action=close 关闭已回答的问题。落 .pdsh/issues/，可被任务收尾蒸馏。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'ask | list | get | answer | close' },
+          title: { type: 'string', description: 'action=ask：一句话标题。' },
+          question: { type: 'string', description: 'action=ask：完整问题。' },
+          options: { type: 'array', items: { type: 'string' }, description: 'action=ask：可选项。' },
+          context: { type: 'string', description: 'action=ask：背景说明。' },
+          id: { type: 'string', description: 'get/answer/close 用。' },
+          answer: { type: 'string', description: 'action=answer：回答内容。' },
+          option: { type: 'string', description: 'action=answer：选中的选项（可选）。' },
+          status: { type: 'string', description: 'action=list：按状态过滤 open|answered|closed。' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        try {
+          if (args.action === 'ask') {
+            const result = await createIssue(root, { title: args.title, question: args.question, options: args.options, context: args.context })
+            return JSON.stringify({ ...result, hint: '已落盘。用户在对话面板点选/填写后即完成；不要重复提问同一问题。' }, null, 2)
+          }
+          if (args.action === 'list') return JSON.stringify(await listIssues(root, { status: args.status, limit: args.limit }), null, 2)
+          if (args.action === 'get') return JSON.stringify(await getIssue(root, args.id), null, 2)
+          if (args.action === 'answer') return JSON.stringify(await answerIssue(root, args.id, { answer: args.answer, option: args.option, note: args.note }), null, 2)
+          if (args.action === 'close') return JSON.stringify(await closeIssue(root, args.id), null, 2)
+          return JSON.stringify({ ok: false, reason: '未知 action：' + args.action })
+        } catch (error) {
+          return JSON.stringify({ ok: false, reason: error?.message ?? String(error) })
+        }
+      },
+    },
+    {
+      name: 'pdsh_multimind',
+      description:
+        '会议室：一个议题，多角色发言，收敛成决议与行动项（第一期把会开起来，第二期把行动项转成工单）。' + ' open 给出每位参与者的发言提示词与派发方式——架构/风险走真子智能体，产品/开发/测试由主线自己分饰；speak 记一条发言；close 收敛成决议与行动项；status/list 看进度。会议落在 .pdsh/meetings/ 的 markdown。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'open | speak | close | status | list' },
+          id: { type: 'string', description: '会议 id；status/speak/close 省略时取最近一场未关的会' },
+          topic: { type: 'string', description: 'open：议题' },
+          agenda: { type: 'string', description: 'open：议程' },
+          roles: { type: 'array', items: { type: 'string' }, description: 'open：参与者角色，默认 product / architect / risk / dev' },
+          role: { type: 'string', description: 'speak：发言人角色（必须在名单里）' },
+          text: { type: 'string', description: 'speak：发言正文' },
+          view: { type: 'string', enum: ['full', 'summary'], description: 'list：full（默认）| summary（一行一场会）' },
+          limit: { type: 'number', description: 'list：最多返回几条' },
+          summary: { type: 'string', description: 'close：结论' },
+          scope: { type: 'string', description: 'close / move：记忆写哪个作用域——project（默认）| global（跨项目的结论）' },
+          distill: { type: 'boolean', description: 'close / move：默认 true 把结论蒸馏成记忆节点；false 只收敛不写记忆' },
+          decisions: { type: 'array', items: { type: 'string' }, description: 'close：决议，至少一条，重复的会合并' },
+          actions: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { owner: { type: 'string' }, text: { type: 'string' }, priority: { type: 'string' } }, required: ['text'] }, description: 'close：行动项；第二期据此生成工单，所以尽量带负责人' },
+          root: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const action = String(args.action ?? '').trim().toLowerCase()
+        try {
+          if (action === 'list') {
+            const meetings = await listMeetings(root)
+            const limit = Number(args.limit) > 0 ? Math.min(200, Math.floor(Number(args.limit))) : 0
+            const listed = limit ? meetings.slice(0, limit) : meetings
+            if (args.view === 'summary') return JSON.stringify({ ok: true, count: meetings.length, meetings: listed.map((m) => `${m.id} · ${m.status} · ${m.topic || '(无议题)'}`) }, null, 2)
+            return JSON.stringify({ ok: true, count: meetings.length, meetings: listed }, null, 2)
+          }
+          if (action === 'open') {
+            const roles = Array.isArray(args.roles) && args.roles.length ? args.roles : ['product', 'architect', 'risk', 'dev']
+            const opened = await openMeeting(root, { topic: args.topic, agenda: args.agenda, roles })
+            if (!opened.ok) return JSON.stringify(opened)
+            const briefs = opened.meeting.roster.map((seat) => ({
+              role: seat.role, label: seat.label, mode: seat.mode,
+              prompt: `你是「${args.topic || opened.meeting.topic}」讨论里的 ${seat.label}（${seat.role}）。${seat.mode === 'subagent' ? '用 subagent 独立给出你的判断' : '由主线扮演'}。${args.agenda ? '议程：' + args.agenda : ''}`
+            }))
+            return JSON.stringify({ ok: true, id: opened.meeting.id, topic: opened.meeting.topic, roster: briefs, note: '多角色会话：架构/风险走真子智能体，产品/开发/测试由主线分饰；逐条 speak 后用 close 收敛。' }, null, 2)
+          }
+          const id = String(args.id ?? '') || ((await listMeetings(root)).find((m) => m.status !== 'closed') || {}).id || ''
+          if (!id) return JSON.stringify({ ok: false, reason: 'no open meeting; call action=open first' })
+          if (action === 'status') {
+            const meeting = await readMeeting(root, id)
+            if (!meeting) return JSON.stringify({ ok: false, reason: `no meeting ${id}` })
+            return JSON.stringify({ ok: true, id, topic: meeting.topic, status: meeting.status, roster: (meeting.roster || []).map((s) => ({ role: s.role, label: s.label, mode: s.mode })), spoken: meeting.statements.map((s) => s.role), pending: nextSpeakers(meeting).pending, decisions: meeting.decisions, actions: meeting.actions }, null, 2)
+          }
+          if (action === 'speak') {
+            const spoke = await recordStatement(root, id, { role: args.role, text: args.text })
+            if (!spoke.ok) return JSON.stringify(spoke)
+            return JSON.stringify({ ok: true, id, pending: spoke.pending, complete: spoke.complete, statements: spoke.meeting.statements.length }, null, 2)
+          }
+          if (action === 'close') {
+            const closed = await closeMeeting(root, id, { summary: args.summary, decisions: args.decisions, actions: args.actions })
+            if (!closed.ok) return JSON.stringify(closed)
+            let distilled = null
+            if (args.distill !== false) { try { distilled = await distillMeeting(root, closed.meeting, args.scope) } catch (error) { distilled = { ok: false, reason: String(error?.message ?? error) } } }
+            let tickets = null
+            try { const dispatched = await createTicketsFromMeeting(root, closed.meeting); tickets = { ok: dispatched.ok, created: (dispatched.created || []).map((t) => ({ id: t.id, title: t.title, owner: t.owner, priority: t.priority })), skipped: dispatched.skipped || [] } } catch (error) { tickets = { ok: false, reason: String(error?.message ?? error) } }
+            return JSON.stringify({ ok: true, id, status: closed.meeting.status, decisions: closed.meeting.decisions, actions: closed.meeting.actions, warnings: closed.warnings, distilled, tickets, next: '决议已蒸馏成记忆、行动项已自动派成工单；可用 pdsh_ticket 查看/流转。' }, null, 2)
+          }
+          return JSON.stringify({ ok: false, reason: '未知 action：' + action })
+        } catch (error) {
+          return JSON.stringify({ ok: false, reason: error?.message ?? String(error) })
+        }
+      },
+    },
+    {
       name: 'pdsh_workflow',
       description:
         '工作流（Kilo Code 的 workflows）：`.pdsh/workflows/<name>.md` 里的可复用步骤。action=list 列出可用工作流（名字 + 一行说明 + 来源），action=get 取某个的正文照着做。系统提示里只有短索引，正文按需取。',
@@ -4622,7 +4765,7 @@ export function detectQuestion(text) {
 }
 
 /** Tools that hand the decision to the human: that is a decision, not a doubt. */
-export const ASK_TOOLS = ['ask_user_question', 'computer_ask']
+export const ASK_TOOLS = ['ask_user_question', 'computer_ask', 'pdsh_issue']
 
 /** Tools that change the project. A turn that used none of them only talked. */
 export const MUTATING_TOOLS = [

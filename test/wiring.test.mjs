@@ -249,8 +249,8 @@ describe('wire()', () => {
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
     assert.deepEqual(sections, ['pdsh:exec', 'powerdsh:coding', 'powerdsh:computer', 'powerdsh:cost', 'powerdsh:custom', 'powerdsh:dynamic', 'powerdsh:global-memory', 'powerdsh:learning', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:system-guard', 'powerdsh:thinking', 'powerdsh:user-first'])
-    assert.equal(recorded.tools.length, 37)
-    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_distill', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_desktop', 'pdsh_vision', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_file', 'pdsh_recall', 'pdsh_hot_reload', 'pdsh_git', 'pdsh_skill', 'pdsh_sms', 'pdsh_search', 'pdsh_find']) {
+    assert.equal(recorded.tools.length, 39)
+    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_distill', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_desktop', 'pdsh_vision', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_file', 'pdsh_recall', 'pdsh_hot_reload', 'pdsh_git', 'pdsh_skill', 'pdsh_sms', 'pdsh_search', 'pdsh_find', 'pdsh_issue', 'pdsh_multimind']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
     }
     assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')
@@ -263,13 +263,13 @@ describe('wire()', () => {
     // `.map()` 顺序注册，抛在第二个就会让后面全部消失——现象是「HTTP 路由活着、
     // 面板在、所有 pdsh 工具却一个都没有」。
     const { recorded } = await wiredProject({ name: 'wiring-tool-reject', rejectTools: ['pdsh_run'] })
-    assert.equal(recorded.tools.length, 36, '其余 36 个工具都注册成功')
+    assert.equal(recorded.tools.length, 38, '其余 38 个工具都注册成功')
     assert.ok(!recorded.tools.includes('pdsh_run'), '失败的那个没注册')
     assert.ok(recorded.tools.includes('pdsh_workflow'), '排在失败项之后的工具也在（没有顺序中断）')
     const snapshot = toolsReport()
     assert.deepEqual(snapshot.failed.map((item) => item.name), ['pdsh_run'])
     assert.match(snapshot.failed[0].reason, /reserved/)
-    assert.equal(snapshot.registered.length, 36)
+    assert.equal(snapshot.registered.length, 38)
   })
 
   test('求解只走插件原生 HTTP，即使宿主注入了 ctx.web 也绝不调用它', async () => {
@@ -396,6 +396,37 @@ describe('wire()', () => {
     assert.ok(await branchTip(root, 'PowerDSH'), '分支被重建')
   })
 
+  test('pdsh_multimind 托管多角色会话并在 close 自动派工单', async () => {
+    const { root, session, recorded } = await wiredProject({ name: 'wiring-multimind' })
+    const tool = recorded.definitions.find((d) => d.name === 'pdsh_multimind')
+    assert.ok(tool, 'pdsh_multimind registered')
+    const open = JSON.parse(await tool.execute({ action: 'open', topic: '选接口', agenda: 'A vs B' }, { agent: { session } }))
+    assert.equal(open.ok, true)
+    assert.ok(open.id, '会议已建')
+    assert.equal(open.roster.length, 4, '默认四个角色')
+    const speak = JSON.parse(await tool.execute({ action: 'speak', role: 'architect', text: '选 A' }, { agent: { session } }))
+    assert.equal(speak.ok, true)
+    const close = JSON.parse(await tool.execute({ action: 'close', summary: '选 A', decisions: ['采用 A'], actions: [{ owner: 'dev', text: '实现 A', priority: 'P0' }] }, { agent: { session } }))
+    assert.equal(close.ok, true)
+    assert.equal(close.tickets?.ok, true, '行动项自动派成工单')
+    assert.ok(close.tickets.created.length >= 1, '至少一张工单')
+  })
+
+  test('pdsh_issue 提问与回答经工具执行体往返', async () => {
+    const { root, session, recorded } = await wiredProject({ name: 'wiring-issue' })
+    const tool = recorded.definitions.find((d) => d.name === 'pdsh_issue')
+    assert.ok(tool, 'pdsh_issue registered')
+    const ask = JSON.parse(await tool.execute({ action: 'ask', title: '选库', question: 'A 还是 B', options: ['A', 'B'] }, { agent: { session } }))
+    assert.equal(ask.ok, true)
+    assert.equal(ask.issue.status, 'open')
+    const answer = JSON.parse(await tool.execute({ action: 'answer', id: ask.issue.id, answer: 'A', option: 'A' }, { agent: { session } }))
+    assert.equal(answer.ok, true)
+    assert.equal(answer.issue.status, 'answered')
+    const list = JSON.parse(await tool.execute({ action: 'list', status: 'open' }, { agent: { session } }))
+    assert.equal(list.ok, true)
+    assert.ok(!list.issues.some((i) => i.id === ask.issue.id), '已答的题不在 open 里')
+  })
+
   test('guardDecision: 白名单命中放行、未命中给理由、没有模式就全放开', () => {
     const mode = { name: 'dev', tools: ['read_file'] }
     assert.equal(guardDecision('read_file', mode), undefined)
@@ -411,7 +442,7 @@ describe('wire()', () => {
     wire(ctx, {})
     recorded.listeners['agent/created']({ agent })
     assert.equal(recorded.restrictions.length, 1, '挂了一次 agent 作用域 restrict')
-    assert.deepEqual(recorded.restrictions[0].deny, ['web_search', 'web_fetch'], 'deny pdsh 已替代的工具')
+    assert.deepEqual(recorded.restrictions[0].deny, ['web_search', 'web_fetch', 'glob', 'grep', 'read'], 'deny pdsh 已替代的工具')
     assert.equal(recorded.restrictions[0].allow, undefined, '用 deny 而非 allow：新工具默认不误伤')
   })
 

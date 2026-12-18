@@ -715,6 +715,24 @@ function pdshSubscribeWorkbenchActive(fn) {
 }
 
 /**
+ * 是否隐藏原生侧栏/右栏框架（工作台激活时的默认态）。工具条的"显示原生侧栏"
+ * 开关会置 false 临时找回侧栏去切换会话/打开文件，installWorkbenchChrome 读它。
+ */
+var PDSH_WB_CHROME_HIDDEN = true
+var pdshWbChromeListeners = []
+function pdshSetChromeHidden(hidden) {
+  PDSH_WB_CHROME_HIDDEN = Boolean(hidden)
+  pdshWbChromeListeners.slice().forEach(function (fn) { try { fn(PDSH_WB_CHROME_HIDDEN) } catch (e) {} })
+}
+function pdshSubscribeChromeHidden(fn) {
+  pdshWbChromeListeners.push(fn)
+  return function () {
+    var i = pdshWbChromeListeners.indexOf(fn)
+    if (i >= 0) pdshWbChromeListeners.splice(i, 1)
+  }
+}
+
+/**
  * Every palette must define a complete light+dark pair with the same key set.
  * Returns a list of human-readable problems (empty = healthy); used by tests
  * so a half-filled new palette cannot ship with a missing token.
@@ -1208,6 +1226,8 @@ window.__ModuleLoader__.load({
       'workbench.overlayTools': '工具',
       'workbench.overlayCollapse': '收起侧栏',
       'workbench.overlayExpand': '展开侧栏',
+      'workbench.overlayShowNative': '显示原生侧栏',
+      'workbench.overlayHideNative': '隐藏原生侧栏',
       'workbench.palette': '界面配色',
       'workbench.mode': '明暗',
       'workbench.scale': '尺寸',
@@ -1576,6 +1596,8 @@ window.__ModuleLoader__.load({
       'workbench.overlayTools': 'Tools',
       'workbench.overlayCollapse': 'Collapse sidebar',
       'workbench.overlayExpand': 'Expand sidebar',
+      'workbench.overlayShowNative': 'Show native sidebar',
+      'workbench.overlayHideNative': 'Hide native sidebar',
       'workbench.palette': 'Palette',
       'workbench.mode': 'Theme',
       'workbench.scale': 'Size',
@@ -1875,6 +1897,68 @@ window.__ModuleLoader__.load({
       return function () {
         clearInterval(poll)
         try { observer.disconnect() } catch (e) {}
+      }
+    }
+
+    /**
+     * A+C 隐藏原生框架：不替换 root（那是白屏高风险），而是在原生 AppFrame 上
+     * 打一个标记，用 CSS 把侧栏列、右栏列、拖拽把手、原生底栏藏起来，让中间
+     * 对话列铺满。消息流与输入框仍是 DSH 原生真实组件——功能不丢，只是框架
+     * 外观由 A+C 视觉层接管。样式只在 body[data-pdsh-wb] 下生效，可一键撤销。
+     * 定位靠 data 属性（[data-rightbar-col] 的父级就是 frame），不硬编码哈希类名。
+     */
+    function installWorkbenchChrome() {
+      if (typeof document === 'undefined') return function () {}
+      var style = document.createElement('style')
+      style.setAttribute('data-pdsh-wb-chrome', '1')
+      style.textContent = [
+        'body[data-pdsh-wb] [data-pdsh-wb-frame]{grid-template-columns:0 minmax(0,1fr) 0!important}',
+        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-pdsh-wb-sidebar],',
+        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-rightbar-col],',
+        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-side],',
+        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-sidebar-mask],',
+        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-shell-bottom]{display:none!important}',
+      ].join('\n')
+      ;(document.head || document.documentElement).appendChild(style)
+      function mark() {
+        var col = document.querySelector('[data-rightbar-col]')
+        if (!col || !col.parentElement) return
+        var frame = col.parentElement
+        frame.setAttribute('data-pdsh-wb-frame', '1')
+        // sidebarCol is the direct child div that is not one of the known seats.
+        var kids = frame.children
+        for (var i = 0; i < kids.length; i += 1) {
+          var k = kids[i]
+          if (k.hasAttribute('data-rightbar-col') || k.hasAttribute('data-side')
+            || k.hasAttribute('data-sidebar-mask') || k.hasAttribute('data-shell-bottom')
+            || k.hasAttribute('data-shell-overlay') || k.hasAttribute('data-shell-leading')) continue
+          if (k.tagName === 'DIV') { k.setAttribute('data-pdsh-wb-sidebar', '1'); break }
+        }
+      }
+      mark()
+      var observer = typeof MutationObserver === 'function' ? new MutationObserver(mark) : null
+      if (observer) observer.observe(document.body || document.documentElement, { childList: true, subtree: true })
+      var apply = function () {
+        try {
+          if (PDSH_WB_ACTIVE && PDSH_WB_CHROME_HIDDEN) document.body.setAttribute('data-pdsh-wb', '1')
+          else document.body.removeAttribute('data-pdsh-wb')
+        } catch (e) {}
+      }
+      apply()
+      var unsubActive = pdshSubscribeWorkbenchActive(apply)
+      var unsubHidden = pdshSubscribeChromeHidden(apply)
+      return function () {
+        try { document.body.removeAttribute('data-pdsh-wb') } catch (e) {}
+        if (unsubActive) unsubActive()
+        if (unsubHidden) unsubHidden()
+        if (observer) observer.disconnect()
+        if (style.parentNode) style.parentNode.removeChild(style)
+        try {
+          var frames = document.querySelectorAll('[data-pdsh-wb-frame]')
+          for (var i = 0; i < frames.length; i += 1) frames[i].removeAttribute('data-pdsh-wb-frame')
+          var sides = document.querySelectorAll('[data-pdsh-wb-sidebar]')
+          for (var j = 0; j < sides.length; j += 1) sides[j].removeAttribute('data-pdsh-wb-sidebar')
+        } catch (e) {}
       }
     }
 
@@ -5084,6 +5168,7 @@ window.__ModuleLoader__.load({
             h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 12, right: 16, display: 'flex', alignItems: 'center', gap: 6, padding: '5px 8px' }) },
               h('span', { style: { color: 'var(--dsw-alias-label-caption)', fontSize: 11 } }, t('workbench.overlayTools')),
               button(t('workbench.sidebar'), function () { setSideOpen(!sideOpen) }, { primary: sideOpen }),
+              button(PDSH_WB_CHROME_HIDDEN ? t('workbench.overlayShowNative') : t('workbench.overlayHideNative'), function () { pdshSetChromeHidden(!PDSH_WB_CHROME_HIDDEN) }, { primary: !PDSH_WB_CHROME_HIDDEN }),
               button(t('workbench.overlayCollapse'), toggleSidebar, { primary: true }),
             ),
             // 左侧悬浮侧栏外壳：会话列表（来自 workbench.data，纯展示，不改原生导航）。
@@ -5243,6 +5328,8 @@ window.__ModuleLoader__.load({
         })
 
         ctx.effect(installUserRecallObserver, 'powerdsh: user recall observer')
+        // A+C 隐藏原生框架（侧栏/右栏/把手/底栏），仅在工作台激活时生效，可撤销。
+        ctx.effect(installWorkbenchChrome, 'powerdsh: workbench chrome')
 
         ctx.slots.inject('conversation.input.right', function () {
           return ctx.slots.register(

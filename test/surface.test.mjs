@@ -885,37 +885,3 @@ describe('workbench.data (A+C 工作台数据面)', () => {
   })
 })
 
-describe('per-session theme', () => {
-  test('session.theme round-trips an override and clears it', async () => {
-    const session = 'theme-session-1'
-    const empty = await call('session.theme', { session })
-    assert.equal(empty.json.ok, true)
-    assert.equal(empty.json.theme, null)
-    const set = await call('session.theme', {
-      method: 'POST', session,
-      body: { action: 'set', theme: { palette: 'sand', mode: 'dark', bogus: 1 } },
-    })
-    assert.equal(set.json.ok, true)
-    assert.deepEqual(set.json.theme, { palette: 'sand', mode: 'dark' }, 'only palette/mode persist')
-    const got = await call('session.theme', { session })
-    assert.deepEqual(got.json.theme, { palette: 'sand', mode: 'dark' })
-    // Full session-scoped workbench settings: all six keys persist, junk dropped.
-    const full = await call('session.theme', {
-      method: 'POST', session,
-      body: { action: 'set', theme: { enabled: true, palette: 'ink', mode: 'light', scale: 1.15, heatmap: true, flow: false, junk: 9 } },
-    })
-    assert.deepEqual(full.json.theme, { palette: 'ink', mode: 'light', enabled: true, scale: 1.15, heatmap: true, flow: false })
-    const gotFull = await call('session.theme', { session })
-    assert.equal(gotFull.json.theme.scale, 1.15)
-    assert.equal(gotFull.json.theme.enabled, true)
-    // A second session keeps its own copy — no cross-session bleed.
-    await call('session.theme', { method: 'POST', session: 'theme-session-2', body: { action: 'set', theme: { palette: 'moss' } } })
-    assert.deepEqual((await call('session.theme', { session: 'theme-session-2' })).json.theme, { palette: 'moss' })
-    assert.equal((await call('session.theme', { session })).json.theme.palette, 'ink', 'first session unchanged')
-    const cleared = await call('session.theme', { method: 'POST', session, body: { action: 'clear' } })
-    assert.equal(cleared.json.theme, null)
-    assert.equal((await call('session.theme', { session })).json.theme, null)
-    assert.equal((await call('session.theme', {})).status, 400, 'session is required')
-  })
-})
-

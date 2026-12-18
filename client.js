@@ -631,89 +631,24 @@ function pdshHeatMonths(heatmap) {
   return groups
 }
 
-/**
- * 工作台配色 token 表：设计稿的 4 套低饱和方案 × 明暗，取自
- * sample_interfaces/ac-merge.html（paper/graphite/moss/ink）；sand/slate 为
- * 后续扩展，交互态值按同一规则（低饱和、明暗成对）推导。每套含：
- *   bg/panel/input/selector 底色；primary/secondary/tertiary/caption 文字色；
- *   border（l3 边界）+ border2（l2 边界，设计稿为 .10 强度）；business 功能色；
- *   bubble 气泡；interactiveHover（交互悬停半透明）+ interactiveSolid（实色）。
- */
+/** 工作台配色 token 表：4 套低饱和方案 × 明暗，取自样例的设计定稿。 */
 var PDSH_WORKBENCH_PALETTES = {
   paper: {
-    light: { bg:'#faf8f3', panel:'#f4f1e9', input:'#fffdf9', selector:'#ebe6da', primary:'#2f2c26', secondary:'#6b6659', tertiary:'#6f6859', caption:'#766f62', border:'rgba(60,50,35,.14)', border2:'rgba(60,50,35,.10)', business:'#b06a4a', bubble:'#f0e7dc', interactiveHover:'rgba(60,50,35,.06)', interactiveSolid:'#efeade' },
-    dark:  { bg:'#1a1815', panel:'#201d19', input:'#26221d', selector:'#2f2a24', primary:'#ece7dc', secondary:'#b3ab9c', tertiary:'#9a9284', caption:'#8f8778', border:'rgba(255,240,215,.14)', border2:'rgba(255,240,215,.10)', business:'#c98863', bubble:'#2b241d', interactiveHover:'rgba(255,240,215,.07)', interactiveSolid:'#2e2922' },
+    light: { bg:'#faf8f3', panel:'#f4f1e9', input:'#fffdf9', selector:'#ebe6da', primary:'#2f2c26', secondary:'#6b6659', tertiary:'#6f6859', caption:'#766f62', border:'rgba(60,50,35,.14)', business:'#b06a4a', bubble:'#f0e7dc' },
+    dark:  { bg:'#1a1815', panel:'#201d19', input:'#26221d', selector:'#2f2a24', primary:'#ece7dc', secondary:'#b3ab9c', tertiary:'#9a9284', caption:'#8f8778', border:'rgba(255,240,215,.14)', business:'#c98863', bubble:'#2b241d' },
   },
   graphite: {
-    light: { bg:'#f7f8f9', panel:'#eff1f3', input:'#ffffff', selector:'#e6e9ed', primary:'#1b1e22', secondary:'#5d636b', tertiary:'#5f666e', caption:'#676e76', border:'rgba(20,30,45,.14)', border2:'rgba(20,30,45,.10)', business:'#4a6b8a', bubble:'#e7edf3', interactiveHover:'rgba(20,30,45,.055)', interactiveSolid:'#e9ecf0' },
-    dark:  { bg:'#14161a', panel:'#191c21', input:'#1f2329', selector:'#282d35', primary:'#e6e9ee', secondary:'#a7aeb8', tertiary:'#9aa1ab', caption:'#8b929c', border:'rgba(200,220,255,.14)', border2:'rgba(200,220,255,.10)', business:'#7d9bbd', bubble:'#1e2530', interactiveHover:'rgba(200,220,255,.07)', interactiveSolid:'#252a31' },
+    light: { bg:'#f7f8f9', panel:'#eff1f3', input:'#ffffff', selector:'#e6e9ed', primary:'#1b1e22', secondary:'#5d636b', tertiary:'#5f666e', caption:'#676e76', border:'rgba(20,30,45,.14)', business:'#4a6b8a', bubble:'#e7edf3' },
+    dark:  { bg:'#14161a', panel:'#191c21', input:'#1f2329', selector:'#282d35', primary:'#e6e9ee', secondary:'#a7aeb8', tertiary:'#9aa1ab', caption:'#8b929c', border:'rgba(200,220,255,.14)', business:'#7d9bbd', bubble:'#1e2530' },
   },
   moss: {
-    light: { bg:'#f7f8f3', panel:'#eef0e7', input:'#fdfefb', selector:'#e3e7da', primary:'#20241d', secondary:'#5b6155', tertiary:'#5d6457', caption:'#666d5f', border:'rgba(30,40,25,.14)', border2:'rgba(30,40,25,.10)', business:'#5c7a52', bubble:'#e6ede1', interactiveHover:'rgba(30,40,25,.055)', interactiveSolid:'#e7ebdf' },
-    dark:  { bg:'#141713', panel:'#191d17', input:'#1f241d', selector:'#282e25', primary:'#e6eadf', secondary:'#a8b0a1', tertiary:'#99a292', caption:'#8a9383', border:'rgba(210,240,200,.14)', border2:'rgba(210,240,200,.10)', business:'#8ba67d', bubble:'#1e261c', interactiveHover:'rgba(210,240,200,.07)', interactiveSolid:'#252c22' },
+    light: { bg:'#f7f8f3', panel:'#eef0e7', input:'#fdfefb', selector:'#e3e7da', primary:'#20241d', secondary:'#5b6155', tertiary:'#5d6457', caption:'#666d5f', border:'rgba(30,40,25,.14)', business:'#5c7a52', bubble:'#e6ede1' },
+    dark:  { bg:'#141713', panel:'#191d17', input:'#1f241d', selector:'#282e25', primary:'#e6eadf', secondary:'#a8b0a1', tertiary:'#99a292', caption:'#8a9383', border:'rgba(210,240,200,.14)', business:'#8ba67d', bubble:'#1e261c' },
   },
   ink: {
-    light: { bg:'#f6f6f7', panel:'#ededf0', input:'#ffffff', selector:'#e4e4e8', primary:'#18181b', secondary:'#5b5b63', tertiary:'#5e5e67', caption:'#686871', border:'rgba(25,25,35,.14)', border2:'rgba(25,25,35,.10)', business:'#6b5b8a', bubble:'#ebe8f1', interactiveHover:'rgba(25,25,35,.055)', interactiveSolid:'#e7e7eb' },
-    dark:  { bg:'#101012', panel:'#161618', input:'#1c1c20', selector:'#25252a', primary:'#e8e8ec', secondary:'#a9a9b2', tertiary:'#9a9aa4', caption:'#8b8b95', border:'rgba(220,220,255,.14)', border2:'rgba(220,220,255,.10)', business:'#9a8bb8', bubble:'#1e1c26', interactiveHover:'rgba(220,220,255,.07)', interactiveSolid:'#222227' },
+    light: { bg:'#f6f6f7', panel:'#ededf0', input:'#ffffff', selector:'#e4e4e8', primary:'#18181b', secondary:'#5b5b63', tertiary:'#5e5e67', caption:'#686871', border:'rgba(25,25,35,.14)', business:'#6b5b8a', bubble:'#ebe8f1' },
+    dark:  { bg:'#101012', panel:'#161618', input:'#1c1c20', selector:'#25252a', primary:'#e8e8ec', secondary:'#a9a9b2', tertiary:'#9a9aa4', caption:'#8b8b95', border:'rgba(220,220,255,.14)', business:'#9a8bb8', bubble:'#1e1c26' },
   },
-  sand: {
-    light: { bg:'#faf7f2', panel:'#f3ece1', input:'#fffdf8', selector:'#eae0d1', primary:'#33291d', secondary:'#6f6150', tertiary:'#726450', caption:'#7b6c59', border:'rgba(90,65,35,.14)', border2:'rgba(90,65,35,.10)', business:'#a2673f', bubble:'#f1e6d6', interactiveHover:'rgba(90,65,35,.06)', interactiveSolid:'#efe5d6' },
-    dark:  { bg:'#1b1814', panel:'#221d17', input:'#28221b', selector:'#312a21', primary:'#eee6d9', secondary:'#b8aa97', tertiary:'#9f9280', caption:'#948675', border:'rgba(255,235,205,.14)', border2:'rgba(255,235,205,.10)', business:'#cf9465', bubble:'#2d251b', interactiveHover:'rgba(255,235,205,.07)', interactiveSolid:'#312a21' },
-  },
-  slate: {
-    light: { bg:'#f6f8fa', panel:'#eceff3', input:'#ffffff', selector:'#e2e8ef', primary:'#1c2430', secondary:'#5a6673', tertiary:'#5d6976', caption:'#677380', border:'rgba(25,40,60,.14)', border2:'rgba(25,40,60,.10)', business:'#3f6d85', bubble:'#e4edf2', interactiveHover:'rgba(25,40,60,.055)', interactiveSolid:'#e9eef3' },
-    dark:  { bg:'#131820', panel:'#181f28', input:'#1e2630', selector:'#28333f', primary:'#e5ebf1', secondary:'#a6b2be', tertiary:'#98a4b0', caption:'#8996a3', border:'rgba(200,225,255,.14)', border2:'rgba(200,225,255,.10)', business:'#74a5bd', bubble:'#1d2834', interactiveHover:'rgba(200,225,255,.07)', interactiveSolid:'#26303b' },
-  },
-}
-
-/** Stable, human-facing names for every registered palette. */
-var PDSH_WORKBENCH_PALETTE_NAMES = {
-  paper: '暖纸', graphite: '石墨', moss: '苔绿', ink: '夜墨', sand: '沙丘', slate: '板岩',
-}
-
-/**
- * In-memory preview bus between the settings page and the session-scoped
- * WorkbenchTheme component. Choosing a palette/mode in settings publishes here
- * for instant restyling before config.save round-trips through the host.
- */
-var PDSH_WB_PREVIEW = { palette: null, mode: null, revision: 0 }
-var pdshWbPreviewListeners = []
-function pdshPreviewTheme(palette, mode) {
-  // null = clear that field so the project-level config wins again;
-  // undefined = leave the current preview value untouched.
-  PDSH_WB_PREVIEW.palette = palette === undefined ? PDSH_WB_PREVIEW.palette : palette
-  PDSH_WB_PREVIEW.mode = mode === undefined ? PDSH_WB_PREVIEW.mode : mode
-  PDSH_WB_PREVIEW.revision += 1
-  pdshWbPreviewListeners.slice().forEach(function (fn) { try { fn(PDSH_WB_PREVIEW) } catch (e) {} })
-}
-function pdshSubscribePreview(fn) {
-  pdshWbPreviewListeners.push(fn)
-  return function () {
-    var i = pdshWbPreviewListeners.indexOf(fn)
-    if (i >= 0) pdshWbPreviewListeners.splice(i, 1)
-  }
-}
-
-/**
- * Every palette must define a complete light+dark pair with the same key set.
- * Returns a list of human-readable problems (empty = healthy); used by tests
- * so a half-filled new palette cannot ship with a missing token.
- */
-function pdshCheckPalettes() {
-  var problems = []
-  var required = ['bg', 'panel', 'input', 'selector', 'primary', 'secondary', 'tertiary', 'caption', 'border', 'border2', 'business', 'bubble', 'interactiveHover', 'interactiveSolid']
-  Object.keys(PDSH_WORKBENCH_PALETTES).forEach(function (name) {
-    var scheme = PDSH_WORKBENCH_PALETTES[name]
-    ;['light', 'dark'].forEach(function (mode) {
-      var set = scheme && scheme[mode]
-      if (!set) { problems.push(name + '.' + mode + ' missing'); return }
-      required.forEach(function (key) {
-        if (typeof set[key] !== 'string' || !set[key]) problems.push(name + '.' + mode + '.' + key + ' invalid')
-      })
-    })
-    if (!PDSH_WORKBENCH_PALETTE_NAMES[name]) problems.push(name + ' has no display name')
-  })
-  return problems
 }
 
 /** 把配色方案投影成一组 CSS 变量；未知方案回落到 paper。 */
@@ -759,20 +694,13 @@ function pdshWorkbenchThemeTokens(palette) {
     '--dsw-alias-label-secondary': pair(L.secondary, D.secondary),
     '--dsw-alias-label-tertiary': pair(L.tertiary, D.tertiary),
     '--dsw-alias-label-caption': pair(L.caption, D.caption),
-    '--dsw-alias-border-l1': pair(L.border2, D.border2),
-    '--dsw-alias-border-l2': pair(L.border2, D.border2),
+    '--dsw-alias-border-l1': pair(L.border, D.border),
+    '--dsw-alias-border-l2': pair(L.border, D.border),
     '--dsw-alias-border-l3': pair(L.border, D.border),
     '--dsw-alias-state-business-primary': pair(L.business, D.business),
     '--dsw-alias-link': pair(L.business, D.business),
     '--dsw-specific-bubble': pair(L.bubble, D.bubble),
     '--dsw-alias-button-info-fill': pair(L.business, D.business),
-    // 设计稿交互态 → DSH 官方 token（值为 {light,dark} 对，validateOverrides 要求）。
-    // hover 用设计稿的半透明 rgba，solid 用实色；business hover 复用功能色。
-    '--dsw-alias-interactive-bg-hover': pair(L.interactiveHover, D.interactiveHover),
-    '--dsw-alias-interactive-bg-hover-solid': pair(L.interactiveSolid, D.interactiveSolid),
-    '--dsw-alias-card-fill-hover': pair(L.selector, D.selector),
-    '--dsw-alias-button-info-hover': pair(L.business, D.business),
-    '--dsw-alias-button-primary-hover': pair(L.business, D.business),
   }
 }
 
@@ -811,11 +739,10 @@ function pdshParseJsonStrings(strings) {
 }
 
 /**
- * Extract our own tool JSON from a `tool.call.toolview` block.
- * A settled call carries BOTH the recorded args (`call.argsRaw`) and the
- * result (`content[*].text`); both are JSON objects. Prefer the result body so
- * an IssueCard sees `{ issue }` instead of the arguments object. Falls back to
- * a full-block scan for preparing/start phases that have no result yet.
+ * Extract our own tool JSON from a `tool.call.toolview` block. A settled call
+ * carries BOTH the recorded args (`call.argsRaw`) and the result
+ * (`content[*].text`); both are JSON objects. Prefer the result body so an
+ * IssueCard sees `{ issue }` instead of the arguments object.
  */
 function pdshPayloadOf(props) {
   var block = props && props.block
@@ -1190,10 +1117,6 @@ window.__ModuleLoader__.load({
       'workbench.light': '浅',
       'workbench.dark': '深',
       'workbench.standard': '标准',
-      'workbench.sessionTheme': '本会话主题',
-      'workbench.sessionThemeLock': '锁定本会话配色',
-      'workbench.sessionThemeClear': '解除本会话锁定',
-      'workbench.sessionThemeNone': '跟随项目配置',
       'workbench.flow': '任务流光',
       'workbench.files': '文件',
       'workbench.terminal': '终端',
@@ -1554,10 +1477,6 @@ window.__ModuleLoader__.load({
       'workbench.light': 'Light',
       'workbench.dark': 'Dark',
       'workbench.standard': 'Normal',
-      'workbench.sessionTheme': 'Per-session theme',
-      'workbench.sessionThemeLock': 'Lock palette for this session',
-      'workbench.sessionThemeClear': 'Unlock this session',
-      'workbench.sessionThemeNone': 'Follow project settings',
       'workbench.flow': 'Task glow',
       'workbench.files': 'Files',
       'workbench.terminal': 'Terminal',
@@ -3973,7 +3892,7 @@ window.__ModuleLoader__.load({
                     window.__PDSH_WB_PREFS__ = {
                       palette: config.workbenchPalette || 'paper',
                       mode: config.workbenchMode || 'light',
-                      scale: Number(config.workbenchScale || 1),
+                      scale: config.workbenchScale || '1',
                       heatmap: config.workbenchHeatmap === true,
                       flow: config.workbenchFlow !== false,
                       folded: config.workbenchFolded === true,
@@ -3981,21 +3900,18 @@ window.__ModuleLoader__.load({
                     saveConfig({ workbenchEnabled: value })
                   }), t('workbench.enableHint')),
                   row(t('workbench.palette'), h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
-                    Object.keys(PDSH_WORKBENCH_PALETTES).map(function (key) {
-                      return button(PDSH_WORKBENCH_PALETTE_NAMES[key] || key, function () {
-                        pdshPreviewTheme(key, undefined) // 即时预览，不必等 config.save 往返
-                        saveConfig({ workbenchPalette: key })
-                      }, { primary: (config.workbenchPalette || 'paper') === key })
+                    [['paper', '暖纸'], ['graphite', '石墨'], ['moss', '苔绿'], ['ink', '夜墨']].map(function (pair) {
+                      return button(pair[1], function () { saveConfig({ workbenchPalette: pair[0] }) }, { primary: (config.workbenchPalette || 'paper') === pair[0] })
                     })
                   )),
                   row(t('workbench.mode'), h('div', { style: { display: 'flex', gap: 4 } },
-                    button(t('workbench.light'), function () { pdshPreviewTheme(undefined, 'light'); saveConfig({ workbenchMode: 'light' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('light') } catch (e) {} }, { primary: (config.workbenchMode || 'light') === 'light' }),
-                    button(t('workbench.dark'), function () { pdshPreviewTheme(undefined, 'dark'); saveConfig({ workbenchMode: 'dark' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('dark') } catch (e) {} }, { primary: config.workbenchMode === 'dark' })
+                    button(t('workbench.light'), function () { saveConfig({ workbenchMode: 'light' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('light') } catch (e) {} }, { primary: (config.workbenchMode || 'light') === 'light' }),
+                    button(t('workbench.dark'), function () { saveConfig({ workbenchMode: 'dark' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('dark') } catch (e) {} }, { primary: config.workbenchMode === 'dark' })
                   )),
                   row(t('workbench.scale'), h('div', { style: { display: 'flex', gap: 4 } },
-                    button('紧凑', function () { saveConfig({ workbenchScale: 0.85 }) }, { primary: Number(config.workbenchScale || 1) === 0.85 }),
-                    button(t('workbench.standard'), function () { saveConfig({ workbenchScale: 1 }) }, { primary: Number(config.workbenchScale || 1) === 1 }),
-                    button('宽松', function () { saveConfig({ workbenchScale: 1.15 }) }, { primary: Number(config.workbenchScale || 1) === 1.15 })
+                    button('紧凑', function () { saveConfig({ workbenchScale: '0.85' }) }, { primary: String(config.workbenchScale || '1') === '0.85' }),
+                    button(t('workbench.standard'), function () { saveConfig({ workbenchScale: '1' }) }, { primary: String(config.workbenchScale || '1') === '1' }),
+                    button('宽松', function () { saveConfig({ workbenchScale: '1.15' }) }, { primary: String(config.workbenchScale || '1') === '1.15' })
                   )),
                   row(t('workbench.heatmap'), toggle(config.workbenchHeatmap === true, function (value) {
                     saveConfig({ workbenchHeatmap: value })
@@ -4784,67 +4700,6 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * 本会话工作台设置：开关/配色/明暗/尺寸/热力图/流光全部按会话存，
-         * 切会话各读各的，互不串味（数据走 session.theme → sessions.json）。
-         * 挂在会话作用域的面板顶部——每个会话一份。未锁定项回退到项目默认。
-         */
-        function SessionThemeControl(props) {
-          var sessionId = props && props.sessionId
-          var themeState = React.useState(null)
-          var locked = themeState[0]
-          var setLocked = themeState[1]
-          var openState = React.useState(false)
-          var open = openState[0]
-          var setOpen = openState[1]
-          React.useEffect(function () {
-            if (!sessionId) { setLocked(null); return }
-            var stopped = false
-            apiGet('session.theme', { session: sessionId }).then(function (p) {
-              if (!stopped) setLocked((p && p.theme) || null)
-            }, function () { if (!stopped) setLocked(null) })
-            return function () { stopped = true }
-          }, [sessionId])
-          // 合并一次写入：保留已有会话覆盖，只改传入的键（host 端再做白名单校验）。
-          var write = function (patch) {
-            if (!sessionId) return
-            var next = Object.assign({}, locked || {}, patch)
-            apiPost('session.theme', { session: sessionId, action: 'set', theme: next })
-              .then(function (p) {
-                if (p && p.ok) {
-                  setLocked(p.theme)
-                  if (p.theme.palette || p.theme.mode) pdshPreviewTheme(p.theme.palette, p.theme.mode)
-                }
-              })
-          }
-          var clear = function () {
-            if (!sessionId) return
-            apiPost('session.theme', { session: sessionId, action: 'clear' })
-              .then(function (p) { if (p && p.ok) { setLocked(null); pdshPreviewTheme(null, null) } })
-          }
-          var summary = locked
-            ? (locked.palette ? (PDSH_WORKBENCH_PALETTE_NAMES[locked.palette] || locked.palette) : '') + (locked.mode ? ' / ' + t(locked.mode === 'dark' ? 'workbench.dark' : 'workbench.light') : '')
-            : t('workbench.sessionThemeNone')
-          return h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 4 }, title: t('workbench.sessionTheme') },
-              button(t('workbench.sessionTheme') + ': ' + summary, function () { setOpen(!open) }, { primary: open }),
-              button(t('workbench.sessionThemeClear'), clear, { disabled: !locked }),
-            ),
-            open ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, justifyContent: 'flex-end', maxWidth: 460 } },
-              Object.keys(PDSH_WORKBENCH_PALETTES).map(function (key) {
-                return button(PDSH_WORKBENCH_PALETTE_NAMES[key] || key, function () { write({ palette: key }) }, { primary: Boolean(locked && locked.palette === key) })
-              }),
-              button(t('workbench.light'), function () { write({ mode: 'light' }) }, { primary: Boolean(locked && locked.mode === 'light') }),
-              button(t('workbench.dark'), function () { write({ mode: 'dark' }) }, { primary: Boolean(locked && locked.mode === 'dark') }),
-              button('0.85', function () { write({ scale: 0.85 }) }, { primary: Boolean(locked && locked.scale === 0.85) }),
-              button(t('workbench.standard'), function () { write({ scale: 1 }) }, { primary: Boolean(locked && locked.scale === 1) }),
-              button('1.15', function () { write({ scale: 1.15 }) }, { primary: Boolean(locked && locked.scale === 1.15) }),
-              button(t('workbench.heatmap'), function () { write({ heatmap: !(locked && locked.heatmap) }) }, { primary: Boolean(locked && locked.heatmap) }),
-              button(t('workbench.flow'), function () { write({ flow: !(locked && locked.flow) }) }, { primary: Boolean(locked && locked.flow) }),
-            ) : null,
-          )
-        }
-
-        /**
          * 侧栏那个「PowerDSH」面板：看板、会议室与工单是同一页里的三个视图。
          *
          * 一个标签、多个视图，而不是多个标签：这几块看的是同一个项目的同一份产物
@@ -4880,8 +4735,6 @@ window.__ModuleLoader__.load({
               button(t('panel.tickets'), function () {
                 setPane('tickets')
               }, { primary: pane === 'tickets', title: t('panel.tickets') }),
-              h('span', { style: { flex: 1 } }),
-              h(SessionThemeControl, { sessionId: props && props.sessionId }),
             ),
             h(
               'div',
@@ -4903,15 +4756,9 @@ window.__ModuleLoader__.load({
            主题控制入口在设置页，浮层已全部移除，不再叠加在原生界面上。 */
         function WorkbenchTheme(props) {
           var sessionId = props && props.sessionId
-          var cfgState = React.useState({ enabled: false, palette: 'paper', mode: 'light', loaded: false })
+          var cfgState = React.useState({ enabled: false, palette: 'paper', loaded: false })
           var cfg = cfgState[0]
           var setCfg = cfgState[1]
-          var sessThemeState = React.useState(null)
-          var sessTheme = sessThemeState[0]
-          var setSessTheme = sessThemeState[1]
-          var previewState = React.useState(PDSH_WB_PREVIEW)
-          var preview = previewState[0]
-          var setPreview = previewState[1]
           React.useEffect(function () {
             var stopped = false
             function pull() {
@@ -4923,59 +4770,27 @@ window.__ModuleLoader__.load({
                 setCfg({
                   enabled: c.workbenchEnabled === true,
                   palette: c.workbenchPalette || 'paper',
-                  mode: c.workbenchMode === 'dark' ? 'dark' : 'light',
                   loaded: true,
                 })
-              }, function () { if (!stopped) setCfg({ enabled: false, palette: 'paper', mode: 'light', loaded: true }) })
+              }, function () { if (!stopped) setCfg({ enabled: false, palette: 'paper', loaded: true }) })
             }
             pull()
             var timer = setInterval(pull, pollInterval(3000, 15000))
             return function () { stopped = true; clearInterval(timer) }
           }, [sessionId])
 
-          // 每会话独立设置：读取本会话的完整覆盖（session.theme），没有则为 null。
-          // 轮询以便面板里改动后本组件同步生效（另一条即时路径是预览总线）。
+          // 主题覆盖只属于当前会话：挂载时覆盖，卸载时由 cleanup 撤销。
           React.useEffect(function () {
-            if (!sessionId) { setSessTheme(null); return }
-            var stopped = false
-            function pull() {
-              apiGet('session.theme', { session: sessionId }).then(function (p) {
-                if (!stopped) setSessTheme((p && p.theme) || null)
-              }, function () { if (!stopped) setSessTheme(null) })
-            }
-            pull()
-            var timer = setInterval(pull, pollInterval(3000, 15000))
-            return function () { stopped = true; clearInterval(timer) }
-          }, [sessionId])
-
-          // 设置页即时预览：订阅内存总线，选配色/明暗时立刻生效，不等落盘往返。
-          React.useEffect(function () {
-            setPreview(PDSH_WB_PREVIEW)
-            return pdshSubscribePreview(function (next) { setPreview(next) })
-          }, [])
-
-          // 解析出本会话最终配色与明暗，并挂载/撤销主题覆盖。
-          React.useEffect(function () {
-            // enabled 会话级优先：会话锁了开/关就用它的，否则回退项目配置。
-            var enabled = (sessTheme && typeof sessTheme.enabled === 'boolean') ? sessTheme.enabled : cfg.enabled
-            if (!enabled || !cfg.loaded) return
-            var palette = (sessTheme && sessTheme.palette) ? sessTheme.palette : (preview.palette || cfg.palette || 'paper')
-            var mode = (sessTheme && sessTheme.mode) ? sessTheme.mode : (preview.mode || cfg.mode || 'light')
+            if (!cfg.enabled || !cfg.loaded) return
             var theme = null
             try { theme = ctx.theme || null } catch (e) { theme = null }
             if (!theme || typeof theme.overrideTokens !== 'function') return
-            var dispose = theme.overrideTokens('powerdsh', pdshWorkbenchThemeTokens(palette))
-            // 明暗跟随：覆盖 token 同时给 light/dark，这里把整页模式也切过去。
-            try { if (typeof theme.setTheme === 'function') theme.setTheme(mode) } catch (e) {}
-            return function () {
-              if (dispose) dispose()
-              try { if (typeof theme.setTheme === 'function') theme.setTheme(cfg.mode || 'light') } catch (e) {}
-            }
-          }, [cfg.enabled, cfg.loaded, cfg.palette, cfg.mode, sessTheme, preview.palette, preview.mode, sessionId])
+            var dispose = theme.overrideTokens('powerdsh', pdshWorkbenchThemeTokens(cfg.palette))
+            return function () { if (dispose) dispose() }
+          }, [cfg.enabled, cfg.palette, cfg.loaded, sessionId])
 
           return null
         }
-
 
         // --------------------------------------------------------- registrations
         ctx.inject(['sidebarRightTabs'], function (child) {

@@ -788,15 +788,14 @@ describe('pdsh answer cards (a fence in a reply becomes a card)', () => {
 describe('A+C workbench', () => {
   const plain = (v) => JSON.parse(JSON.stringify(v))
 
-  test('workbench is theme-only: no floating overlay, no chrome hiding', () => {
+  test('workbench theme mounts on session-scoped composer dock, not a floating overlay', () => {
     const { module } = boot()
     const mod = module.factory(() => react)
     const fake = fakeCtx()
     mod.apply(fake.ctx)
-    // 工作台只做会话级换肤：主题挂 composer.dock（会话级生效、卸载即撤销），
-    // 不注册任何 shell.overlay 假组件、不碰原生界面结构。
+    // 工作台已从 shell.overlay 浮层移除，改为会话作用域的 composer.dock。
     const overlay = fake.slots.find((slot) => slot.name === 'shell.overlay')
-    assert.equal(overlay, undefined, 'no floating overlay — workbench is theme-only')
+    assert.equal(overlay, undefined, 'no floating overlay is registered')
     const theme = fake.slots.find((slot) => slot.name === 'conversation.composer.dock' && slot.id === 'powerdsh-theme')
     assert.ok(theme, 'workbench theme is mounted on conversation.composer.dock')
     assert.equal(theme.component, 'function')
@@ -869,15 +868,6 @@ describe('A+C workbench', () => {
     for (const name of ['--dsw-alias-bg-base', '--dsw-specific-sidebar-fill', '--dsw-alias-label-primary', '--dsw-alias-state-business-primary']) {
       assert.ok(paper[name] && typeof paper[name].light === 'string' && typeof paper[name].dark === 'string', `${name} is a {light,dark} pair`)
     }
-    // 设计稿交互态 token：值来自 ac-merge.html 的 --interactive-hover/-solid，均为 {light,dark} 对。
-    assert.deepEqual(plain(paper['--dsw-alias-interactive-bg-hover']), { light: 'rgba(60,50,35,.06)', dark: 'rgba(255,240,215,.07)' })
-    assert.deepEqual(plain(paper['--dsw-alias-interactive-bg-hover-solid']), { light: '#efeade', dark: '#2e2922' })
-    assert.equal(paper['--dsw-alias-button-info-hover'].light, '#b06a4a')
-    assert.equal(paper['--dsw-alias-card-fill-hover'].light, '#ebe6da')
-    // border-l2 与 l3 不再同值（设计稿 .10 / .14 两档）。
-    assert.equal(paper['--dsw-alias-border-l2'].light, 'rgba(60,50,35,.10)')
-    assert.equal(paper['--dsw-alias-border-l3'].light, 'rgba(60,50,35,.14)')
-    assert.notDeepEqual(plain(paper['--dsw-alias-border-l2']), plain(paper['--dsw-alias-border-l3']))
   })
 
   test('pdshPayloadOf reads the result body, not the recorded call args', () => {
@@ -885,8 +875,8 @@ describe('A+C workbench', () => {
     const payloadOf = sandbox.pdshPayloadOf
     assert.equal(typeof payloadOf, 'function')
     // A settled tool-result block stores BOTH the arguments (call.argsRaw) and
-    // the result (content[*].text). args comes first in key order, so the old
-    // first-JSON-match scan handed IssueCard the arguments and it rendered null.
+    // the result (content[*].text). args comes first, so a first-JSON-match scan
+    // handed IssueCard the arguments with no `issue` and it rendered null.
     const block = {
       kind: 'tool-result',
       call: { name: 'pdsh_issue', argsRaw: JSON.stringify({ action: 'ask', title: 'T' }) },
@@ -895,33 +885,8 @@ describe('A+C workbench', () => {
     const got = payloadOf({ block })
     assert.equal(got.ok, true)
     assert.deepEqual(plain(got.issue), { id: 'x', title: 'T' }, 'the issue lives in the result, not argsRaw')
-    // preparing/start phases have no result content: fall back to any JSON.
     const pending = payloadOf({ block: { call: { argsRaw: JSON.stringify({ action: 'ask' }) } } })
     assert.deepEqual(plain(pending), { action: 'ask' })
     assert.equal(payloadOf({}), null)
-  })
-
-  test('all workbench palettes are complete in light and dark', () => {
-    const { sandbox } = boot()
-    assert.deepEqual(plain(sandbox.pdshCheckPalettes()), [], 'every palette is a complete light+dark pair with a name')
-    const vars = sandbox.pdshWorkbenchVars
-    // New palettes resolve and fall back cleanly.
-    for (const name of ['sand', 'slate']) {
-      assert.equal(typeof vars(name, 'light')['--pdsh-wb-bg'], 'string')
-      assert.equal(typeof vars(name, 'dark')['--pdsh-wb-bg'], 'string')
-    }
-  })
-
-  test('preview bus publishes instant palette/mode changes to subscribers', () => {
-    const { sandbox } = boot()
-    const seen = []
-    const unsub = sandbox.pdshSubscribePreview((next) => seen.push(plain(next)))
-    sandbox.pdshPreviewTheme('sand', 'dark')
-    assert.equal(seen.length, 1)
-    assert.equal(seen[0].palette, 'sand')
-    assert.equal(seen[0].mode, 'dark')
-    unsub()
-    sandbox.pdshPreviewTheme('slate', 'light')
-    assert.equal(seen.length, 1, 'unsubscribed listener sees nothing')
   })
 })

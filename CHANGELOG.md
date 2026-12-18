@@ -2,24 +2,6 @@
 
 ## 未发布
 
-### 回退：工作台恢复为「只换肤」
-
-- **撤销全部假浮层与隐藏原生框架**：用户指出此前在 `shell.overlay` 堆的会话列表/工具条/热力图/状态栏/侧栏外壳都是照设计稿静态 HTML 画的假组件——没有真实功能、还挡住正文；用 CSS 隐藏原生侧栏/右栏/会话头也是错的方向。已全部移除：`pdshSetWorkbenchActive`/`pdshSubscribeWorkbenchActive`、`PDSH_WB_CHROME_HIDDEN`、`installWorkbenchChrome`、`WorkbenchOverlay`、shell.overlay 注册、相关 locale 键与测试。原生界面结构完全恢复。
-- **保留**：会话级 `WorkbenchTheme`（overrideTokens 换肤）、`session.theme` 会话级设置、6 套配色与交互态 token（逐值对齐设计稿 4 套 + hover/solid/border 分档）。工作台最终形态 = 配色主题，不改界面结构。
-- **不再做 root 替换**：DSH 标 root 为 `shadows-shipped-ui`，替换后白屏且无法从界面恢复；AppFrame 实现/props 组装不导出，fork 需自实现 store 引擎协议，风险与成本远超收益。design-review.md 的警告成立。
-
-### A+C 工作台：恢复装饰浮层 + 全部设置会话级 + 设计稿交互态 token
-
-- **背景**：用户指出主题与当初设计稿（`sample_interfaces/ac-merge.html` + `design-review.md`）不一致。核对后确认：原始 4 套配色色值逐值一致，但 ① 设计稿是完整 A+C 界面（悬浮侧栏/满屏/左上指示/右上工具条），当前只剩换肤；② 设计稿 20 个配色变量，当前只映射 11 个 token；③ 设置写项目级 `.pdsh/config.json`，切会话串味。
-- **还原边界（对抗会诊三立场收敛）**：设计稿的输入框/消息流/会话列表是静态假组件，真实 DSH 由原生组件管，造第二套会坏掉真实输入。git 历史里 `WorkbenchUI`/`shell.overlay` 全历史 `-S` 零命中——"删浮层"删的是从未进 git 的版本，恢复=按设计稿重写而非 revert。结论：只做**装饰浮层 + 侧栏 rail**，不动 root slot。
-- **隐藏原生框架（用户要"不要看到原生界面"）**：用户不接受叠加装饰、也不接受 root 替换（DSH 标 shadows-shipped-ui，白屏且无法从界面恢复）。最终方案：`installWorkbenchChrome` 用 `[data-rightbar-col]` 的父级定位 AppFrame 并打标记（不硬编码哈希类名），`body[data-pdsh-wb]` 下 CSS 隐藏原生侧栏列/右栏列/拖拽把手/底栏，`grid-template-columns:0 1fr 0` 让中间对话铺满；消息流与输入框仍是原生真实组件。工具条「显示原生侧栏」开关（pdshSetChromeHidden）可临时恢复侧栏切会话/打开文件。工作台关闭或插件卸载时 disposer 撤销标记与样式。
-- **装饰浮层（方向 2）→ 视觉框架**：用户进一步要求"浮层代替原生界面"。对抗会诊（架构/CSS 两立场）确认功能替代做不到：DSH 不开放消息流渲染接口（自绘丢流式/工具调用/附件、升级即破），CSS 盖住原生会坏焦点/滚动/a11y。用户选"视觉框架替代"。`WorkbenchOverlay` 从两个胶囊扩成三栏视觉骨架：左上会话指示 + 右上工具条 + 左侧悬浮侧栏外壳（会话列表）+ 右侧热力图（workbench.data）+ 底部状态栏；中间消息区完全透明 `pointer-events:none`，原生消息流/输入仍可交互。颜色全用 `--dsw-alias-*` token 跟随换肤；工具条调 `ctx.layout.toggleSidebar()` 收侧栏到 rail 逼近满屏。新增 `pdshSetWorkbenchActive`/`pdshSubscribeWorkbenchActive` 模块级信号，让 root 浮层跟随会话级 WorkbenchTheme 激活态。
-- **全部设置会话级**：`session.theme` 端点白名单从 palette/mode 扩到 `enabled/palette/mode/scale/heatmap/flow`；侧栏 `SessionThemeControl` 扩成完整「本会话主题」面板（可折叠），读写全走 `session.theme` → `sessions.json`，切会话各读各的；`WorkbenchTheme` 的 `enabled` 也按会话优先，session.theme 拉取加轮询以便面板改动后同步生效。
-- **设计稿交互态 token（方向 3）**：色板每套补 `interactiveHover`（设计稿 rgba）/`interactiveSolid`（实色）/`border2`（l2 .10），`pdshCheckPalettes` required 同步；`pdshWorkbenchThemeTokens` 加 5 条 1:1 映射（interactive-bg-hover、interactive-bg-hover-solid、card-fill-hover、button-info-hover、button-primary-hover），border-l1/l2 用 border2、l3 用 border（设计稿 .10/.14 两档）。shadow/overlay/hovercard 语义不同不碰。
-- **测试**：client-boot 更新浮层断言（主题仍在 composer.dock、浮层在 shell.overlay）、新增激活信号与交互态 token 断言；surface 新增 session.theme 全 6 键往返与跨会话隔离。全量 920 pass / 0 fail / 1 skip，accept 133/133。
-
-
-
 ### pdsh_run 子进程隔离 + 内存硬限：OOM 不再连坐 DSH 宿主
 
 - **事故**：12-18 12:56 内核 OOM 杀掉 `lceda-pro`（pid 25605，899MB anon）。它跑在 `app-deepseek-harness-4298.scope` 里——是 08:59 另一个会话用 `pdsh_run` + `nohup` 起的嘉立创EDA，留在 DSH 的 cgroup 里。systemd 见该 scope 有进程被 OOM 杀，而该 scope `OOMPolicy=stop`（系统默认 `DefaultOOMPolicy=stop`）→ **停掉整个 DSH scope**，用户看到「DeepSeek Harness 已被 Linux 内核终止」。子进程被 OOM 杀 → 连坐宿主。
@@ -43,16 +25,6 @@
 - **locale**：zh/en 内联字典与 `locale/*.json` 同步新增 `workbench.*` 与 `settings.groupTheme` 键（locale 一致性测试强制两边相等）。
 - **测试**：`test/client-boot.test.mjs`（工作台挂在会话作用域 composer.dock、热力图等级/统计/月份分组、配色投影回落、主题 overrideTokens 映射）；`test/surface.test.mjs`（workbench.data 空集与真实 journal 聚合）。全量 884 pass / 0 fail / 1 skip，accept 129/129。
 - **生效条件**：`client.js` 改动走 client HMR；`host/surface.js`/`host/core.js` 改动需宿主重启或 HMR 重载。设置项与换肤都在 client 侧，宿主重启后重开设置页即可。
-
-### A+C 工作台主题：配色扩充 + 即时预览 + 配置一致性 + 每会话独立
-
-- **扩充配色（方向 1）**：`PDSH_WORKBENCH_PALETTES` 从 4 套扩到 6 套，新增 **沙丘 `sand`**（暖沙）与 **板岩 `slate`**（冷蓝灰），各带完整明暗双色。新增纯函数 `pdshCheckPalettes()` 校验每套色板的 light/dark 键齐全且都有显示名，配单测防止半套色板上线。配色表改为 `PDSH_WORKBENCH_PALETTE_NAMES` 驱动，设置页按钮动态生成。
-- **设置页即时预览（方向 2）**：新增模块级内存预览总线 `PDSH_WB_PREVIEW`（`pdshPreviewTheme` / `pdshSubscribePreview`）。设置页选配色/明暗时先广播预览、再落盘，换肤立即生效，不必等 `config.save` 往返与 `state` 轮询（3–15s）。`WorkbenchTheme` 订阅总线，`null` 表示清除该项、回退到项目配置。
-- **配置一致性（方向 3）**：`workbenchScale` 统一为**数字**（`DEFAULT_CONFIG` 默认 `1`，设置页存 `0.85/1/1.15`，`__PDSH_WB_PREFS__` 用 `Number()` 归一），不再有字符串 `'0.85'` 与数字混用；明暗不再只由设置页按钮顺手调 `setTheme`——`WorkbenchTheme` 组件按解析出的最终明暗调用 `ctx.theme.setTheme`，卸载时恢复，与 `workbenchMode` 真正联动。
-- **每会话独立主题（方向 4）**：新增 `session.theme` API（GET / POST `set`|`clear`），存取经 `host/core.js` 的 `writeSessionTheme`/`readSessionTheme`，落进 `sessions.json`。`WorkbenchTheme` 配色优先级：**会话锁定 > 即时预览 > 项目配置**；PowerDSH 侧栏面板顶部新增「本会话主题」控件（`SessionThemeControl`），为当前会话锁一套配色并即时生效，不影响项目配置与其他对话。
-- **修复 pdsh_issue 卡片不渲染**：根因是 `tool.call.toolview` 的 `ToolResultNode` 里 `call.argsRaw`（调用参数 JSON）在 `content`（结果 JSON）之前，旧的 `payloadOf` 取第一个能解析的 `{...}` 拿到参数对象，里面没有 `issue` → `if (!issue) return null`，卡片整个消失。改为优先解析 `block.content`，无结果时再回退整块扫描。`collectStrings`/`parseJsonStrings`/`payloadOf` 提到模块作用域（`pdshCollectStrings`/`pdshParseJsonStrings`/`pdshPayloadOf`）以便单测，新增回归测试用真实块结构（args 在前、content 在后）验证取到 `issue`。
-- **测试**：`test/client-boot.test.mjs` 新增色板完整性、预览总线、payloadOf 回归 3 例；`test/surface.test.mjs` 新增 `session.theme` 往返/清除 1 例。全量 919 pass / 0 fail / 1 skip，accept 132/132。
-- **生效条件**：`client.js` 改动走 client HMR（当前无 `pnpm run dev:web` watcher，`IssueCard` 等 client 改动需刷新页面后才会加载进 GUI）；`host/core.js`/`host/surface.js` 改动需宿主重启或 HMR 重载。
 
 ### 工具注入层去重：pdsh 已替代的 DSH 工具不进 systemPrompt
 

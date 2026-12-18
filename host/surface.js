@@ -33,8 +33,6 @@ import {
   writeJson,
   writeSessionContinueMode,
   writeSessionPref,
-  writeSessionTheme,
-  readSessionTheme,
 } from './core.js'
 import { authorizeProject, projectStatus } from './project.js'
 import { applyEdit } from './edit.js'
@@ -1015,32 +1013,6 @@ export function createHandler(ctx, hooks) {
           const root = pick('root')
           if (root) await hooks?.onProjectChanged?.(root)
           return send(res, 200, { ok: true, session: { id: sessionId, enabled } })
-        }
-        case 'session.theme': {
-          // Per-session A+C workbench settings. GET returns this session's
-          // overrides (or null); POST action=set merges a whitelist of
-          // workbench keys, action=clear removes all overrides. This is the
-          // session-scoped counterpart of the project-level config.save.
-          const sessionId = pick('session')
-          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
-          if (req.method === 'POST') {
-            const op = String(body.action ?? 'set')
-            if (op === 'clear') {
-              await writeSessionTheme(sessionId, null)
-              return send(res, 200, { ok: true, session: sessionId, theme: null })
-            }
-            const raw = body.theme && typeof body.theme === 'object' ? body.theme : {}
-            const theme = {}
-            if (typeof raw.palette === 'string' && raw.palette) theme.palette = raw.palette.slice(0, 40)
-            if (raw.mode === 'light' || raw.mode === 'dark') theme.mode = raw.mode
-            if (typeof raw.enabled === 'boolean') theme.enabled = raw.enabled
-            if (raw.scale === 0.85 || raw.scale === 1 || raw.scale === 1.15) theme.scale = raw.scale
-            if (typeof raw.heatmap === 'boolean') theme.heatmap = raw.heatmap
-            if (typeof raw.flow === 'boolean') theme.flow = raw.flow
-            await writeSessionTheme(sessionId, theme)
-            return send(res, 200, { ok: true, session: sessionId, theme })
-          }
-          return send(res, 200, { ok: true, session: sessionId, theme: await readSessionTheme(sessionId) })
         }
         case 'authorize': {
           const root = pick('root')

@@ -214,9 +214,9 @@ note: 重启后复查
 | `peakWeekendValley` | `true` | 只在 `peakCostMode` 打开时有意义：周末全天按谷价 |
 | `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
 | `workbenchEnabled` | `false` | A+C 工作台：开启后在原生界面之上叠加透明浮层（悬浮侧栏、左上会话、右上工具条）并全局换肤、可真实收起侧栏；关闭恢复 DSH 原生界面 |
-| `workbenchPalette` | `paper` | 工作台配色：`paper` / `graphite` / `moss` / `ink` / `sand` / `slate` |
+| `workbenchPalette` | `paper` | 工作台配色：`paper` / `graphite` / `moss` / `ink` |
 | `workbenchMode` | `light` | 工作台明暗：`light` / `dark` |
-| `workbenchScale` | `1` | 工作台尺寸：`0.85` / `1` / `1.15`（数字） |
+| `workbenchScale` | `1` | 工作台尺寸：`0.85` / `1` / `1.15` |
 | `workbenchHeatmap` | `false` | 新会话界面显示每日活跃热力图（近 12 周，数据来自 journal 真实轮次） |
 | `workbenchFlow` | `true` | 输入卡片任务态流光 |
 | `workbenchFolded` | `false` | 右上工具条默认折叠 |
@@ -411,10 +411,8 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 - **会话级生效**：换肤组件挂在**会话作用域**的 `conversation.composer.dock` 上——每个对话单独挂载，挂载时覆盖主题、切换或关闭对话时自动 dispose，主题**只对本次对话生效**，不会泄漏到其他对话。
 - **换肤走 DSH 官方 theme service**：通过 `ctx.theme.overrideTokens('powerdsh', { token: { light, dark } })` 覆盖 `--dsw-alias-*` / `--dsw-specific-*`，由 layout 的 ThemePresenter 内联应用到 `body.style`；dispose 即恢复原生主题。明暗切换调用官方 `ctx.theme.setTheme`。
 - **配置键读取**：组件从 `/pdsh/api?action=state` 的 `status.config` 读 `workbenchEnabled` / `workbenchPalette`（顶层 `config` 是搜索配置投影，不含工作台键，此前误读导致开关不生效）。
-- **默认关闭，设置页「主题」分组控制**：`workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置 → PowerDSH → 「主题（A+C 工作台）」分组提供开关、6 套配色（暖纸/石墨/苔绿/夜墨/沙丘/板岩）、明暗、尺寸控制；选配色/明暗通过内存预览总线即时生效，不必等落盘往返；关闭时组件返回 `null`，DSH 原生界面完全不变。
-- **每会话独立设置（全部 6 个键）**：PowerDSH 侧栏面板顶部的「本会话主题」面板可为当前会话锁定 `enabled/palette/mode/scale/heatmap/flow` 全部 6 项，覆盖项目级配置；`session.theme` API（GET / POST set|clear）把覆盖存进 `sessions.json`，切会话各读各的、互不串味，不影响项目配置与其他对话。`WorkbenchTheme` 的 `enabled` 也按会话优先。`workbenchScale` 统一为数字。
-- **工作台只做换肤，不改界面结构**：曾经试过在 `shell.overlay` 上堆假组件（会话列表/工具条/热力图/状态栏）并用 CSS 隐藏原生侧栏/右栏/会话头，但那些是照着设计稿静态 HTML 画的假 UI——没有真实功能、还挡住正文，已全部撤销。DSH 不开放消息流渲染接口，替换 root 会 shadow AppFrame 导致白屏且无法从界面恢复，所以工作台**仅换肤**：会话级 `WorkbenchTheme` 用 `overrideTokens` 覆盖配色，原生界面结构一点不动。配色逐值对齐设计稿 `sample_interfaces/ac-merge.html` 的 4 套低饱和方案（纸/石墨/苔绿/夜墨）+ 交互态（hover/solid/border 分档）。
-- **数据面**：host 保留 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死），供后续独立界面复用；浮层当前只做会话指示与工具条装饰，不消费热力图数据。
+- **默认关闭，设置页「主题」分组控制**：`workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置 → PowerDSH → 「主题（A+C 工作台）」分组提供开关、4 套配色（暖纸/石墨/苔绿/夜墨）、明暗、尺寸控制；关闭时组件返回 `null`，DSH 原生界面完全不变。
+- **数据面**：host 保留 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死），供后续独立界面复用；当前无浮层 UI 消费它。
 - **边界**：`host/surface.js` / `host/core.js` 改动需宿主 HMR 重载或重启；`client.js` 走 client HMR。
 
 ## 屏蔽 DSH 桌面更新

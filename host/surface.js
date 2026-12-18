@@ -1017,8 +1017,10 @@ export function createHandler(ctx, hooks) {
           return send(res, 200, { ok: true, session: { id: sessionId, enabled } })
         }
         case 'session.theme': {
-          // Per-session A+C theme override. GET returns the pinned theme (or
-          // null); POST with action=set persists one, action=clear removes it.
+          // Per-session A+C workbench settings. GET returns this session's
+          // overrides (or null); POST action=set merges a whitelist of
+          // workbench keys, action=clear removes all overrides. This is the
+          // session-scoped counterpart of the project-level config.save.
           const sessionId = pick('session')
           if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
           if (req.method === 'POST') {
@@ -1031,6 +1033,10 @@ export function createHandler(ctx, hooks) {
             const theme = {}
             if (typeof raw.palette === 'string' && raw.palette) theme.palette = raw.palette.slice(0, 40)
             if (raw.mode === 'light' || raw.mode === 'dark') theme.mode = raw.mode
+            if (typeof raw.enabled === 'boolean') theme.enabled = raw.enabled
+            if (raw.scale === 0.85 || raw.scale === 1 || raw.scale === 1.15) theme.scale = raw.scale
+            if (typeof raw.heatmap === 'boolean') theme.heatmap = raw.heatmap
+            if (typeof raw.flow === 'boolean') theme.flow = raw.flow
             await writeSessionTheme(sessionId, theme)
             return send(res, 200, { ok: true, session: sessionId, theme })
           }

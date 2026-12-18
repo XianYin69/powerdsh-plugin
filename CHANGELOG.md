@@ -2,6 +2,17 @@
 
 ## 未发布
 
+### A+C 工作台：恢复装饰浮层 + 全部设置会话级 + 设计稿交互态 token
+
+- **背景**：用户指出主题与当初设计稿（`sample_interfaces/ac-merge.html` + `design-review.md`）不一致。核对后确认：原始 4 套配色色值逐值一致，但 ① 设计稿是完整 A+C 界面（悬浮侧栏/满屏/左上指示/右上工具条），当前只剩换肤；② 设计稿 20 个配色变量，当前只映射 11 个 token；③ 设置写项目级 `.pdsh/config.json`，切会话串味。
+- **还原边界（对抗会诊三立场收敛）**：设计稿的输入框/消息流/会话列表是静态假组件，真实 DSH 由原生组件管，造第二套会坏掉真实输入。git 历史里 `WorkbenchUI`/`shell.overlay` 全历史 `-S` 零命中——"删浮层"删的是从未进 git 的版本，恢复=按设计稿重写而非 revert。结论：只做**装饰浮层 + 侧栏 rail**，不动 root slot。
+- **装饰浮层（方向 2）**：`WorkbenchOverlay` 挂 root 作用域 `shell.overlay`（click-through list slot，底容器 `pointer-events:none`、仅胶囊 opt-in），渲染左上会话指示 + 右上工具条；颜色全用 `--dsw-alias-*` token 自动跟随换肤。工具条调 `ctx.layout.toggleSidebar()` 收侧栏到 rail 逼近满屏。新增 `pdshSetWorkbenchActive`/`pdshSubscribeWorkbenchActive` 模块级信号，让 root 浮层跟随会话级 WorkbenchTheme 的激活态（不猜 sessionId）。聊天 absolute 满屏/悬浮侧栏与 AppFrame grid 冲突，按 design-review.md 明确不做。
+- **全部设置会话级**：`session.theme` 端点白名单从 palette/mode 扩到 `enabled/palette/mode/scale/heatmap/flow`；侧栏 `SessionThemeControl` 扩成完整「本会话主题」面板（可折叠），读写全走 `session.theme` → `sessions.json`，切会话各读各的；`WorkbenchTheme` 的 `enabled` 也按会话优先，session.theme 拉取加轮询以便面板改动后同步生效。
+- **设计稿交互态 token（方向 3）**：色板每套补 `interactiveHover`（设计稿 rgba）/`interactiveSolid`（实色）/`border2`（l2 .10），`pdshCheckPalettes` required 同步；`pdshWorkbenchThemeTokens` 加 5 条 1:1 映射（interactive-bg-hover、interactive-bg-hover-solid、card-fill-hover、button-info-hover、button-primary-hover），border-l1/l2 用 border2、l3 用 border（设计稿 .10/.14 两档）。shadow/overlay/hovercard 语义不同不碰。
+- **测试**：client-boot 更新浮层断言（主题仍在 composer.dock、浮层在 shell.overlay）、新增激活信号与交互态 token 断言；surface 新增 session.theme 全 6 键往返与跨会话隔离。全量 920 pass / 0 fail / 1 skip，accept 133/133。
+
+
+
 ### pdsh_run 子进程隔离 + 内存硬限：OOM 不再连坐 DSH 宿主
 
 - **事故**：12-18 12:56 内核 OOM 杀掉 `lceda-pro`（pid 25605，899MB anon）。它跑在 `app-deepseek-harness-4298.scope` 里——是 08:59 另一个会话用 `pdsh_run` + `nohup` 起的嘉立创EDA，留在 DSH 的 cgroup 里。systemd 见该 scope 有进程被 OOM 杀，而该 scope `OOMPolicy=stop`（系统默认 `DefaultOOMPolicy=stop`）→ **停掉整个 DSH scope**，用户看到「DeepSeek Harness 已被 Linux 内核终止」。子进程被 OOM 杀 → 连坐宿主。

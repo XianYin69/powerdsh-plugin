@@ -412,8 +412,9 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 - **换肤走 DSH 官方 theme service**：通过 `ctx.theme.overrideTokens('powerdsh', { token: { light, dark } })` 覆盖 `--dsw-alias-*` / `--dsw-specific-*`，由 layout 的 ThemePresenter 内联应用到 `body.style`；dispose 即恢复原生主题。明暗切换调用官方 `ctx.theme.setTheme`。
 - **配置键读取**：组件从 `/pdsh/api?action=state` 的 `status.config` 读 `workbenchEnabled` / `workbenchPalette`（顶层 `config` 是搜索配置投影，不含工作台键，此前误读导致开关不生效）。
 - **默认关闭，设置页「主题」分组控制**：`workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置 → PowerDSH → 「主题（A+C 工作台）」分组提供开关、6 套配色（暖纸/石墨/苔绿/夜墨/沙丘/板岩）、明暗、尺寸控制；选配色/明暗通过内存预览总线即时生效，不必等落盘往返；关闭时组件返回 `null`，DSH 原生界面完全不变。
-- **每会话独立主题**：PowerDSH 侧栏面板顶部的「本会话主题」可为当前会话锁定一套配色，覆盖项目级 `workbenchPalette`；`session.theme` API（GET / POST set|clear）把锁定存进 `sessions.json`，切会话各读各的，不影响项目配置与其他对话。`workbenchScale` 统一为数字。
-- **数据面**：host 保留 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死），供后续独立界面复用；当前无浮层 UI 消费它。
+- **每会话独立设置（全部 6 个键）**：PowerDSH 侧栏面板顶部的「本会话主题」面板可为当前会话锁定 `enabled/palette/mode/scale/heatmap/flow` 全部 6 项，覆盖项目级配置；`session.theme` API（GET / POST set|clear）把覆盖存进 `sessions.json`，切会话各读各的、互不串味，不影响项目配置与其他对话。`WorkbenchTheme` 的 `enabled` 也按会话优先。`workbenchScale` 统一为数字。
+- **A+C 装饰浮层（已恢复）**：按设计稿 `sample_interfaces/ac-merge.html` 恢复左上会话指示、右上工具条两处装饰胶囊，挂在 root 作用域的 `shell.overlay`（click-through list slot，底容器 `pointer-events:none`、仅胶囊可点）；颜色全用 `--dsw-alias-*` token，自动跟随换肤。工具条按钮调 `ctx.layout.toggleSidebar()` 收侧栏到 rail 逼近满屏。**不造第二套输入框/消息流/会话列表**（那是设计稿里的假组件），聊天 absolute 满屏与悬浮侧栏与 AppFrame grid 冲突，按 design-review.md 的高风险路径明确不做——这些真实交互仍归 DSH 原生组件。
+- **数据面**：host 保留 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死），供后续独立界面复用；浮层当前只做会话指示与工具条装饰，不消费热力图数据。
 - **边界**：`host/surface.js` / `host/core.js` 改动需宿主 HMR 重载或重启；`client.js` 走 client HMR。
 
 ## 屏蔽 DSH 桌面更新

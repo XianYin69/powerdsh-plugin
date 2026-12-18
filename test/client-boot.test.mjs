@@ -793,14 +793,33 @@ describe('A+C workbench', () => {
     const mod = module.factory(() => react)
     const fake = fakeCtx()
     mod.apply(fake.ctx)
-    // 工作台已从 shell.overlay 浮层移除，改为会话作用域的 composer.dock。
+    // 主题换肤仍挂在会话作用域的 composer.dock（会话级生效、卸载即撤销）；
+    // A+C 装饰浮层是独立一层，挂 root 作用域的 shell.overlay，两者并存。
     const overlay = fake.slots.find((slot) => slot.name === 'shell.overlay')
-    assert.equal(overlay, undefined, 'no floating overlay is registered')
+    assert.ok(overlay, 'the A+C decorative overlay is registered on shell.overlay')
+    assert.equal(overlay.id, 'powerdsh-workbench-overlay')
+    assert.equal(overlay.component, 'function')
     const theme = fake.slots.find((slot) => slot.name === 'conversation.composer.dock' && slot.id === 'powerdsh-theme')
     assert.ok(theme, 'workbench theme is mounted on conversation.composer.dock')
     assert.equal(theme.component, 'function')
     // 既有槽位的 id/order 断言仍然成立（工作台没有挤掉它们）。
     assert.equal(fake.slots.filter((s) => s.name === 'settings.section')[0].order, 26)
+  })
+
+  test('workbench active signal flips the overlay on and off', () => {
+    const { sandbox } = boot()
+    const setActive = sandbox.pdshSetWorkbenchActive
+    const listeners = []
+    const unsub = sandbox.pdshSubscribeWorkbenchActive((v) => listeners.push(v))
+    assert.equal(sandbox.PDSH_WB_ACTIVE, false, 'inactive by default')
+    setActive(true)
+    setActive(true) // idempotent: second call must not re-notify
+    assert.deepEqual(listeners, [true], 'exactly one true notification')
+    setActive(false)
+    assert.deepEqual(listeners, [true, false])
+    unsub()
+    setActive(true)
+    assert.equal(listeners.length, 2, 'unsubscribed listener sees nothing')
   })
 
   test('pdshHeatLevel maps counts into 0..4, zero/junk -> 0', () => {

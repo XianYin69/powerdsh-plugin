@@ -695,6 +695,26 @@ function pdshSubscribePreview(fn) {
 }
 
 /**
+ * 工作台"激活"信号：会话级 WorkbenchTheme 在应用主题时置 true、未激活或已
+ * 撤销时置 false；root 级的 WorkbenchOverlay 订阅它来决定是否显示装饰浮层，
+ * 避免 root 组件去猜当前是哪个会话、有没有锁定开关。
+ */
+var PDSH_WB_ACTIVE = false
+var pdshWbActiveListeners = []
+function pdshSetWorkbenchActive(active) {
+  if (PDSH_WB_ACTIVE === Boolean(active)) return
+  PDSH_WB_ACTIVE = Boolean(active)
+  pdshWbActiveListeners.slice().forEach(function (fn) { try { fn(PDSH_WB_ACTIVE) } catch (e) {} })
+}
+function pdshSubscribeWorkbenchActive(fn) {
+  pdshWbActiveListeners.push(fn)
+  return function () {
+    var i = pdshWbActiveListeners.indexOf(fn)
+    if (i >= 0) pdshWbActiveListeners.splice(i, 1)
+  }
+}
+
+/**
  * Every palette must define a complete light+dark pair with the same key set.
  * Returns a list of human-readable problems (empty = healthy); used by tests
  * so a half-filled new palette cannot ship with a missing token.
@@ -1184,6 +1204,10 @@ window.__ModuleLoader__.load({
       'workbench.more': '多',
       'workbench.noSession': '无会话',
       'workbench.enterHint': '给 DSH 发消息…',
+      'workbench.overlayHint': 'A+C 工作台浮层：收起侧栏后左上显示当前会话、右上显示工具条',
+      'workbench.overlayTools': '工具',
+      'workbench.overlayCollapse': '收起侧栏',
+      'workbench.overlayExpand': '展开侧栏',
       'workbench.palette': '界面配色',
       'workbench.mode': '明暗',
       'workbench.scale': '尺寸',
@@ -1548,6 +1572,10 @@ window.__ModuleLoader__.load({
       'workbench.more': 'More',
       'workbench.noSession': 'No sessions',
       'workbench.enterHint': 'Message DSH…',
+      'workbench.overlayHint': 'A+C overlay: session indicator top-left, tool rail top-right after collapsing the sidebar',
+      'workbench.overlayTools': 'Tools',
+      'workbench.overlayCollapse': 'Collapse sidebar',
+      'workbench.overlayExpand': 'Expand sidebar',
       'workbench.palette': 'Palette',
       'workbench.mode': 'Theme',
       'workbench.scale': 'Size',
@@ -4784,14 +4812,18 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * 会话主题锁：在当前会话锁定一套配色/明暗，覆盖项目级设置。
-         * 挂在会话作用域的面板顶部——每个会话一份，切会话即读各自的锁定。
+         * 本会话工作台设置：开关/配色/明暗/尺寸/热力图/流光全部按会话存，
+         * 切会话各读各的，互不串味（数据走 session.theme → sessions.json）。
+         * 挂在会话作用域的面板顶部——每个会话一份。未锁定项回退到项目默认。
          */
         function SessionThemeControl(props) {
           var sessionId = props && props.sessionId
           var themeState = React.useState(null)
           var locked = themeState[0]
           var setLocked = themeState[1]
+          var openState = React.useState(false)
+          var open = openState[0]
+          var setOpen = openState[1]
           React.useEffect(function () {
             if (!sessionId) { setLocked(null); return }
             var stopped = false
@@ -4800,24 +4832,43 @@ window.__ModuleLoader__.load({
             }, function () { if (!stopped) setLocked(null) })
             return function () { stopped = true }
           }, [sessionId])
-          var write = function (theme) {
+          // 合并一次写入：保留已有会话覆盖，只改传入的键（host 端再做白名单校验）。
+          var write = function (patch) {
             if (!sessionId) return
-            apiPost('session.theme', { session: sessionId, action: 'set', theme: theme })
-              .then(function (p) { if (p && p.ok) { setLocked(p.theme); pdshPreviewTheme(p.theme.palette, p.theme.mode) } })
+            var next = Object.assign({}, locked || {}, patch)
+            apiPost('session.theme', { session: sessionId, action: 'set', theme: next })
+              .then(function (p) {
+                if (p && p.ok) {
+                  setLocked(p.theme)
+                  if (p.theme.palette || p.theme.mode) pdshPreviewTheme(p.theme.palette, p.theme.mode)
+                }
+              })
           }
           var clear = function () {
             if (!sessionId) return
             apiPost('session.theme', { session: sessionId, action: 'clear' })
               .then(function (p) { if (p && p.ok) { setLocked(null); pdshPreviewTheme(null, null) } })
           }
-          return h('div', { style: { display: 'flex', alignItems: 'center', gap: 4 }, title: t('workbench.sessionTheme') },
-            h('span', { style: { fontSize: 11, color: C.sub } }, t('workbench.sessionTheme') + ': ' + (locked ? (PDSH_WORKBENCH_PALETTE_NAMES[locked.palette] || locked.palette) : t('workbench.sessionThemeNone'))),
-            Object.keys(PDSH_WORKBENCH_PALETTES).map(function (key) {
-              return button(PDSH_WORKBENCH_PALETTE_NAMES[key] || key, function () {
-                write({ palette: key, mode: locked && locked.mode ? locked.mode : 'light' })
-              }, { primary: Boolean(locked && locked.palette === key) })
-            }),
-            button(t('workbench.sessionThemeClear'), clear, { disabled: !locked }),
+          var summary = locked
+            ? (locked.palette ? (PDSH_WORKBENCH_PALETTE_NAMES[locked.palette] || locked.palette) : '') + (locked.mode ? ' / ' + t(locked.mode === 'dark' ? 'workbench.dark' : 'workbench.light') : '')
+            : t('workbench.sessionThemeNone')
+          return h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 4 }, title: t('workbench.sessionTheme') },
+              button(t('workbench.sessionTheme') + ': ' + summary, function () { setOpen(!open) }, { primary: open }),
+              button(t('workbench.sessionThemeClear'), clear, { disabled: !locked }),
+            ),
+            open ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, justifyContent: 'flex-end', maxWidth: 460 } },
+              Object.keys(PDSH_WORKBENCH_PALETTES).map(function (key) {
+                return button(PDSH_WORKBENCH_PALETTE_NAMES[key] || key, function () { write({ palette: key }) }, { primary: Boolean(locked && locked.palette === key) })
+              }),
+              button(t('workbench.light'), function () { write({ mode: 'light' }) }, { primary: Boolean(locked && locked.mode === 'light') }),
+              button(t('workbench.dark'), function () { write({ mode: 'dark' }) }, { primary: Boolean(locked && locked.mode === 'dark') }),
+              button('0.85', function () { write({ scale: 0.85 }) }, { primary: Boolean(locked && locked.scale === 0.85) }),
+              button(t('workbench.standard'), function () { write({ scale: 1 }) }, { primary: Boolean(locked && locked.scale === 1) }),
+              button('1.15', function () { write({ scale: 1.15 }) }, { primary: Boolean(locked && locked.scale === 1.15) }),
+              button(t('workbench.heatmap'), function () { write({ heatmap: !(locked && locked.heatmap) }) }, { primary: Boolean(locked && locked.heatmap) }),
+              button(t('workbench.flow'), function () { write({ flow: !(locked && locked.flow) }) }, { primary: Boolean(locked && locked.flow) }),
+            ) : null,
           )
         }
 
@@ -4910,14 +4961,19 @@ window.__ModuleLoader__.load({
             return function () { stopped = true; clearInterval(timer) }
           }, [sessionId])
 
-          // 每会话独立主题：读取本会话锁定的配色（session.theme），没有则为 null。
+          // 每会话独立设置：读取本会话的完整覆盖（session.theme），没有则为 null。
+          // 轮询以便面板里改动后本组件同步生效（另一条即时路径是预览总线）。
           React.useEffect(function () {
             if (!sessionId) { setSessTheme(null); return }
             var stopped = false
-            apiGet('session.theme', { session: sessionId }).then(function (p) {
-              if (!stopped) setSessTheme((p && p.theme) || null)
-            }, function () { if (!stopped) setSessTheme(null) })
-            return function () { stopped = true }
+            function pull() {
+              apiGet('session.theme', { session: sessionId }).then(function (p) {
+                if (!stopped) setSessTheme((p && p.theme) || null)
+              }, function () { if (!stopped) setSessTheme(null) })
+            }
+            pull()
+            var timer = setInterval(pull, pollInterval(3000, 15000))
+            return function () { stopped = true; clearInterval(timer) }
           }, [sessionId])
 
           // 设置页即时预览：订阅内存总线，选配色/明暗时立刻生效，不等落盘往返。
@@ -4928,7 +4984,10 @@ window.__ModuleLoader__.load({
 
           // 解析出本会话最终配色与明暗，并挂载/撤销主题覆盖。
           React.useEffect(function () {
-            if (!cfg.enabled || !cfg.loaded) return
+            // enabled 会话级优先：会话锁了开/关就用它的，否则回退项目配置。
+            var enabled = (sessTheme && typeof sessTheme.enabled === 'boolean') ? sessTheme.enabled : cfg.enabled
+            if (!enabled || !cfg.loaded) { pdshSetWorkbenchActive(false); return }
+            pdshSetWorkbenchActive(true)
             var palette = (sessTheme && sessTheme.palette) ? sessTheme.palette : (preview.palette || cfg.palette || 'paper')
             var mode = (sessTheme && sessTheme.mode) ? sessTheme.mode : (preview.mode || cfg.mode || 'light')
             var theme = null
@@ -4939,11 +4998,67 @@ window.__ModuleLoader__.load({
             try { if (typeof theme.setTheme === 'function') theme.setTheme(mode) } catch (e) {}
             return function () {
               if (dispose) dispose()
+              pdshSetWorkbenchActive(false)
               try { if (typeof theme.setTheme === 'function') theme.setTheme(cfg.mode || 'light') } catch (e) {}
             }
           }, [cfg.enabled, cfg.loaded, cfg.palette, cfg.mode, sessTheme, preview.palette, preview.mode, sessionId])
 
           return null
+        }
+
+        /**
+         * A+C 装饰浮层（设计稿的"左上会话指示 + 右上工具条 + 底部状态栏"）。
+         * 挂在 root 作用域的 shell.overlay（click-through list slot）：底容器
+         * pointer-events:none，只有小胶囊 opt-in 点击，绝不挡住原生界面。
+         * 输入/消息/会话列表仍由 DSH 原生组件负责——这里只做视觉框架，
+         * 颜色全部用 --dsw-alias-* token，自动跟随 WorkbenchTheme 的换肤。
+         * "满屏"上限：工具条按钮调 ctx.layout.toggleSidebar() 收侧栏到 rail，
+         * 不做聊天 absolute 满屏（AppFrame grid 硬约束，见 design-review.md）。
+         */
+        function WorkbenchOverlay() {
+          var activeState = React.useState(PDSH_WB_ACTIVE)
+          var active = activeState[0]
+          var setActive = activeState[1]
+          var infoState = React.useState({ title: '', root: '' })
+          var info = infoState[0]
+          var setInfo = infoState[1]
+          React.useEffect(function () {
+            setActive(PDSH_WB_ACTIVE)
+            return pdshSubscribeWorkbenchActive(function (next) { setActive(next) })
+          }, [])
+          React.useEffect(function () {
+            if (!active) return
+            var stopped = false
+            apiGet('state').then(function (p) {
+              if (stopped) return
+              var sessions = (p && p.sessions) || []
+              var status = (p && p.status) || {}
+              var current = sessions.find(function (s) { return s && s.active }) || sessions[0]
+              setInfo({ title: (current && (current.title || current.name)) || t('workbench.noSession'), root: status.root || '' })
+            }, function () {})
+            return function () { stopped = true }
+          }, [active])
+          if (!active) return null
+          var toggleSidebar = function () {
+            try { if (ctx.layout && typeof ctx.layout.toggleSidebar === 'function') ctx.layout.toggleSidebar() } catch (e) {}
+          }
+          var pill = {
+            display: 'flex', alignItems: 'center', gap: 6,
+            padding: '5px 10px', border: '0.5px solid var(--dsw-alias-border-l3)',
+            borderRadius: 12, background: 'var(--dsw-alias-bg-layer-1)',
+            color: 'var(--dsw-alias-label-secondary)', fontSize: 12,
+            boxShadow: 'var(--dsw-shadow-lv1)', pointerEvents: 'auto',
+          }
+          return h('div', { style: { position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 60, fontFamily: 'inherit' } },
+            h('div', { style: Object.assign({}, pill, { position: 'absolute', top: 12, left: 16, maxWidth: 260 }), title: t('workbench.overlayHint') },
+              h('span', { style: { color: 'var(--dsw-alias-state-business-primary)' } }, '◈'),
+              h('span', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, info.title || t('workbench.noSession')),
+            ),
+            h('div', { style: Object.assign({}, pill, { position: 'absolute', top: 12, right: 16 }) },
+              h('span', { style: { color: 'var(--dsw-alias-label-caption)' } }, t('workbench.overlayTools')),
+              button(t('workbench.overlayCollapse'), toggleSidebar, { primary: true }),
+            ),
+          )
         }
 
         // --------------------------------------------------------- registrations
@@ -5016,6 +5131,14 @@ window.__ModuleLoader__.load({
           return ctx.slots.register(
             { name: 'conversation.composer.dock', id: 'powerdsh-theme', order: 902, locale: NS },
             WorkbenchTheme,
+          )
+        })
+
+        // A+C 装饰浮层：root 作用域的 click-through 层，跟随 WorkbenchTheme 的激活信号。
+        ctx.slots.inject('shell.overlay', function () {
+          return ctx.slots.register(
+            { name: 'shell.overlay', id: 'powerdsh-workbench-overlay', order: 5, locale: NS },
+            WorkbenchOverlay,
           )
         })
 

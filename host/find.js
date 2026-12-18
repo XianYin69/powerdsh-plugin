@@ -1,12 +1,18 @@
 /**
  * pdsh_find：离线查找文件、目录和文件中的内容。
  *
- * 全部流式遍历（fs.readdir 逐条处理，不物化路径数组），跳过依赖与产物目录，
- * 对条数与深度设上限——大仓库不会扫成一次内存爆炸。与 pdsh_code_map 的区别：
+ * 性能设计（2026-12-18 修）：
+ *   - 目录用 fs.opendir 流式迭代，不 readdir 整数组、不 sort——大目录不物化路径数组；
+ *   - 内容用 createReadStream + readline 逐行匹配，边读累计字节、超上限即停，
+ *     不整文件 readFile、不 split 出全部行——大文件不等内存；
+ *   - 不额外 fs.stat：Dirent 已区分文件/目录，size 由流式字节计数兜底。
+ * 对条数与深度设上限，跳过依赖与产物目录。与 pdsh_code_map 的区别：
  * map 给「代码文件的符号地图」，find 给「按名或按内容找具体路径」。
  */
-import fs from 'node:fs/promises'
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
 import path from 'node:path'
+import readline from 'node:readline'
 
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', '.pdsh', 'dist', 'build', 'out', 'vendor', '.venv', 'venv',
@@ -37,25 +43,41 @@ function toMatcher(pattern, { literal = false } = {}) {
   }
 }
 
-/** 逐条匹配：name 对文件/目录名，content 对文件内容（命中带行号）。 */
 function nameMatch(name, matcher) {
   if (!matcher) return true
   return matcher.test(name)
 }
 
-async function readLinesWithNumbers(file, maxBytes, matcher) {
-  let text
-  try {
-    const stat = await fs.stat(file)
-    if (stat.size > maxBytes) return []
-    text = await fs.readFile(file, 'utf8')
-  } catch {
-    return []
-  }
-  const lines = text.split(/\r?\n/)
+/**
+ * 流式逐行匹配文件内容：命中带行号，单文件读完或超 maxBytes 即止。
+ * 用 readline 而非整文件读入，避免大文件把内容物化进内存。
+ */
+async function findLines(file, maxBytes, matcher) {
   const hits = []
-  for (let i = 0; i < lines.length; i += 1) {
-    if (matcher.test(lines[i])) hits.push({ line: i + 1, text: lines[i].slice(0, 200) })
+  let bytes = 0
+  let lineNo = 0
+  let stream
+  try {
+    stream = fs.createReadStream(file, { encoding: 'utf8' })
+  } catch {
+    return hits
+  }
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
+  try {
+    for await (const line of rl) {
+      lineNo += 1
+      bytes += Buffer.byteLength(line, 'utf8') + 1
+      if (bytes > maxBytes) break
+      if (matcher.test(line)) {
+        hits.push({ line: lineNo, text: line.slice(0, 200) })
+        if (hits.length >= 1000) break // 单文件命中上限，防止病态文件刷屏
+      }
+    }
+  } catch {
+    // 读失败（权限/二进制等）就当这个文件没命中，不让整体失败。
+  } finally {
+    rl.close()
+    stream.destroy()
   }
   return hits
 }
@@ -84,47 +106,53 @@ export async function findInRoot(root, opts = {}) {
   let truncated = false
   let scanned = 0
 
+  const push = (item) => {
+    results.push(item)
+    if (results.length >= maxResults) truncated = true
+  }
+
   async function walk(dir, depth) {
     if (truncated || depth > maxDepth) return
-    let entries
+    let dirHandle
     try {
-      entries = await fs.readdir(dir, { withFileTypes: true })
+      dirHandle = await fsp.opendir(dir)
     } catch {
       return
     }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    for (const entry of entries) {
-      if (truncated) return
-      if (!includeHidden && (entry.name.startsWith('.') || isSkipDir(entry.name))) continue
-      const full = path.join(dir, entry.name)
-      const rel = path.relative(root, full).split(path.sep).join('/')
-      const isDir = entry.isDirectory()
-      const isFile = entry.isFile()
-      if (!isDir && !isFile) continue
+    try {
+      for await (const entry of dirHandle) {
+        if (truncated) break
+        if (!includeHidden && (entry.name.startsWith('.') || isSkipDir(entry.name))) continue
+        const full = path.join(dir, entry.name)
+        const rel = path.relative(root, full).split(path.sep).join('/')
+        const isDir = entry.isDirectory()
+        const isFile = entry.isFile()
+        if (!isDir && !isFile) continue
 
-      if (isDir) {
-        if (Boolean(namePattern) && type !== 'file' && nameMatch(entry.name, nameMatcher)) {
-          results.push({ path: rel, type: 'dir' })
-          if (results.length >= maxResults) { truncated = true; return }
+        if (isDir) {
+          if (namePattern && type !== 'file' && nameMatch(entry.name, nameMatcher)) {
+            push({ path: rel, type: 'dir' })
+            if (truncated) break
+          }
+          await walk(full, depth + 1)
+          continue
         }
-        await walk(full, depth + 1)
-        continue
-      }
 
-      // 文件：先看名，再按需看内容
-      const nameOk = Boolean(namePattern) && type !== 'dir' && nameMatch(entry.name, nameMatcher)
-      if (nameOk) {
-        results.push({ path: rel, type: 'file' })
-        if (results.length >= maxResults) { truncated = true; return }
-      }
-      if (contentMatcher) {
-        const hits = await readLinesWithNumbers(full, maxFileBytes, contentMatcher)
-        if (hits.length) {
-          results.push({ path: rel, type: 'file', content: hits })
-          if (results.length >= maxResults) { truncated = true; return }
+        if (namePattern && type !== 'dir' && nameMatch(entry.name, nameMatcher)) {
+          push({ path: rel, type: 'file' })
+          if (truncated) break
         }
+        if (contentMatcher) {
+          const hits = await findLines(full, maxFileBytes, contentMatcher)
+          if (hits.length) {
+            push({ path: rel, type: 'file', content: hits })
+            if (truncated) break
+          }
+        }
+        scanned += 1
       }
-      scanned += 1
+    } finally {
+      await dirHandle.close().catch(() => {})
     }
   }
 

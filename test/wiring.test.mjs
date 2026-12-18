@@ -442,7 +442,7 @@ describe('wire()', () => {
     wire(ctx, {})
     recorded.listeners['agent/created']({ agent })
     assert.equal(recorded.restrictions.length, 1, '挂了一次 agent 作用域 restrict')
-    assert.deepEqual(recorded.restrictions[0].deny, ['web_search', 'web_fetch', 'glob', 'grep', 'read'], 'deny pdsh 已替代的工具')
+    assert.deepEqual(recorded.restrictions[0].deny, ['web_search', 'web_fetch', 'glob', 'grep', 'read', 'todo_write', 'get_goal', 'create_goal', 'update_goal'], 'deny pdsh 已替代的工具')
     assert.equal(recorded.restrictions[0].allow, undefined, '用 deny 而非 allow：新工具默认不误伤')
   })
 

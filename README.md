@@ -58,7 +58,7 @@
 
 ### 工具（面向智能体）
 
-> **联网统一走 pdsh**：DSH 自带的 `web_search` / `web_fetch` 走 DeepSeek base URL 的 `/v1/tools/search`，欠费时整个请求 402。PowerDSH 在 `agent/created` 里对每个 agent 做 `tools.restrict({deny:[...]})`，把 pdsh 已替代的工具**从工具注入面直接摘掉**（schema 不进 systemPrompt，不是调用时才拒）；执行层 guard 是第二道闸。外部搜索/求解用 `pdsh_search`（`mode=search` 搜网页、`mode=solve` 求解）、抓页面用 `pdsh_fetch`、浏览器操作用 `pdsh_run {browser:{...}}`（无独立 `pdsh_browser` 工具）。清单见 `PDSH_REPLACED_HOST_TOOLS`：web_search/web_fetch → pdsh_search/pdsh_fetch、glob/grep → pdsh_find、read → pdsh_file(read)；无替代物的内置工具（todo/subagent/ask_user/skill/present/read_image/write 等）仍照常注入。
+> **联网统一走 pdsh**：DSH 自带的 `web_search` / `web_fetch` 走 DeepSeek base URL 的 `/v1/tools/search`，欠费时整个请求 402。PowerDSH 在 `agent/created` 里对每个 agent 做 `tools.restrict({deny:[...]})`，把 pdsh 已替代的工具**从工具注入面直接摘掉**（schema 不进 systemPrompt，不是调用时才拒）；执行层 guard 是第二道闸。外部搜索/求解用 `pdsh_search`（`mode=search` 搜网页、`mode=solve` 求解）、抓页面用 `pdsh_fetch`、浏览器操作用 `pdsh_run {browser:{...}}`（无独立 `pdsh_browser` 工具）。清单见 `PDSH_REPLACED_HOST_TOOLS`：web_search/web_fetch → pdsh_search/pdsh_fetch、glob/grep → pdsh_find、read → pdsh_file(read)、todo_write → pdsh_ticket、get_goal/create_goal/update_goal → pdsh_ticket/pdsh_meeting；无替代物的内置工具（subagent/ask_user/skill/present/read_image/write 等）仍照常注入。`exit_plan_mode` 是宿主评审闸门，故意不屏蔽——规划改用 pdsh_ticket 记录计划、pdsh_multimind 评审，但批准闸门保留。
 
 | 工具 | 作用 |
 |---|---|

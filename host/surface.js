@@ -1370,10 +1370,12 @@ const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 
  *   2. 执行层 `guardDecision`——即使别的 preset 把工具带回来也拒调用。
  * 替代关系（见 REPLACEMENT_HINT）：
  *   web_search/web_fetch → pdsh_search/pdsh_fetch（DSH 联网走 DeepSeek base URL，欠费 402）；
- *   glob/grep → pdsh_find（流式查找，跳过依赖目录）；read → pdsh_file（行段读取）。
- * write/read_image/todo/subagent/ask_user/skill/present 等无完全等价物或不可替代，不在此列。
+ *   glob/grep → pdsh_find（流式查找，跳过依赖目录）；read → pdsh_file（行段读取）；
+ *   todo_write → pdsh_ticket；get_goal/create_goal/update_goal → pdsh_ticket/pdsh_meeting。
+ * write/read_image/subagent/ask_user/skill/present 等无替代物或不可替代，不在此列。
+ * 注意：exit_plan_mode 是宿主评审闸门，故意不 deny（deny 会造成有指引无闸门）。
  */
-export const PDSH_REPLACED_HOST_TOOLS = ['web_search', 'web_fetch', 'glob', 'grep', 'read']
+export const PDSH_REPLACED_HOST_TOOLS = ['web_search', 'web_fetch', 'glob', 'grep', 'read', 'todo_write', 'get_goal', 'create_goal', 'update_goal']
 const DISABLED_HOST_TOOLS = new Set(PDSH_REPLACED_HOST_TOOLS)
 const REPLACEMENT_HINT = {
   web_search: 'pdsh_search / pdsh_fetch（DSH 自带联网走 DeepSeek base URL，欠费会 402）',
@@ -1381,6 +1383,10 @@ const REPLACEMENT_HINT = {
   glob: 'pdsh_find（按文件名/目录名查找，流式、跳过依赖目录）',
   grep: 'pdsh_find（按文件内容查找，带行号）',
   read: 'pdsh_file {action:"read"}（项目内相对路径读行段）',
+  todo_write: 'pdsh_ticket（待办用工单 open→doing→done 跟踪）',
+  get_goal: 'pdsh_ticket / pdsh_meeting（长期目标用工单+会议记录）',
+  create_goal: 'pdsh_ticket / pdsh_meeting（长期目标用工单+会议记录）',
+  update_goal: 'pdsh_ticket / pdsh_meeting（长期目标用工单+会议记录）',
 }
 
 export function guardDecision(toolName, mode) {

@@ -10,6 +10,7 @@ import {
   commitPathsToBranch,
   configPath,
   dshHome,
+  ensureBranch,
   estimateTokens,
   git,
   globalDir,
@@ -45,11 +46,12 @@ import { createBackup, extractPlugins, listBackups, listOrphans, pluginRoots, pr
 import { createRetryController, readRetryConfig, writeRetryConfig } from './retry.js'
 import { buildCodeMap, loadCodeMap, saveCodeMap, sliceFile } from './codemap.js'
 import { estimateUsage, extractUsage } from './tokens.js'
-import { DEFAULT_SHELL, SHELL_NAMES, formatExec, resetShellState, runProgram } from './exec.js'
+import { DEFAULT_SHELL, SHELL_NAMES, configureExec, formatExec, resetShellState, runProgram } from './exec.js'
 import { createExecGuard, formatBlocked } from './exec-guard.js'
 import {
   createRepeatGuard,
   repeatGuardLine,
+  repeatRecoveryDecision,
   repetitionRecoveryDirective,
 } from './repetition-guard.js'
 import { formatPolicyBlock, formatPolicyWarnings, scanCode } from './exec-policy.js'
@@ -738,6 +740,8 @@ export function createHandler(ctx, hooks) {
             },
             repeat: {
               ...repeatDebug,
+              recoveryMax: repeatGuard.limit.recoveryMaxRounds,
+              recoveryUsed: Object.fromEntries(repeatRecoveryRounds),
               limit: repeatGuard.limit,
               snapshot: sessionId ? repeatGuard.snapshot(sessionId) : repeatGuard.snapshot(),
               line: repeatGuardLine({ snapshot: sessionId ? repeatGuard.snapshot(sessionId) : repeatGuard.snapshot() }),
@@ -1234,6 +1238,55 @@ export function createHandler(ctx, hooks) {
           const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: update config`)
           await hooks?.onProjectChanged?.(root)
           return send(res, 200, { ok: true, config: next, commit, accepted, rejected })
+        }
+        case 'workbench.data': {
+          // A+C 工作台的数据面：会话列表 + 近 12 周每日活跃热力图。
+          // 全部从项目 .pdsh 的真实文件统计，不返回假数据；无项目时返回空集。
+          const wbRoot = pick('root')
+          if (!wbRoot) return send(res, 200, { ok: false, reason: 'no project root could be resolved', sessions: [], heatmap: [] })
+          try {
+            const meta = await loadState(wbRoot).catch(() => null)
+            const journalDir = path.join(wbRoot, '.pdsh', 'journal')
+            const sessions = []
+            const byDay = Object.create(null)
+            let entryCount = 0
+            let names = []
+            try {
+              names = (await fs.readdir(journalDir)).filter((n) => n.endsWith('.md')).sort()
+            } catch { names = [] }
+            for (const name of names) {
+              const text = await fs.readFile(path.join(journalDir, name), 'utf8')
+              // 每轮标题形如 `### 第 N 轮 · 2026-12-17T...Z · status`，取其时间戳计活跃日。
+              const stamps = [...text.matchAll(/###[^\n]*?·\s*(\d{4}-\d{2}-\d{2})T[^\n]*?·/g)].map((m) => m[1])
+              for (const day of stamps) byDay[day] = (byDay[day] || 0) + 1
+              entryCount += stamps.length
+              const title = (text.match(/^#\s+Journal\s+(.+)$/m) || [])[1] || name.replace(/\.md$/, '')
+              sessions.push({
+                id: name.replace(/\.md$/, ''),
+                name: String(title).replace(/^ad-hoc$/, '临时会话'),
+                count: stamps.length,
+                latest: stamps[stamps.length - 1] || (name.match(/\d{4}-\d{2}-\d{2}/) || [])[0] || '',
+              })
+            }
+            sessions.sort((a, b) => String(b.latest).localeCompare(String(a.latest)))
+            // 近 84 天（12 周 × 7），最左最早、最后一项为今天。
+            const today = new Date(); today.setHours(0, 0, 0, 0)
+            const heatmap = []
+            for (let i = 83; i >= 0; i--) {
+              const d = new Date(today.getTime() - i * 86400000)
+              const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+              heatmap.push({ date: key, count: byDay[key] || 0 })
+            }
+            return send(res, 200, {
+              ok: true,
+              sessions,
+              heatmap,
+              activeTask: meta?.activeTask?.id ?? null,
+              total: entryCount,
+            })
+          } catch (error) {
+            return send(res, 200, { ok: false, reason: error?.message || 'workbench data failed', sessions: [], heatmap: [] })
+          }
         }
         case 'journal.append': {
           const root = pick('root')
@@ -1789,8 +1842,12 @@ export function createTools(ctx) {
         }
         const written = await upsertNode(root, node, 'ad-hoc', { threshold: Number(config.writeDedupeThreshold ?? 0.7) })
         await buildIndex(root)
+        // 分支自愈：记忆分支可能被清树操作删掉，而 distill 路径本身不建分支
+        // （只有 authorize / task_done 会建）。commitPathsToBranch 遇到缺分支
+        // 直接失败，会表现为「节点写盘了却没进提交、注入面吃不到」。这里先补一条。
+        const ensured = await ensureBranch(root, MEMORY_BRANCH, 'HEAD')
         const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: distill ${written.id}`)
-        return JSON.stringify({ ok: true, id: written.id, action: written.action, score: written.score ?? null, commit, file: path.join(nodesDir(root), `${written.id}.md`) }, null, 2)
+        return JSON.stringify({ ok: true, id: written.id, action: written.action, score: written.score ?? null, branch: { ok: ensured.ok, created: ensured.created === true }, commit, file: path.join(nodesDir(root), `${written.id}.md`) }, null, 2)
       },
     },
     {
@@ -4218,6 +4275,13 @@ function configureGuard(config = {}) {
   for (const key of Object.keys(DEFAULT_GUARD_CONFIG)) {
     if (config[key] !== undefined) guardConfigured[key] = config[key]
   }
+  // pdsh_run 的执行策略（默认解释器 / 子进程隔离 / 内存硬限）跟着项目配置走。
+  configureExec({
+    defaultShell: config.execDefaultShell,
+    isolate: config.execIsolate,
+    memoryMaxMb: config.execMemoryMaxMb,
+    memorySwapMaxMb: config.execMemorySwapMaxMb,
+  })
   execGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxExec, globalMax: guardConfigured.systemGuardMaxExecGlobal })
   desktopGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxDesktop, globalMax: guardConfigured.systemGuardMaxDesktopGlobal })
   loopGuard.configure(guardConfigured)
@@ -5700,38 +5764,40 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     // 这一轮是不是「重复熔断掐断的」：这一轮的输出已作废，恢复指令已排好，
     // 所以既不蒸馏它、也不再叠一条普通/反思续推。
     let repeatTurn = Boolean(repeatHit)
-    // 干净收尾（completed）说明模型已经回到正轨：恢复计数归零，下一次真复读
-    // 又能拿到完整的 3 次预算。不归零的话，一次偶发复读会用掉全部预算。
-    if (!repeatTurn && String(payload?.reason?.kind ?? '') === 'completed') {
+    // 恢复预算：熔断轮累加、模型恢复正常输出后归零；上限可配置（默认 3）。
+    // 判据抽成纯函数，让「恢复后重置」这件事可单测，而不是只靠 completed 猜。
+    const recovery = repeatRecoveryDecision({
+      hit: Boolean(repeatHit),
+      reason: payload?.reason?.kind,
+      lastAssistant,
+      used: repeatRecoveryRounds.get(sessionId) ?? 0,
+      maxRounds: config.repeatRecoveryMaxRounds,
+    })
+    if (recovery.reset) {
       repeatRecoveryRounds.delete(sessionId)
-    }
-    if (repeatHit) {
-      const maxRecovery = 3
-      const used = Number(repeatRecoveryRounds.get(sessionId) ?? 0)
-      if (used < maxRecovery) {
-        repeatRecoveryRounds.set(sessionId, used + 1)
-        repeatDebug.recovered += 1
-        // 恢复轮次豁免「被用户中止」的判定：这是插件自己按的取消，不是用户喊停。
-        try {
-          const directive = repetitionRecoveryDirective({ kind: repeatHit.kind, detection: repeatHit.detection, round: used + 1, maxRounds: maxRecovery })
-          // 复用续推队列的投递链路，但这是一条恢复指令：不需要用户再点头。
-          enqueueContinue(sessionId, {
-            text: directive,
-            taskId: (await loadState(root))?.activeTask?.id ?? '__session__',
-            round: used,
-            ...stampContinue({}),
-            kind: 'continue',
-            needConsent: false,
-          })
-          autoDebug.queued += 1
-          autoDebug.lastReason = `repeat-recovery-${repeatHit.kind}`
-        } catch (error) {
-          repeatDebug.lastError = String(error?.message ?? error)
-        }
-      } else {
-        repeatDebug.exhausted += 1
-        repeatRecoveryRounds.delete(sessionId)
+    } else if (recovery.recover) {
+      repeatRecoveryRounds.set(sessionId, recovery.count)
+      repeatDebug.recovered += 1
+      // 恢复轮次豁免「被用户中止」的判定：这是插件自己按的取消，不是用户喊停。
+      try {
+        const directive = repetitionRecoveryDirective({ kind: repeatHit.kind, detection: repeatHit.detection, round: recovery.round, maxRounds: recovery.maxRounds })
+        // 复用续推队列的投递链路，但这是一条恢复指令：不需要用户再点头。
+        enqueueContinue(sessionId, {
+          text: directive,
+          taskId: (await loadState(root))?.activeTask?.id ?? '__session__',
+          round: recovery.round - 1,
+          ...stampContinue({}),
+          kind: 'continue',
+          needConsent: false,
+        })
+        autoDebug.queued += 1
+        autoDebug.lastReason = `repeat-recovery-${repeatHit.kind}`
+      } catch (error) {
+        repeatDebug.lastError = String(error?.message ?? error)
       }
+    } else if (recovery.exhausted) {
+      repeatDebug.exhausted += 1
+      repeatRecoveryRounds.delete(sessionId)
     }
     // 新任务自动开始：真实用户指令（非自动续推）且当前没有活动任务时，
     // 直接用这条指令当 goal 开一个任务并切进 worktree，然后照常续推让它进行下去。

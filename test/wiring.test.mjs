@@ -382,6 +382,20 @@ describe('wire()', () => {
     assert.throws(() => JSON.parse(text), '不是 JSON 信封')
   })
 
+  test('pdsh_distill 在记忆分支被删后自愈重建并提交', async () => {
+    const { root, session, recorded } = await wiredProject({ name: 'wiring-distill-heal' })
+    // 模拟清树操作把 PowerDSH 分支删掉（真实故障现场）
+    assert.equal((await git(root, 'branch', '-D', 'PowerDSH')).ok, true)
+    assert.ok(!(await branchTip(root, 'PowerDSH')), '分支确实删掉了')
+    const tool = recorded.definitions.find((d) => d.name === 'pdsh_distill')
+    assert.ok(tool, 'pdsh_distill registered')
+    const result = JSON.parse(await tool.execute({ title: '自愈测试', summary: '分支删掉后 distil 仍进提交' }, { agent: { session } }))
+    assert.equal(result.ok, true)
+    assert.equal(result.branch?.ok, true, 'ensureBranch 成功')
+    assert.equal(result.commit?.ok, true, '提交成功：' + JSON.stringify(result.commit))
+    assert.ok(await branchTip(root, 'PowerDSH'), '分支被重建')
+  })
+
   test('guardDecision: 白名单命中放行、未命中给理由、没有模式就全放开', () => {
     const mode = { name: 'dev', tools: ['read_file'] }
     assert.equal(guardDecision('read_file', mode), undefined)
@@ -781,6 +795,149 @@ describe('重复熔断：模型在一次生成内部复读时把它掐断', () =
     assert.match(queued.text, /禁止复述/, '恢复指令要求不复述')
     // 这一轮被熔断掐断，不是「事没办完」：不该再叠一条反思续推。
     assert.equal(queued.text.includes('反思续推'), false, '没有叠反思续推')
+  })
+
+  test('恢复次数可自定义；模型恢复正常输出后计数归零', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-repeat-reset' })
+    await authorizeProject(root)
+    // 自定义上限 2 轮（默认 3）。
+    const cfgFile = path.join(root, '.pdsh', 'config.json')
+    const current = JSON.parse(await fs.readFile(cfgFile, 'utf8'))
+    await fs.writeFile(cfgFile, JSON.stringify({ ...current, autoTaskOnContinue: false, repeatRecoveryMaxRounds: 2 }), 'utf8')
+
+    // 可追加事件的假会话：每一轮都要有新的 seq 区间供 recordTurn 读取。
+    const log = []
+    const session = {
+      id: 'ses-repeat-reset',
+      header: { id: 'ses-repeat-reset' },
+      firstLiveSeq: 0,
+      seq: 0,
+      snapshotEvents: (from, to) => log.filter((event) => event.seq >= from && event.seq < to),
+    }
+    const push = (...events) => {
+      for (const event of events) log.push({ ...event, seq: log.length })
+      session.seq = log.length
+    }
+    const { ctx, recorded } = fakeHost({ root, session })
+    wire(ctx, {})
+    const stream = recorded.listeners['agent/assistant-stream']
+    const agent = { session, cancel: (cause, options) => recorded.cancels.push({ cause, options }) }
+    const readState = async () => {
+      const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id, root })
+      return state.status === 200 ? state.json : false
+    }
+    const readQueue = async () => (await readContinueQueue())[session.id]
+    const settleQueue = async (pattern) =>
+      settle(async () => {
+        const entry = await readQueue()
+        return entry?.text && pattern.test(entry.text) ? entry : false
+      })
+
+    // 熔断一次：流式复读 → cancel → turn/end 带 hook 原因。
+    const trip = async (turn) => {
+      push({ type: 'turn/start', data: { turn } })
+      push({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '讲讲这个模块' }] } })
+      push({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '结论。结论。结论。结论。' }] } } })
+      stream({ agent, frame: { type: 'start' } })
+      stream({ agent, frame: delta('结论。结论。结论。结论。') })
+      const seq = session.seq
+      push({ type: 'turn/end', data: { turn, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'powerdsh:repeat-output' } } } })
+      recorded.listeners['session/event'](session, {
+        type: 'turn/end',
+        seq,
+        data: { turn, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'powerdsh:repeat-output' } } },
+      })
+    }
+    // 一轮正常输出（completed + 有实际文字）→ 恢复计数归零。
+    const cleanTurn = async (turn) => {
+      push({ type: 'turn/start', data: { turn } })
+      push({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '继续' }] } })
+      push({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '三处都改好了。' }] } } })
+      const seq = session.seq
+      push({ type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
+      recorded.listeners['session/event'](session, { type: 'turn/end', seq, data: { turn, reason: { kind: 'completed' } } })
+      return settle(async () => {
+        const state = await readState()
+        return state && state.repeat.recoveryUsed[session.id] === undefined ? state : false
+      })
+    }
+
+    await trip(1)
+    const first = await settleQueue(/重复熔断 1\/2/)
+    assert.ok(first, '第 1 次熔断排 1/2 恢复指令')
+    await trip(2)
+    const second = await settleQueue(/重复熔断 2\/2/)
+    assert.ok(second, '第 2 次熔断排 2/2 恢复指令')
+    const before = await readState()
+    assert.equal(before.repeat.recoveryUsed[session.id], 2, '恢复计数记到 2')
+    assert.equal(before.repeat.recoveryMax, 2, 'state 投影给出自定义上限')
+
+    // 恢复正常输出：计数归零
+    const afterClean = await cleanTurn(3)
+    assert.ok(afterClean, '正常输出后 recoveryUsed 归零')
+
+    // 归零后又能拿到完整预算：再次熔断从 1/2 起算
+    await trip(4)
+    const third = await settleQueue(/重复熔断 1\/2/)
+    assert.ok(third, '重置后再熔断从 1/2 重新起算')
+  })
+
+  test('恢复次数用完就停（自定义 1 轮）', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-repeat-exhaust' })
+    await authorizeProject(root)
+    const cfgFile = path.join(root, '.pdsh', 'config.json')
+    const current = JSON.parse(await fs.readFile(cfgFile, 'utf8'))
+    await fs.writeFile(cfgFile, JSON.stringify({ ...current, autoTaskOnContinue: false, repeatRecoveryMaxRounds: 1 }), 'utf8')
+    const log = []
+    const session = {
+      id: 'ses-repeat-exhaust',
+      header: { id: 'ses-repeat-exhaust' },
+      firstLiveSeq: 0,
+      seq: 0,
+      snapshotEvents: (from, to) => log.filter((event) => event.seq >= from && event.seq < to),
+    }
+    const push = (...events) => {
+      for (const event of events) log.push({ ...event, seq: log.length })
+      session.seq = log.length
+    }
+    const { ctx, recorded } = fakeHost({ root, session })
+    wire(ctx, {})
+    const stream = recorded.listeners['agent/assistant-stream']
+    const agent = { session, cancel: (cause, options) => recorded.cancels.push({ cause, options }) }
+    const readState = async () => {
+      const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id, root })
+      return state.status === 200 ? state.json : false
+    }
+    const trip = async (turn) => {
+      push({ type: 'turn/start', data: { turn } })
+      push({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '讲讲这个模块' }] } })
+      push({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '结论。结论。结论。结论。' }] } } })
+      stream({ agent, frame: { type: 'start' } })
+      stream({ agent, frame: delta('结论。结论。结论。结论。') })
+      const seq = session.seq
+      push({ type: 'turn/end', data: { turn, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'powerdsh:repeat-output' } } } })
+      recorded.listeners['session/event'](session, {
+        type: 'turn/end',
+        seq,
+        data: { turn, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'powerdsh:repeat-output' } } },
+      })
+    }
+    const before = await readState()
+    await trip(1)
+    const queued = await settle(async () => {
+      const entry = (await readContinueQueue())[session.id]
+      return entry?.text && /重复熔断 1\/1/.test(entry.text) ? entry : false
+    })
+    assert.ok(queued, '第 1 次熔断排 1/1 恢复指令')
+    await trip(2)
+    const after = await settle(async () => {
+      const state = await readState()
+      return state && state.repeat.exhausted > before.repeat.exhausted ? state : false
+    })
+    assert.ok(after, '超过上限记一次 exhausted')
+    assert.equal(after.repeat.recoveryUsed[session.id], undefined, '用尽后计数清零')
   })
 })
 

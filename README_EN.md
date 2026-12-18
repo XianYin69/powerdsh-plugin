@@ -204,7 +204,8 @@ A **transparent overlay** component mounted on `shell.overlay` — it does **not
 - **Layout**: the overlay root is transparent with `pointer-events:none`; only the floating elements (top-left session indicator, floating sidebar card, collapsible top-right tool rail, bottom control bar) turn pointer events back on, so the real DSH transcript stays fully visible and interactive. "Full screen" calls DSH's own `ctx.layout.toggleSidebar()` to actually collapse the native sidebar — no CSS hard-cover.
 - **Global re-theme**: goes through DSH's official theme service `overrideTokens`, mapping the palette onto DSH's `--dsw-alias-*` / `--dsw-specific-*` tokens (each token carries both light and dark), applied inline to `body.style` by the layout layer — re-skinning the whole DSH UI. Disposing the override on disable or palette switch instantly restores the native theme. Light/dark calls the official `ctx.theme.setTheme`.
 - **Daily heatmap**: rendered inside the floating sidebar card, derived from real turn timestamps in `.pdsh/journal/*.md` — the last 12 weeks (84 days) of activity, hover for that day's session count, and all stats (active days / total sessions / streak) computed from data, never hardcoded. Data comes from `/pdsh/api?action=workbench.data`. Off by default in settings.
-- **Palettes**: four low-saturation schemes (paper / graphite / moss / ink) × light/dark, three size steps; preferences persist via `config.save`. The bottom bar switches them live, and the overlay appears on its own once enabled in settings.
+- **Palettes**: six low-saturation schemes (paper / graphite / moss / ink / sand / slate) × light/dark, three size steps; preferences persist via `config.save`. Settings-page choices apply instantly through an in-memory preview bus, before the save round-trip.
+- **Per-session theme**: the top bar of the PowerDSH sidebar panel lets you lock a palette for the current session, overriding the project-wide `workbenchPalette`. The `session.theme` API (GET / POST set|clear) stores the lock in `sessions.json`; each session reads its own, without touching project config or other conversations. `workbenchScale` is now numeric.
 - **Input**: never hijacked — real typing still goes to DSH's native composer, with a subtle task-time glow (toggleable).
 - **Config keys** (`<project>/.pdsh/config.json`): `workbenchEnabled` (default `false`), `workbenchPalette`, `workbenchMode`, `workbenchScale`, `workbenchHeatmap`, `workbenchFlow`, `workbenchFolded`.
 - **Boundary**: `host/surface.js` / `host/core.js` changes need a host HMR reload or restart; `client.js` uses client HMR.
@@ -229,9 +230,9 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `autoCommit` | `true` | Snapshot to the `PowerDSH` branch at turn end. |
 | `autoAuthorize` | `true` | Adopt the workspace as a project automatically. |
 | `workbenchEnabled` | `false` | A+C Workbench: add a transparent overlay above the native UI (floating sidebar, top-left session, top-right rail) with global re-theme and a real sidebar collapse; off restores native DSH. |
-| `workbenchPalette` | `paper` | Workbench palette: `paper` / `graphite` / `moss` / `ink`. |
+| `workbenchPalette` | `paper` | Workbench palette: `paper` / `graphite` / `moss` / `ink` / `sand` / `slate`. |
 | `workbenchMode` | `light` | Workbench theme: `light` / `dark`. |
-| `workbenchScale` | `1` | Workbench size: `0.85` / `1` / `1.15`. |
+| `workbenchScale` | `1` | Workbench size: `0.85` / `1` / `1.15` (numeric). |
 | `workbenchHeatmap` | `false` | Show the daily activity heatmap on the new-session view (last 12 weeks, from real journal turns). |
 | `workbenchFlow` | `true` | Task-time glow on the input card. |
 | `workbenchFolded` | `false` | Collapse the top-right tool rail by default. |

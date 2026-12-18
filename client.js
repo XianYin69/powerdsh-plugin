@@ -649,6 +649,64 @@ var PDSH_WORKBENCH_PALETTES = {
     light: { bg:'#f6f6f7', panel:'#ededf0', input:'#ffffff', selector:'#e4e4e8', primary:'#18181b', secondary:'#5b5b63', tertiary:'#5e5e67', caption:'#686871', border:'rgba(25,25,35,.14)', business:'#6b5b8a', bubble:'#ebe8f1' },
     dark:  { bg:'#101012', panel:'#161618', input:'#1c1c20', selector:'#25252a', primary:'#e8e8ec', secondary:'#a9a9b2', tertiary:'#9a9aa4', caption:'#8b8b95', border:'rgba(220,220,255,.14)', business:'#9a8bb8', bubble:'#1e1c26' },
   },
+  sand: {
+    light: { bg:'#faf7f2', panel:'#f3ece1', input:'#fffdf8', selector:'#eae0d1', primary:'#33291d', secondary:'#6f6150', tertiary:'#726450', caption:'#7b6c59', border:'rgba(90,65,35,.14)', business:'#a2673f', bubble:'#f1e6d6' },
+    dark:  { bg:'#1b1814', panel:'#221d17', input:'#28221b', selector:'#312a21', primary:'#eee6d9', secondary:'#b8aa97', tertiary:'#9f9280', caption:'#948675', border:'rgba(255,235,205,.14)', business:'#cf9465', bubble:'#2d251b' },
+  },
+  slate: {
+    light: { bg:'#f6f8fa', panel:'#eceff3', input:'#ffffff', selector:'#e2e8ef', primary:'#1c2430', secondary:'#5a6673', tertiary:'#5d6976', caption:'#677380', border:'rgba(25,40,60,.14)', business:'#3f6d85', bubble:'#e4edf2' },
+    dark:  { bg:'#131820', panel:'#181f28', input:'#1e2630', selector:'#28333f', primary:'#e5ebf1', secondary:'#a6b2be', tertiary:'#98a4b0', caption:'#8996a3', border:'rgba(200,225,255,.14)', business:'#74a5bd', bubble:'#1d2834' },
+  },
+}
+
+/** Stable, human-facing names for every registered palette. */
+var PDSH_WORKBENCH_PALETTE_NAMES = {
+  paper: '暖纸', graphite: '石墨', moss: '苔绿', ink: '夜墨', sand: '沙丘', slate: '板岩',
+}
+
+/**
+ * Every palette must define a complete light+dark pair with the same key set.
+ * Returns a list of human-readable problems (empty = healthy); used by tests
+ * so a half-filled new palette cannot ship with a missing token.
+ */
+/**
+ * In-memory preview bus between the settings page and the session-scoped
+ * WorkbenchTheme component. Choosing a palette/mode in settings publishes here
+ * for instant restyling before config.save round-trips through the host.
+ */
+var PDSH_WB_PREVIEW = { palette: null, mode: null, revision: 0 }
+var pdshWbPreviewListeners = []
+function pdshPreviewTheme(palette, mode) {
+  // null = clear that field so the project-level config wins again;
+  // undefined = leave the current preview value untouched.
+  PDSH_WB_PREVIEW.palette = palette === undefined ? PDSH_WB_PREVIEW.palette : palette
+  PDSH_WB_PREVIEW.mode = mode === undefined ? PDSH_WB_PREVIEW.mode : mode
+  PDSH_WB_PREVIEW.revision += 1
+  pdshWbPreviewListeners.slice().forEach(function (fn) { try { fn(PDSH_WB_PREVIEW) } catch (e) {} })
+}
+function pdshSubscribePreview(fn) {
+  pdshWbPreviewListeners.push(fn)
+  return function () {
+    var i = pdshWbPreviewListeners.indexOf(fn)
+    if (i >= 0) pdshWbPreviewListeners.splice(i, 1)
+  }
+}
+
+function pdshCheckPalettes() {
+  var problems = []
+  var required = ['bg', 'panel', 'input', 'selector', 'primary', 'secondary', 'tertiary', 'caption', 'border', 'business', 'bubble']
+  Object.keys(PDSH_WORKBENCH_PALETTES).forEach(function (name) {
+    var scheme = PDSH_WORKBENCH_PALETTES[name]
+    ;['light', 'dark'].forEach(function (mode) {
+      var set = scheme && scheme[mode]
+      if (!set) { problems.push(name + '.' + mode + ' missing'); return }
+      required.forEach(function (key) {
+        if (typeof set[key] !== 'string' || !set[key]) problems.push(name + '.' + mode + '.' + key + ' invalid')
+      })
+    })
+    if (!PDSH_WORKBENCH_PALETTE_NAMES[name]) problems.push(name + ' has no display name')
+  })
+  return problems
 }
 
 /** 把配色方案投影成一组 CSS 变量；未知方案回落到 paper。 */
@@ -702,6 +760,57 @@ function pdshWorkbenchThemeTokens(palette) {
     '--dsw-specific-bubble': pair(L.bubble, D.bubble),
     '--dsw-alias-button-info-fill': pair(L.business, D.business),
   }
+}
+
+/**
+ * Flatten the strings inside a tool-result block for payload sniffing.
+ * Kept at module scope so the vm sandbox can unit-test it directly.
+ */
+function pdshCollectStrings(value, out, depth) {
+  if (out.length > 40 || depth > 4 || value === null || value === undefined) return out
+  if (typeof value === 'string') {
+    if (value.length) out.push(value)
+    return out
+  }
+  if (Array.isArray(value)) {
+    for (var i = 0; i < value.length; i += 1) pdshCollectStrings(value[i], out, depth + 1)
+    return out
+  }
+  if (typeof value === 'object') {
+    var keys = Object.keys(value)
+    for (var k = 0; k < keys.length; k += 1) pdshCollectStrings(value[keys[k]], out, depth + 1)
+  }
+  return out
+}
+
+function pdshParseJsonStrings(strings) {
+  for (var i = 0; i < strings.length; i += 1) {
+    var text = String(strings[i]).trim()
+    if (text.charAt(0) !== '{') continue
+    try {
+      return JSON.parse(text)
+    } catch (error) {
+      /* keep looking */
+    }
+  }
+  return null
+}
+
+/**
+ * Extract our own tool JSON from a `tool.call.toolview` block.
+ * A settled call carries BOTH the recorded args (`call.argsRaw`) and the
+ * result (`content[*].text`); both are JSON objects. Prefer the result body so
+ * an IssueCard sees `{ issue }` instead of the arguments object. Falls back to
+ * a full-block scan for preparing/start phases that have no result yet.
+ */
+function pdshPayloadOf(props) {
+  var block = props && props.block
+  if (!block) return null
+  if (Array.isArray(block.content)) {
+    var fromResult = pdshParseJsonStrings(pdshCollectStrings({ content: block.content }, [], 0))
+    if (fromResult) return fromResult
+  }
+  return pdshParseJsonStrings(pdshCollectStrings(block, [], 0))
 }
 
 window.__ModuleLoader__.load({
@@ -1067,6 +1176,10 @@ window.__ModuleLoader__.load({
       'workbench.light': '浅',
       'workbench.dark': '深',
       'workbench.standard': '标准',
+      'workbench.sessionTheme': '本会话主题',
+      'workbench.sessionThemeLock': '锁定本会话配色',
+      'workbench.sessionThemeClear': '解除本会话锁定',
+      'workbench.sessionThemeNone': '跟随项目配置',
       'workbench.flow': '任务流光',
       'workbench.files': '文件',
       'workbench.terminal': '终端',
@@ -1427,6 +1540,10 @@ window.__ModuleLoader__.load({
       'workbench.light': 'Light',
       'workbench.dark': 'Dark',
       'workbench.standard': 'Normal',
+      'workbench.sessionTheme': 'Per-session theme',
+      'workbench.sessionThemeLock': 'Lock palette for this session',
+      'workbench.sessionThemeClear': 'Unlock this session',
+      'workbench.sessionThemeNone': 'Follow project settings',
       'workbench.flow': 'Task glow',
       'workbench.files': 'Files',
       'workbench.terminal': 'Terminal',
@@ -3196,39 +3313,6 @@ window.__ModuleLoader__.load({
         }
 
         // ------------------------------------------- answer visualization (tool cards)
-        function collectStrings(value, out, depth) {
-          if (out.length > 40 || depth > 4 || value === null || value === undefined) return out
-          if (typeof value === 'string') {
-            if (value.length) out.push(value)
-            return out
-          }
-          if (Array.isArray(value)) {
-            for (var i = 0; i < value.length; i += 1) collectStrings(value[i], out, depth + 1)
-            return out
-          }
-          if (typeof value === 'object') {
-            var keys = Object.keys(value)
-            for (var k = 0; k < keys.length; k += 1) collectStrings(value[keys[k]], out, depth + 1)
-          }
-          return out
-        }
-        // The tool-result block shape is owner-owned and may change; find our own
-        // JSON output instead of depending on one field name.
-        function payloadOf(props) {
-          var block = props && props.block
-          if (!block) return null
-          var strings = collectStrings(block, [], 0)
-          for (var i = 0; i < strings.length; i += 1) {
-            var text = String(strings[i]).trim()
-            if (text.charAt(0) !== '{') continue
-            try {
-              return JSON.parse(text)
-            } catch (error) {
-              /* keep looking */
-            }
-          }
-          return null
-        }
         function kv(label, value) {
           return h(
             'div',
@@ -3265,7 +3349,7 @@ window.__ModuleLoader__.load({
           var phase = props && props.phase
           var label = t('card.' + name)
           if (label === 'card.' + name) label = name
-          var data = payloadOf(props)
+          var data = pdshPayloadOf(props)
           if (!data || data.ok === false) {
             return card(
               'PowerDSH · ' + label,
@@ -3304,7 +3388,7 @@ window.__ModuleLoader__.load({
         // pdsh_issue 的可回答卡：把 ask 落盘的问题渲染成选项按钮 + 自由输入，
         // 点选后经 /pdsh/api issue.answer 回写（与 ask_user_question 的决策卡分开）。
         function IssueCard(props) {
-          var data = payloadOf(props)
+          var data = pdshPayloadOf(props)
           var issue = data && data.issue
           var answeredState = React.useState(false)
           var textState = React.useState('')
@@ -3875,7 +3959,7 @@ window.__ModuleLoader__.load({
                     window.__PDSH_WB_PREFS__ = {
                       palette: config.workbenchPalette || 'paper',
                       mode: config.workbenchMode || 'light',
-                      scale: config.workbenchScale || '1',
+                      scale: Number(config.workbenchScale || 1),
                       heatmap: config.workbenchHeatmap === true,
                       flow: config.workbenchFlow !== false,
                       folded: config.workbenchFolded === true,
@@ -3883,18 +3967,21 @@ window.__ModuleLoader__.load({
                     saveConfig({ workbenchEnabled: value })
                   }), t('workbench.enableHint')),
                   row(t('workbench.palette'), h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
-                    [['paper', '暖纸'], ['graphite', '石墨'], ['moss', '苔绿'], ['ink', '夜墨']].map(function (pair) {
-                      return button(pair[1], function () { saveConfig({ workbenchPalette: pair[0] }) }, { primary: (config.workbenchPalette || 'paper') === pair[0] })
+                    Object.keys(PDSH_WORKBENCH_PALETTES).map(function (key) {
+                      return button(PDSH_WORKBENCH_PALETTE_NAMES[key] || key, function () {
+                        pdshPreviewTheme(key, undefined) // 即时预览，不必等 config.save 往返
+                        saveConfig({ workbenchPalette: key })
+                      }, { primary: (config.workbenchPalette || 'paper') === key })
                     })
                   )),
                   row(t('workbench.mode'), h('div', { style: { display: 'flex', gap: 4 } },
-                    button(t('workbench.light'), function () { saveConfig({ workbenchMode: 'light' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('light') } catch (e) {} }, { primary: (config.workbenchMode || 'light') === 'light' }),
-                    button(t('workbench.dark'), function () { saveConfig({ workbenchMode: 'dark' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('dark') } catch (e) {} }, { primary: config.workbenchMode === 'dark' })
+                    button(t('workbench.light'), function () { pdshPreviewTheme(undefined, 'light'); saveConfig({ workbenchMode: 'light' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('light') } catch (e) {} }, { primary: (config.workbenchMode || 'light') === 'light' }),
+                    button(t('workbench.dark'), function () { pdshPreviewTheme(undefined, 'dark'); saveConfig({ workbenchMode: 'dark' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('dark') } catch (e) {} }, { primary: config.workbenchMode === 'dark' })
                   )),
                   row(t('workbench.scale'), h('div', { style: { display: 'flex', gap: 4 } },
-                    button('紧凑', function () { saveConfig({ workbenchScale: '0.85' }) }, { primary: String(config.workbenchScale || '1') === '0.85' }),
-                    button(t('workbench.standard'), function () { saveConfig({ workbenchScale: '1' }) }, { primary: String(config.workbenchScale || '1') === '1' }),
-                    button('宽松', function () { saveConfig({ workbenchScale: '1.15' }) }, { primary: String(config.workbenchScale || '1') === '1.15' })
+                    button('紧凑', function () { saveConfig({ workbenchScale: 0.85 }) }, { primary: Number(config.workbenchScale || 1) === 0.85 }),
+                    button(t('workbench.standard'), function () { saveConfig({ workbenchScale: 1 }) }, { primary: Number(config.workbenchScale || 1) === 1 }),
+                    button('宽松', function () { saveConfig({ workbenchScale: 1.15 }) }, { primary: Number(config.workbenchScale || 1) === 1.15 })
                   )),
                   row(t('workbench.heatmap'), toggle(config.workbenchHeatmap === true, function (value) {
                     saveConfig({ workbenchHeatmap: value })
@@ -4683,6 +4770,44 @@ window.__ModuleLoader__.load({
         }
 
         /**
+         * 会话主题锁：在当前会话锁定一套配色/明暗，覆盖项目级设置。
+         * 挂在会话作用域的面板顶部——每个会话一份，切会话即读各自的锁定。
+         */
+        function SessionThemeControl(props) {
+          var sessionId = props && props.sessionId
+          var themeState = React.useState(null)
+          var locked = themeState[0]
+          var setLocked = themeState[1]
+          React.useEffect(function () {
+            if (!sessionId) { setLocked(null); return }
+            var stopped = false
+            apiGet('session.theme', { session: sessionId }).then(function (p) {
+              if (!stopped) setLocked((p && p.theme) || null)
+            }, function () { if (!stopped) setLocked(null) })
+            return function () { stopped = true }
+          }, [sessionId])
+          var write = function (theme) {
+            if (!sessionId) return
+            apiPost('session.theme', { session: sessionId, action: 'set', theme: theme })
+              .then(function (p) { if (p && p.ok) { setLocked(p.theme); pdshPreviewTheme(p.theme.palette, p.theme.mode) } })
+          }
+          var clear = function () {
+            if (!sessionId) return
+            apiPost('session.theme', { session: sessionId, action: 'clear' })
+              .then(function (p) { if (p && p.ok) { setLocked(null); pdshPreviewTheme(null, null) } })
+          }
+          return h('div', { style: { display: 'flex', alignItems: 'center', gap: 4 }, title: t('workbench.sessionTheme') },
+            h('span', { style: { fontSize: 11, color: C.sub } }, t('workbench.sessionTheme') + ': ' + (locked ? (PDSH_WORKBENCH_PALETTE_NAMES[locked.palette] || locked.palette) : t('workbench.sessionThemeNone'))),
+            Object.keys(PDSH_WORKBENCH_PALETTES).map(function (key) {
+              return button(PDSH_WORKBENCH_PALETTE_NAMES[key] || key, function () {
+                write({ palette: key, mode: locked && locked.mode ? locked.mode : 'light' })
+              }, { primary: Boolean(locked && locked.palette === key) })
+            }),
+            button(t('workbench.sessionThemeClear'), clear, { disabled: !locked }),
+          )
+        }
+
+        /**
          * 侧栏那个「PowerDSH」面板：看板、会议室与工单是同一页里的三个视图。
          *
          * 一个标签、多个视图，而不是多个标签：这几块看的是同一个项目的同一份产物
@@ -4718,6 +4843,8 @@ window.__ModuleLoader__.load({
               button(t('panel.tickets'), function () {
                 setPane('tickets')
               }, { primary: pane === 'tickets', title: t('panel.tickets') }),
+              h('span', { style: { flex: 1 } }),
+              h(SessionThemeControl, { sessionId: props && props.sessionId }),
             ),
             h(
               'div',
@@ -4739,9 +4866,15 @@ window.__ModuleLoader__.load({
            主题控制入口在设置页，浮层已全部移除，不再叠加在原生界面上。 */
         function WorkbenchTheme(props) {
           var sessionId = props && props.sessionId
-          var cfgState = React.useState({ enabled: false, palette: 'paper', loaded: false })
+          var cfgState = React.useState({ enabled: false, palette: 'paper', mode: 'light', loaded: false })
           var cfg = cfgState[0]
           var setCfg = cfgState[1]
+          var sessThemeState = React.useState(null)
+          var sessTheme = sessThemeState[0]
+          var setSessTheme = sessThemeState[1]
+          var previewState = React.useState(PDSH_WB_PREVIEW)
+          var preview = previewState[0]
+          var setPreview = previewState[1]
           React.useEffect(function () {
             var stopped = false
             function pull() {
@@ -4753,24 +4886,48 @@ window.__ModuleLoader__.load({
                 setCfg({
                   enabled: c.workbenchEnabled === true,
                   palette: c.workbenchPalette || 'paper',
+                  mode: c.workbenchMode === 'dark' ? 'dark' : 'light',
                   loaded: true,
                 })
-              }, function () { if (!stopped) setCfg({ enabled: false, palette: 'paper', loaded: true }) })
+              }, function () { if (!stopped) setCfg({ enabled: false, palette: 'paper', mode: 'light', loaded: true }) })
             }
             pull()
             var timer = setInterval(pull, pollInterval(3000, 15000))
             return function () { stopped = true; clearInterval(timer) }
           }, [sessionId])
 
-          // 主题覆盖只属于当前会话：挂载时覆盖，卸载时由 cleanup 撤销。
+          // 每会话独立主题：读取本会话锁定的配色（session.theme），没有则为 null。
+          React.useEffect(function () {
+            if (!sessionId) { setSessTheme(null); return }
+            var stopped = false
+            apiGet('session.theme', { session: sessionId }).then(function (p) {
+              if (!stopped) setSessTheme((p && p.theme) || null)
+            }, function () { if (!stopped) setSessTheme(null) })
+            return function () { stopped = true }
+          }, [sessionId])
+
+          // 设置页即时预览：订阅内存总线，选配色/明暗时立刻生效，不等落盘往返。
+          React.useEffect(function () {
+            setPreview(PDSH_WB_PREVIEW)
+            return pdshSubscribePreview(function (next) { setPreview(next) })
+          }, [])
+
+          // 解析出本会话最终配色与明暗，并挂载/撤销主题覆盖。
           React.useEffect(function () {
             if (!cfg.enabled || !cfg.loaded) return
+            var palette = (sessTheme && sessTheme.palette) ? sessTheme.palette : (preview.palette || cfg.palette || 'paper')
+            var mode = (sessTheme && sessTheme.mode) ? sessTheme.mode : (preview.mode || cfg.mode || 'light')
             var theme = null
             try { theme = ctx.theme || null } catch (e) { theme = null }
             if (!theme || typeof theme.overrideTokens !== 'function') return
-            var dispose = theme.overrideTokens('powerdsh', pdshWorkbenchThemeTokens(cfg.palette))
-            return function () { if (dispose) dispose() }
-          }, [cfg.enabled, cfg.palette, cfg.loaded, sessionId])
+            var dispose = theme.overrideTokens('powerdsh', pdshWorkbenchThemeTokens(palette))
+            // 明暗跟随：覆盖 token 同时给 light/dark，这里把整页模式也切过去。
+            try { if (typeof theme.setTheme === 'function') theme.setTheme(mode) } catch (e) {}
+            return function () {
+              if (dispose) dispose()
+              try { if (typeof theme.setTheme === 'function') theme.setTheme(cfg.mode || 'light') } catch (e) {}
+            }
+          }, [cfg.enabled, cfg.loaded, cfg.palette, cfg.mode, sessTheme, preview.palette, preview.mode, sessionId])
 
           return null
         }

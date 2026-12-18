@@ -458,6 +458,23 @@ export async function writeSessionPref(sessionId, enabled) {
   return updateSessionPref(sessionId, () => ({ enabled: Boolean(enabled) }))
 }
 
+/**
+ * Per-session A+C theme override. Stored alongside the on/off switch in
+ * sessions.json; a session may pin its own palette/mode without touching the
+ * project-wide workbench config. Pass null to clear the override.
+ */
+export async function writeSessionTheme(sessionId, theme) {
+  const value = theme && typeof theme === 'object' && !Array.isArray(theme) ? theme : null
+  return updateSessionPref(sessionId, () => ({ theme: value }))
+}
+
+export async function readSessionTheme(sessionId) {
+  if (!sessionId) return null
+  const sessions = await readSessionPrefs()
+  const entry = sessions[sessionId]
+  return entry && entry.theme && typeof entry.theme === 'object' ? entry.theme : null
+}
+
 /** The two ways a session may continue: another round, or the finish route. */
 export const CONTINUE_MODES = Object.freeze(['continue', 'close'])
 

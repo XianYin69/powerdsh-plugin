@@ -869,4 +869,49 @@ describe('A+C workbench', () => {
       assert.ok(paper[name] && typeof paper[name].light === 'string' && typeof paper[name].dark === 'string', `${name} is a {light,dark} pair`)
     }
   })
+
+  test('pdshPayloadOf reads the result body, not the recorded call args', () => {
+    const { sandbox } = boot()
+    const payloadOf = sandbox.pdshPayloadOf
+    assert.equal(typeof payloadOf, 'function')
+    // A settled tool-result block stores BOTH the arguments (call.argsRaw) and
+    // the result (content[*].text). args comes first in key order, so the old
+    // first-JSON-match scan handed IssueCard the arguments and it rendered null.
+    const block = {
+      kind: 'tool-result',
+      call: { name: 'pdsh_issue', argsRaw: JSON.stringify({ action: 'ask', title: 'T' }) },
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, issue: { id: 'x', title: 'T' } }) }],
+    }
+    const got = payloadOf({ block })
+    assert.equal(got.ok, true)
+    assert.deepEqual(plain(got.issue), { id: 'x', title: 'T' }, 'the issue lives in the result, not argsRaw')
+    // preparing/start phases have no result content: fall back to any JSON.
+    const pending = payloadOf({ block: { call: { argsRaw: JSON.stringify({ action: 'ask' }) } } })
+    assert.deepEqual(plain(pending), { action: 'ask' })
+    assert.equal(payloadOf({}), null)
+  })
+
+  test('all workbench palettes are complete in light and dark', () => {
+    const { sandbox } = boot()
+    assert.deepEqual(plain(sandbox.pdshCheckPalettes()), [], 'every palette is a complete light+dark pair with a name')
+    const vars = sandbox.pdshWorkbenchVars
+    // New palettes resolve and fall back cleanly.
+    for (const name of ['sand', 'slate']) {
+      assert.equal(typeof vars(name, 'light')['--pdsh-wb-bg'], 'string')
+      assert.equal(typeof vars(name, 'dark')['--pdsh-wb-bg'], 'string')
+    }
+  })
+
+  test('preview bus publishes instant palette/mode changes to subscribers', () => {
+    const { sandbox } = boot()
+    const seen = []
+    const unsub = sandbox.pdshSubscribePreview((next) => seen.push(plain(next)))
+    sandbox.pdshPreviewTheme('sand', 'dark')
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].palette, 'sand')
+    assert.equal(seen[0].mode, 'dark')
+    unsub()
+    sandbox.pdshPreviewTheme('slate', 'light')
+    assert.equal(seen.length, 1, 'unsubscribed listener sees nothing')
+  })
 })

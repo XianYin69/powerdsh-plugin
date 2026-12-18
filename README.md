@@ -214,9 +214,9 @@ note: 重启后复查
 | `peakWeekendValley` | `true` | 只在 `peakCostMode` 打开时有意义：周末全天按谷价 |
 | `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
 | `workbenchEnabled` | `false` | A+C 工作台：开启后在原生界面之上叠加透明浮层（悬浮侧栏、左上会话、右上工具条）并全局换肤、可真实收起侧栏；关闭恢复 DSH 原生界面 |
-| `workbenchPalette` | `paper` | 工作台配色：`paper` / `graphite` / `moss` / `ink` |
+| `workbenchPalette` | `paper` | 工作台配色：`paper` / `graphite` / `moss` / `ink` / `sand` / `slate` |
 | `workbenchMode` | `light` | 工作台明暗：`light` / `dark` |
-| `workbenchScale` | `1` | 工作台尺寸：`0.85` / `1` / `1.15` |
+| `workbenchScale` | `1` | 工作台尺寸：`0.85` / `1` / `1.15`（数字） |
 | `workbenchHeatmap` | `false` | 新会话界面显示每日活跃热力图（近 12 周，数据来自 journal 真实轮次） |
 | `workbenchFlow` | `true` | 输入卡片任务态流光 |
 | `workbenchFolded` | `false` | 右上工具条默认折叠 |
@@ -411,7 +411,8 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 - **会话级生效**：换肤组件挂在**会话作用域**的 `conversation.composer.dock` 上——每个对话单独挂载，挂载时覆盖主题、切换或关闭对话时自动 dispose，主题**只对本次对话生效**，不会泄漏到其他对话。
 - **换肤走 DSH 官方 theme service**：通过 `ctx.theme.overrideTokens('powerdsh', { token: { light, dark } })` 覆盖 `--dsw-alias-*` / `--dsw-specific-*`，由 layout 的 ThemePresenter 内联应用到 `body.style`；dispose 即恢复原生主题。明暗切换调用官方 `ctx.theme.setTheme`。
 - **配置键读取**：组件从 `/pdsh/api?action=state` 的 `status.config` 读 `workbenchEnabled` / `workbenchPalette`（顶层 `config` 是搜索配置投影，不含工作台键，此前误读导致开关不生效）。
-- **默认关闭，设置页「主题」分组控制**：`workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置 → PowerDSH → 「主题（A+C 工作台）」分组提供开关、4 套配色（暖纸/石墨/苔绿/夜墨）、明暗、尺寸控制；关闭时组件返回 `null`，DSH 原生界面完全不变。
+- **默认关闭，设置页「主题」分组控制**：`workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置 → PowerDSH → 「主题（A+C 工作台）」分组提供开关、6 套配色（暖纸/石墨/苔绿/夜墨/沙丘/板岩）、明暗、尺寸控制；选配色/明暗通过内存预览总线即时生效，不必等落盘往返；关闭时组件返回 `null`，DSH 原生界面完全不变。
+- **每会话独立主题**：PowerDSH 侧栏面板顶部的「本会话主题」可为当前会话锁定一套配色，覆盖项目级 `workbenchPalette`；`session.theme` API（GET / POST set|clear）把锁定存进 `sessions.json`，切会话各读各的，不影响项目配置与其他对话。`workbenchScale` 统一为数字。
 - **数据面**：host 保留 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死），供后续独立界面复用；当前无浮层 UI 消费它。
 - **边界**：`host/surface.js` / `host/core.js` 改动需宿主 HMR 重载或重启；`client.js` 走 client HMR。
 

@@ -26,6 +26,16 @@
 - **测试**：`test/client-boot.test.mjs`（工作台挂在会话作用域 composer.dock、热力图等级/统计/月份分组、配色投影回落、主题 overrideTokens 映射）；`test/surface.test.mjs`（workbench.data 空集与真实 journal 聚合）。全量 884 pass / 0 fail / 1 skip，accept 129/129。
 - **生效条件**：`client.js` 改动走 client HMR；`host/surface.js`/`host/core.js` 改动需宿主重启或 HMR 重载。设置项与换肤都在 client 侧，宿主重启后重开设置页即可。
 
+### A+C 工作台主题：配色扩充 + 即时预览 + 配置一致性 + 每会话独立
+
+- **扩充配色（方向 1）**：`PDSH_WORKBENCH_PALETTES` 从 4 套扩到 6 套，新增 **沙丘 `sand`**（暖沙）与 **板岩 `slate`**（冷蓝灰），各带完整明暗双色。新增纯函数 `pdshCheckPalettes()` 校验每套色板的 light/dark 键齐全且都有显示名，配单测防止半套色板上线。配色表改为 `PDSH_WORKBENCH_PALETTE_NAMES` 驱动，设置页按钮动态生成。
+- **设置页即时预览（方向 2）**：新增模块级内存预览总线 `PDSH_WB_PREVIEW`（`pdshPreviewTheme` / `pdshSubscribePreview`）。设置页选配色/明暗时先广播预览、再落盘，换肤立即生效，不必等 `config.save` 往返与 `state` 轮询（3–15s）。`WorkbenchTheme` 订阅总线，`null` 表示清除该项、回退到项目配置。
+- **配置一致性（方向 3）**：`workbenchScale` 统一为**数字**（`DEFAULT_CONFIG` 默认 `1`，设置页存 `0.85/1/1.15`，`__PDSH_WB_PREFS__` 用 `Number()` 归一），不再有字符串 `'0.85'` 与数字混用；明暗不再只由设置页按钮顺手调 `setTheme`——`WorkbenchTheme` 组件按解析出的最终明暗调用 `ctx.theme.setTheme`，卸载时恢复，与 `workbenchMode` 真正联动。
+- **每会话独立主题（方向 4）**：新增 `session.theme` API（GET / POST `set`|`clear`），存取经 `host/core.js` 的 `writeSessionTheme`/`readSessionTheme`，落进 `sessions.json`。`WorkbenchTheme` 配色优先级：**会话锁定 > 即时预览 > 项目配置**；PowerDSH 侧栏面板顶部新增「本会话主题」控件（`SessionThemeControl`），为当前会话锁一套配色并即时生效，不影响项目配置与其他对话。
+- **修复 pdsh_issue 卡片不渲染**：根因是 `tool.call.toolview` 的 `ToolResultNode` 里 `call.argsRaw`（调用参数 JSON）在 `content`（结果 JSON）之前，旧的 `payloadOf` 取第一个能解析的 `{...}` 拿到参数对象，里面没有 `issue` → `if (!issue) return null`，卡片整个消失。改为优先解析 `block.content`，无结果时再回退整块扫描。`collectStrings`/`parseJsonStrings`/`payloadOf` 提到模块作用域（`pdshCollectStrings`/`pdshParseJsonStrings`/`pdshPayloadOf`）以便单测，新增回归测试用真实块结构（args 在前、content 在后）验证取到 `issue`。
+- **测试**：`test/client-boot.test.mjs` 新增色板完整性、预览总线、payloadOf 回归 3 例；`test/surface.test.mjs` 新增 `session.theme` 往返/清除 1 例。全量 919 pass / 0 fail / 1 skip，accept 132/132。
+- **生效条件**：`client.js` 改动走 client HMR（当前无 `pnpm run dev:web` watcher，`IssueCard` 等 client 改动需刷新页面后才会加载进 GUI）；`host/core.js`/`host/surface.js` 改动需宿主重启或 HMR 重载。
+
 ### 工具注入层去重：pdsh 已替代的 DSH 工具不进 systemPrompt
 
 - **为什么需要**：`web_search`/`web_fetch` 原先只有「调用时拒绝 + preset 不挂」两层，模型仍可能在其他 preset 下看到它们的 schema。用户要求：**注入大模型时只注入 pdsh 工具，不注入已被 pdsh 替代的 DSH 原生工具**。

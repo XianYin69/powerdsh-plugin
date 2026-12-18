@@ -33,6 +33,8 @@ import {
   writeJson,
   writeSessionContinueMode,
   writeSessionPref,
+  writeSessionTheme,
+  readSessionTheme,
 } from './core.js'
 import { authorizeProject, projectStatus } from './project.js'
 import { applyEdit } from './edit.js'
@@ -1013,6 +1015,26 @@ export function createHandler(ctx, hooks) {
           const root = pick('root')
           if (root) await hooks?.onProjectChanged?.(root)
           return send(res, 200, { ok: true, session: { id: sessionId, enabled } })
+        }
+        case 'session.theme': {
+          // Per-session A+C theme override. GET returns the pinned theme (or
+          // null); POST with action=set persists one, action=clear removes it.
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          if (req.method === 'POST') {
+            const op = String(body.action ?? 'set')
+            if (op === 'clear') {
+              await writeSessionTheme(sessionId, null)
+              return send(res, 200, { ok: true, session: sessionId, theme: null })
+            }
+            const raw = body.theme && typeof body.theme === 'object' ? body.theme : {}
+            const theme = {}
+            if (typeof raw.palette === 'string' && raw.palette) theme.palette = raw.palette.slice(0, 40)
+            if (raw.mode === 'light' || raw.mode === 'dark') theme.mode = raw.mode
+            await writeSessionTheme(sessionId, theme)
+            return send(res, 200, { ok: true, session: sessionId, theme })
+          }
+          return send(res, 200, { ok: true, session: sessionId, theme: await readSessionTheme(sessionId) })
         }
         case 'authorize': {
           const root = pick('root')

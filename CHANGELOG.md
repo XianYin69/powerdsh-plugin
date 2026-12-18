@@ -2,6 +2,12 @@
 
 ## 未发布
 
+### 回退：工作台恢复为「只换肤」
+
+- **撤销全部假浮层与隐藏原生框架**：用户指出此前在 `shell.overlay` 堆的会话列表/工具条/热力图/状态栏/侧栏外壳都是照设计稿静态 HTML 画的假组件——没有真实功能、还挡住正文；用 CSS 隐藏原生侧栏/右栏/会话头也是错的方向。已全部移除：`pdshSetWorkbenchActive`/`pdshSubscribeWorkbenchActive`、`PDSH_WB_CHROME_HIDDEN`、`installWorkbenchChrome`、`WorkbenchOverlay`、shell.overlay 注册、相关 locale 键与测试。原生界面结构完全恢复。
+- **保留**：会话级 `WorkbenchTheme`（overrideTokens 换肤）、`session.theme` 会话级设置、6 套配色与交互态 token（逐值对齐设计稿 4 套 + hover/solid/border 分档）。工作台最终形态 = 配色主题，不改界面结构。
+- **不再做 root 替换**：DSH 标 root 为 `shadows-shipped-ui`，替换后白屏且无法从界面恢复；AppFrame 实现/props 组装不导出，fork 需自实现 store 引擎协议，风险与成本远超收益。design-review.md 的警告成立。
+
 ### A+C 工作台：恢复装饰浮层 + 全部设置会话级 + 设计稿交互态 token
 
 - **背景**：用户指出主题与当初设计稿（`sample_interfaces/ac-merge.html` + `design-review.md`）不一致。核对后确认：原始 4 套配色色值逐值一致，但 ① 设计稿是完整 A+C 界面（悬浮侧栏/满屏/左上指示/右上工具条），当前只剩换肤；② 设计稿 20 个配色变量，当前只映射 11 个 token；③ 设置写项目级 `.pdsh/config.json`，切会话串味。

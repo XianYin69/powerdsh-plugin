@@ -413,8 +413,7 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 - **配置键读取**：组件从 `/pdsh/api?action=state` 的 `status.config` 读 `workbenchEnabled` / `workbenchPalette`（顶层 `config` 是搜索配置投影，不含工作台键，此前误读导致开关不生效）。
 - **默认关闭，设置页「主题」分组控制**：`workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置 → PowerDSH → 「主题（A+C 工作台）」分组提供开关、6 套配色（暖纸/石墨/苔绿/夜墨/沙丘/板岩）、明暗、尺寸控制；选配色/明暗通过内存预览总线即时生效，不必等落盘往返；关闭时组件返回 `null`，DSH 原生界面完全不变。
 - **每会话独立设置（全部 6 个键）**：PowerDSH 侧栏面板顶部的「本会话主题」面板可为当前会话锁定 `enabled/palette/mode/scale/heatmap/flow` 全部 6 项，覆盖项目级配置；`session.theme` API（GET / POST set|clear）把覆盖存进 `sessions.json`，切会话各读各的、互不串味，不影响项目配置与其他对话。`WorkbenchTheme` 的 `enabled` 也按会话优先。`workbenchScale` 统一为数字。
-- **A+C 视觉框架（已恢复）**：按设计稿 `sample_interfaces/ac-merge.html` 在 `shell.overlay`（root click-through list slot）铺一层三栏视觉骨架——左上会话指示、右上工具条、左侧悬浮侧栏外壳（会话列表）、右侧热力图（近 12 周，数据来自 `workbench.data`）、底部状态栏；底容器 `pointer-events:none`，中间消息区完全透明可点。颜色全用 `--dsw-alias-*` token 自动跟随换肤。
-- **隐藏原生框架**：工作台激活时 `installWorkbenchChrome` 给 AppFrame 打标记（靠 `[data-rightbar-col]` 的父级定位，不硬编码哈希类名），用 `body[data-pdsh-wb]` 下的 CSS 隐藏原生侧栏列、右栏列、拖拽把手、原生底栏，中间对话列 `grid-template-columns:0 1fr 0` 铺满——原生框架外观消失。消息流与输入框仍是 DSH 真实组件（功能不丢）。工具条「显示原生侧栏」开关可临时恢复侧栏去切会话/打开文件，随时切回。**不替换 root slot**（DSH 标 `shadows-shipped-ui`，会白屏且无法从界面恢复），也不自绘消息流（DSH 不开放渲染接口，自绘丢流式/工具调用/附件且升级即破）。
+- **工作台只做换肤，不改界面结构**：曾经试过在 `shell.overlay` 上堆假组件（会话列表/工具条/热力图/状态栏）并用 CSS 隐藏原生侧栏/右栏/会话头，但那些是照着设计稿静态 HTML 画的假 UI——没有真实功能、还挡住正文，已全部撤销。DSH 不开放消息流渲染接口，替换 root 会 shadow AppFrame 导致白屏且无法从界面恢复，所以工作台**仅换肤**：会话级 `WorkbenchTheme` 用 `overrideTokens` 覆盖配色，原生界面结构一点不动。配色逐值对齐设计稿 `sample_interfaces/ac-merge.html` 的 4 套低饱和方案（纸/石墨/苔绿/夜墨）+ 交互态（hover/solid/border 分档）。
 - **数据面**：host 保留 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死），供后续独立界面复用；浮层当前只做会话指示与工具条装饰，不消费热力图数据。
 - **边界**：`host/surface.js` / `host/core.js` 改动需宿主 HMR 重载或重启；`client.js` 走 client HMR。
 

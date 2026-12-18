@@ -695,44 +695,6 @@ function pdshSubscribePreview(fn) {
 }
 
 /**
- * 工作台"激活"信号：会话级 WorkbenchTheme 在应用主题时置 true、未激活或已
- * 撤销时置 false；root 级的 WorkbenchOverlay 订阅它来决定是否显示装饰浮层，
- * 避免 root 组件去猜当前是哪个会话、有没有锁定开关。
- */
-var PDSH_WB_ACTIVE = false
-var pdshWbActiveListeners = []
-function pdshSetWorkbenchActive(active) {
-  if (PDSH_WB_ACTIVE === Boolean(active)) return
-  PDSH_WB_ACTIVE = Boolean(active)
-  pdshWbActiveListeners.slice().forEach(function (fn) { try { fn(PDSH_WB_ACTIVE) } catch (e) {} })
-}
-function pdshSubscribeWorkbenchActive(fn) {
-  pdshWbActiveListeners.push(fn)
-  return function () {
-    var i = pdshWbActiveListeners.indexOf(fn)
-    if (i >= 0) pdshWbActiveListeners.splice(i, 1)
-  }
-}
-
-/**
- * 是否隐藏原生侧栏/右栏框架（工作台激活时的默认态）。工具条的"显示原生侧栏"
- * 开关会置 false 临时找回侧栏去切换会话/打开文件，installWorkbenchChrome 读它。
- */
-var PDSH_WB_CHROME_HIDDEN = true
-var pdshWbChromeListeners = []
-function pdshSetChromeHidden(hidden) {
-  PDSH_WB_CHROME_HIDDEN = Boolean(hidden)
-  pdshWbChromeListeners.slice().forEach(function (fn) { try { fn(PDSH_WB_CHROME_HIDDEN) } catch (e) {} })
-}
-function pdshSubscribeChromeHidden(fn) {
-  pdshWbChromeListeners.push(fn)
-  return function () {
-    var i = pdshWbChromeListeners.indexOf(fn)
-    if (i >= 0) pdshWbChromeListeners.splice(i, 1)
-  }
-}
-
-/**
  * Every palette must define a complete light+dark pair with the same key set.
  * Returns a list of human-readable problems (empty = healthy); used by tests
  * so a half-filled new palette cannot ship with a missing token.
@@ -1222,12 +1184,6 @@ window.__ModuleLoader__.load({
       'workbench.more': '多',
       'workbench.noSession': '无会话',
       'workbench.enterHint': '给 DSH 发消息…',
-      'workbench.overlayHint': 'A+C 工作台浮层：收起侧栏后左上显示当前会话、右上显示工具条',
-      'workbench.overlayTools': '工具',
-      'workbench.overlayCollapse': '收起侧栏',
-      'workbench.overlayExpand': '展开侧栏',
-      'workbench.overlayShowNative': '显示原生侧栏',
-      'workbench.overlayHideNative': '隐藏原生侧栏',
       'workbench.palette': '界面配色',
       'workbench.mode': '明暗',
       'workbench.scale': '尺寸',
@@ -1592,12 +1548,6 @@ window.__ModuleLoader__.load({
       'workbench.more': 'More',
       'workbench.noSession': 'No sessions',
       'workbench.enterHint': 'Message DSH…',
-      'workbench.overlayHint': 'A+C overlay: session indicator top-left, tool rail top-right after collapsing the sidebar',
-      'workbench.overlayTools': 'Tools',
-      'workbench.overlayCollapse': 'Collapse sidebar',
-      'workbench.overlayExpand': 'Expand sidebar',
-      'workbench.overlayShowNative': 'Show native sidebar',
-      'workbench.overlayHideNative': 'Hide native sidebar',
       'workbench.palette': 'Palette',
       'workbench.mode': 'Theme',
       'workbench.scale': 'Size',
@@ -1897,73 +1847,6 @@ window.__ModuleLoader__.load({
       return function () {
         clearInterval(poll)
         try { observer.disconnect() } catch (e) {}
-      }
-    }
-
-    /**
-     * A+C 隐藏原生框架：不替换 root（那是白屏高风险），而是在原生 AppFrame 上
-     * 打一个标记，用 CSS 把侧栏列、右栏列、拖拽把手、原生底栏藏起来，让中间
-     * 对话列铺满。消息流与输入框仍是 DSH 原生真实组件——功能不丢，只是框架
-     * 外观由 A+C 视觉层接管。样式只在 body[data-pdsh-wb] 下生效，可一键撤销。
-     * 定位靠 data 属性（[data-rightbar-col] 的父级就是 frame），不硬编码哈希类名。
-     */
-    function installWorkbenchChrome() {
-      if (typeof document === 'undefined') return function () {}
-      var style = document.createElement('style')
-      style.setAttribute('data-pdsh-wb-chrome', '1')
-      style.textContent = [
-        'body[data-pdsh-wb] [data-pdsh-wb-frame]{grid-template-columns:0 minmax(0,1fr) 0!important}',
-        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-pdsh-wb-sidebar],',
-        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-rightbar-col],',
-        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-side],',
-        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-sidebar-mask],',
-        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-shell-bottom],',
-        // 原生会话头（标题/任务名/PowerDSH 标签/子智能体数/对话·轨迹 tab）也隐藏，
-        // 由 A+C 浮层的会话指示胶囊与状态栏接管这些信息。锚点都是稳定 data 属性。
-        'body[data-pdsh-wb] [data-window-drag],',
-        'body[data-pdsh-wb] [data-conversation-tabs],',
-        'body[data-pdsh-wb] [data-conversation-header-corner]{display:none!important}',
-      ].join('\n')
-      ;(document.head || document.documentElement).appendChild(style)
-      function mark() {
-        var col = document.querySelector('[data-rightbar-col]')
-        if (!col || !col.parentElement) return
-        var frame = col.parentElement
-        frame.setAttribute('data-pdsh-wb-frame', '1')
-        // sidebarCol is the direct child div that is not one of the known seats.
-        var kids = frame.children
-        for (var i = 0; i < kids.length; i += 1) {
-          var k = kids[i]
-          if (k.hasAttribute('data-rightbar-col') || k.hasAttribute('data-side')
-            || k.hasAttribute('data-sidebar-mask') || k.hasAttribute('data-shell-bottom')
-            || k.hasAttribute('data-shell-overlay') || k.hasAttribute('data-shell-leading')) continue
-          if (k.tagName === 'DIV') { k.setAttribute('data-pdsh-wb-sidebar', '1'); break }
-        }
-      }
-      mark()
-      var observer = typeof MutationObserver === 'function' ? new MutationObserver(mark) : null
-      if (observer) observer.observe(document.body || document.documentElement, { childList: true, subtree: true })
-      var apply = function () {
-        try {
-          if (PDSH_WB_ACTIVE && PDSH_WB_CHROME_HIDDEN) document.body.setAttribute('data-pdsh-wb', '1')
-          else document.body.removeAttribute('data-pdsh-wb')
-        } catch (e) {}
-      }
-      apply()
-      var unsubActive = pdshSubscribeWorkbenchActive(apply)
-      var unsubHidden = pdshSubscribeChromeHidden(apply)
-      return function () {
-        try { document.body.removeAttribute('data-pdsh-wb') } catch (e) {}
-        if (unsubActive) unsubActive()
-        if (unsubHidden) unsubHidden()
-        if (observer) observer.disconnect()
-        if (style.parentNode) style.parentNode.removeChild(style)
-        try {
-          var frames = document.querySelectorAll('[data-pdsh-wb-frame]')
-          for (var i = 0; i < frames.length; i += 1) frames[i].removeAttribute('data-pdsh-wb-frame')
-          var sides = document.querySelectorAll('[data-pdsh-wb-sidebar]')
-          for (var j = 0; j < sides.length; j += 1) sides[j].removeAttribute('data-pdsh-wb-sidebar')
-        } catch (e) {}
       }
     }
 
@@ -5075,8 +4958,7 @@ window.__ModuleLoader__.load({
           React.useEffect(function () {
             // enabled 会话级优先：会话锁了开/关就用它的，否则回退项目配置。
             var enabled = (sessTheme && typeof sessTheme.enabled === 'boolean') ? sessTheme.enabled : cfg.enabled
-            if (!enabled || !cfg.loaded) { pdshSetWorkbenchActive(false); return }
-            pdshSetWorkbenchActive(true)
+            if (!enabled || !cfg.loaded) return
             var palette = (sessTheme && sessTheme.palette) ? sessTheme.palette : (preview.palette || cfg.palette || 'paper')
             var mode = (sessTheme && sessTheme.mode) ? sessTheme.mode : (preview.mode || cfg.mode || 'light')
             var theme = null
@@ -5087,7 +4969,6 @@ window.__ModuleLoader__.load({
             try { if (typeof theme.setTheme === 'function') theme.setTheme(mode) } catch (e) {}
             return function () {
               if (dispose) dispose()
-              pdshSetWorkbenchActive(false)
               try { if (typeof theme.setTheme === 'function') theme.setTheme(cfg.mode || 'light') } catch (e) {}
             }
           }, [cfg.enabled, cfg.loaded, cfg.palette, cfg.mode, sessTheme, preview.palette, preview.mode, sessionId])
@@ -5095,118 +4976,6 @@ window.__ModuleLoader__.load({
           return null
         }
 
-        /**
-         * A+C 视觉框架（设计稿 ac-merge.html 的三栏骨架）：
-         *   左上会话指示 / 右上工具条 / 左侧悬浮侧栏外壳（会话列表）/
-         *   右侧热力图 / 底部状态栏。中间消息区完全透明且 pointer-events:none，
-         *   原生消息流与输入框照常可见可交互——本组件只是"视觉框架"，不替代
-         *   真实输入/消息（DSH 不开放消息流渲染接口，自绘会丢流式/工具调用）。
-         *
-         * 挂在 root 作用域的 shell.overlay（click-through list slot）：底容器
-         * pointer-events:none，只有胶囊/侧栏 opt-in 点击。颜色全用 --dsw-alias-*
-         * token 自动跟随 WorkbenchTheme 换肤。侧栏展开/收起走 ctx.layout API。
-         */
-        function WorkbenchOverlay() {
-          var activeState = React.useState(PDSH_WB_ACTIVE)
-          var active = activeState[0]
-          var setActive = activeState[1]
-          var dataState = React.useState({ sessions: [], heatmap: [], total: 0, title: '', root: '', task: null })
-          var wb = dataState[0]
-          var setWb = dataState[1]
-          var sideState = React.useState(false)
-          var sideOpen = sideState[0]
-          var setSideOpen = sideState[1]
-          var foldState = React.useState(true)
-          var heatFolded = foldState[0]
-          var setHeatFolded = foldState[1]
-          React.useEffect(function () {
-            setActive(PDSH_WB_ACTIVE)
-            return pdshSubscribeWorkbenchActive(function (next) { setActive(next) })
-          }, [])
-          React.useEffect(function () {
-            if (!active) return
-            var stopped = false
-            function pull() {
-              apiGet('state').then(function (st) {
-                if (stopped) return
-                var status = (st && st.status) || {}
-                var root = status.root || ''
-                var byRoot = root ? { root: root } : {}
-                apiGet('workbench.data', byRoot).then(function (d) {
-                  if (stopped) return
-                  var sessions = (d && d.sessions) || []
-                  setWb({
-                    sessions: sessions,
-                    heatmap: (d && d.heatmap) || [],
-                    total: (d && d.total) || 0,
-                    title: (sessions[0] && sessions[0].name) || t('workbench.noSession'),
-                    root: root,
-                    task: (d && d.activeTask) || null,
-                  })
-                }, function () {})
-              }, function () {})
-            }
-            pull()
-            var timer = setInterval(pull, pollInterval(8000, 30000))
-            return function () { stopped = true; clearInterval(timer) }
-          }, [active])
-          if (!active) return null
-          var toggleSidebar = function () {
-            try { if (ctx.layout && typeof ctx.layout.toggleSidebar === 'function') ctx.layout.toggleSidebar() } catch (e) {}
-          }
-          var shell = {
-            border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 12,
-            background: 'var(--dsw-alias-bg-layer-1)', boxShadow: 'var(--dsw-shadow-lv1)',
-            color: 'var(--dsw-alias-label-secondary)', pointerEvents: 'auto',
-          }
-          var heatColor = function (n) {
-            var lv = pdshHeatLevel ? pdshHeatLevel(n) : 0
-            return ['var(--dsw-alias-bg-layer-3)', 'var(--dsw-alias-interactive-bg-hover)', 'var(--dsw-alias-card-fill-hover)', 'var(--dsw-alias-button-info-fill)', 'var(--dsw-alias-state-business-primary)'][lv] || 'var(--dsw-alias-bg-layer-3)'
-          }
-          return h('div', { style: { position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 60, fontFamily: 'inherit' } },
-            // 左上：会话指示（镜像当前会话名，纯展示）。
-            h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 12, left: 16, maxWidth: 260, display: 'flex', alignItems: 'center', gap: 6, padding: '5px 10px' }), title: t('workbench.overlayHint') },
-              h('span', { style: { color: 'var(--dsw-alias-state-business-primary)' } }, '◈'),
-              h('span', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, wb.title || t('workbench.noSession')),
-            ),
-            // 右上：工具条（收侧栏 / 展开侧栏外壳）。
-            h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 12, right: 16, display: 'flex', alignItems: 'center', gap: 6, padding: '5px 8px' }) },
-              h('span', { style: { color: 'var(--dsw-alias-label-caption)', fontSize: 11 } }, t('workbench.overlayTools')),
-              button(t('workbench.sidebar'), function () { setSideOpen(!sideOpen) }, { primary: sideOpen }),
-              button(PDSH_WB_CHROME_HIDDEN ? t('workbench.overlayShowNative') : t('workbench.overlayHideNative'), function () { pdshSetChromeHidden(!PDSH_WB_CHROME_HIDDEN) }, { primary: !PDSH_WB_CHROME_HIDDEN }),
-              button(t('workbench.overlayCollapse'), toggleSidebar, { primary: true }),
-            ),
-            // 左侧悬浮侧栏外壳：会话列表（来自 workbench.data，纯展示，不改原生导航）。
-            sideOpen ? h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 52, left: 16, width: 240, maxHeight: '60vh', overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 4 }) },
-              h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-caption)', padding: '2px 4px 6px' } }, t('workbench.sessions') + ' · ' + wb.sessions.length),
-              wb.sessions.slice(0, 20).map(function (s, i) {
-                return h('div', { key: s.id, style: { padding: '6px 8px', borderRadius: 8, background: i === 0 ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent', color: i === 0 ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)', fontSize: 12, display: 'flex', justifyContent: 'space-between', gap: 8 } },
-                  h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, s.name),
-                  h('span', { style: { color: 'var(--dsw-alias-label-caption)', fontSize: 10, flex: 'none' } }, String(s.count || 0)),
-                )
-              }),
-            ) : null,
-            // 右侧热力图小面板（可折叠）：近 12 周活跃，数据来自 workbench.data。
-            h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 52, right: 16, padding: 8, display: 'flex', flexDirection: 'column', gap: 6, width: heatFolded ? 96 : 232 }) },
-              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 } },
-                h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-caption)' } }, t('workbench.heatmap') + ' · ' + t('workbench.heatmapWeeks')),
-                button(heatFolded ? '›' : '‹', function () { setHeatFolded(!heatFolded) }),
-              ),
-              heatFolded ? null : h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(12, 1fr)', gap: 2, width: 216 } },
-                wb.heatmap.map(function (cell, i) {
-                  return h('span', { key: cell.date, title: cell.date + ' · ' + cell.count, style: { width: 14, height: 14, borderRadius: 3, background: heatColor(cell.count || 0) } })
-                }),
-              ),
-            ),
-            // 底部状态栏：项目 / 任务 / 活跃统计（输入框下方，不遮挡输入）。
-            h('div', { style: Object.assign({}, shell, { position: 'absolute', bottom: 6, left: '50%', transform: 'translateX(-50%)', display: 'flex', alignItems: 'center', gap: 12, padding: '4px 12px', maxWidth: '90vw', overflow: 'hidden' }) },
-              h('span', { style: { color: 'var(--dsw-alias-state-success-primary, #4ea37a)', fontSize: 11 } }, '●'),
-              h('span', { style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 11 } },
-                (wb.root ? wb.root.split(/[\\/]/).filter(Boolean).pop() : t('workbench.noProject')) + (wb.task ? ' · ' + wb.task : '') + ' · ' + wb.total + ' ' + t('workbench.totalSessions'),
-              ),
-            ),
-          )
-        }
 
         // --------------------------------------------------------- registrations
         ctx.inject(['sidebarRightTabs'], function (child) {
@@ -5281,14 +5050,6 @@ window.__ModuleLoader__.load({
           )
         })
 
-        // A+C 装饰浮层：root 作用域的 click-through 层，跟随 WorkbenchTheme 的激活信号。
-        ctx.slots.inject('shell.overlay', function () {
-          return ctx.slots.register(
-            { name: 'shell.overlay', id: 'powerdsh-workbench-overlay', order: 5, locale: NS },
-            WorkbenchOverlay,
-          )
-        })
-
         ctx.slots.inject('conversation.composer.dock', function () {
           return ctx.slots.register(
             { name: 'conversation.composer.dock', id: 'powerdsh-status', order: 900, locale: NS },
@@ -5333,8 +5094,6 @@ window.__ModuleLoader__.load({
         })
 
         ctx.effect(installUserRecallObserver, 'powerdsh: user recall observer')
-        // A+C 隐藏原生框架（侧栏/右栏/把手/底栏），仅在工作台激活时生效，可撤销。
-        ctx.effect(installWorkbenchChrome, 'powerdsh: workbench chrome')
 
         ctx.slots.inject('conversation.input.right', function () {
           return ctx.slots.register(

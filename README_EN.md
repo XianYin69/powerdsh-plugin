@@ -197,6 +197,18 @@ Search and get both accept `scope`; global memory is injected before project mem
 - `pdsh_doctor` answers "is this version running correctly" — process commit vs HEAD, queue round trip, stale config keys, memory index and node counts, `.pdsh` writability.
 - `pdsh_update_guard` renames `resources/app-update.yml` to disable the desktop shell's self-updater; only renaming, fully reversible. This is an install-directory change, so a reinstall restores the file.
 
+### A+C Workbench (immersive full-screen UI, off by default)
+
+A **transparent overlay** component mounted on `shell.overlay` — it does **not** replace DSH's app root, does not rewrite existing slots, and never covers the real conversation. Turn it on at Settings → PowerDSH → the "Theme (A+C Workbench)" group; turning it off instantly restores the native DSH UI.
+
+- **Layout**: the overlay root is transparent with `pointer-events:none`; only the floating elements (top-left session indicator, floating sidebar card, collapsible top-right tool rail, bottom control bar) turn pointer events back on, so the real DSH transcript stays fully visible and interactive. "Full screen" calls DSH's own `ctx.layout.toggleSidebar()` to actually collapse the native sidebar — no CSS hard-cover.
+- **Global re-theme**: goes through DSH's official theme service `overrideTokens`, mapping the palette onto DSH's `--dsw-alias-*` / `--dsw-specific-*` tokens (each token carries both light and dark), applied inline to `body.style` by the layout layer — re-skinning the whole DSH UI. Disposing the override on disable or palette switch instantly restores the native theme. Light/dark calls the official `ctx.theme.setTheme`.
+- **Daily heatmap**: rendered inside the floating sidebar card, derived from real turn timestamps in `.pdsh/journal/*.md` — the last 12 weeks (84 days) of activity, hover for that day's session count, and all stats (active days / total sessions / streak) computed from data, never hardcoded. Data comes from `/pdsh/api?action=workbench.data`. Off by default in settings.
+- **Palettes**: four low-saturation schemes (paper / graphite / moss / ink) × light/dark, three size steps; preferences persist via `config.save`. The bottom bar switches them live, and the overlay appears on its own once enabled in settings.
+- **Input**: never hijacked — real typing still goes to DSH's native composer, with a subtle task-time glow (toggleable).
+- **Config keys** (`<project>/.pdsh/config.json`): `workbenchEnabled` (default `false`), `workbenchPalette`, `workbenchMode`, `workbenchScale`, `workbenchHeatmap`, `workbenchFlow`, `workbenchFolded`.
+- **Boundary**: `host/surface.js` / `host/core.js` changes need a host HMR reload or restart; `client.js` uses client HMR.
+
 ### System load protection and token savings
 
 All local and offline: a load guard (`/proc/loadavg`, `MemAvailable`, PSI) pauses auto-continuation and reduces concurrency when busy; `pdsh_run` kills the whole process group on timeout; panel polling is deduped and throttled. Programming token savings come from `pdsh_code_map` (delta) and `pdsh_code_slice`, with minimal patches and no full-file reads. Search savings come from a 5-minute URL cache and short extracts. These are tracked in a local savings ledger exposed via `/pdsh/api?action=state`.
@@ -216,6 +228,13 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `injectSummaryChars` | `32` | Per-entry summary truncation length. |
 | `autoCommit` | `true` | Snapshot to the `PowerDSH` branch at turn end. |
 | `autoAuthorize` | `true` | Adopt the workspace as a project automatically. |
+| `workbenchEnabled` | `false` | A+C Workbench: add a transparent overlay above the native UI (floating sidebar, top-left session, top-right rail) with global re-theme and a real sidebar collapse; off restores native DSH. |
+| `workbenchPalette` | `paper` | Workbench palette: `paper` / `graphite` / `moss` / `ink`. |
+| `workbenchMode` | `light` | Workbench theme: `light` / `dark`. |
+| `workbenchScale` | `1` | Workbench size: `0.85` / `1` / `1.15`. |
+| `workbenchHeatmap` | `false` | Show the daily activity heatmap on the new-session view (last 12 weeks, from real journal turns). |
+| `workbenchFlow` | `true` | Task-time glow on the input card. |
+| `workbenchFolded` | `false` | Collapse the top-right tool rail by default. |
 | `orchestrate` | `true` | Inject orchestration rules. |
 | `autoContinue` | `true` | Enable auto-continuation (probability-based). |
 | `autoContinueMaxRounds` | `8` | Max automatic continuation rounds. |
@@ -250,12 +269,16 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `memoryBranchLocalOnly` | `true` | Keep the memory branch local via a pre-push hook. |
 | `peakCostMode` / `peakWeekendValley` | `false` / `true` | Optional peak/off-peak cost accounting. |
 | `systemGuard` | `true` | System load guard (fail-open when metrics are unavailable). |
+| `execIsolate` | `true` | Run `pdsh_run` children in their own systemd user scope (Linux). Without it a child inherits DSH's own scope, whose `OOMPolicy=stop` means the kernel OOM-killing any process in it stops the whole scope (taking the host down with it). Fails open without systemd / user bus / Linux. |
+| `execMemoryMaxMb` | `4096` | Memory hard limit (MB) for the isolated scope; `0` = none. Over the limit the kernel kills inside that scope only. |
+| `execMemorySwapMaxMb` | `0` | Swap hard limit (MB) for the isolated scope; `0` = no swap (so hitting MemoryMax fails immediately inside the child). |
 | `junkContentFilter` | `false` | Identify (never execute or block) junk/prompt-injection content. |
 | `repeatGuard` | `true` | **Repetition circuit-breaker**: abort a generation that repeats the same text (output ×4 / thinking ×5), then queue one recovery turn that forbids restating and asks for a conclusion. The aborted turn is not distilled and gets no extra continuation. |
 | `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` | `4` / `1` / `120` | Output repetition rule: minimum consecutive repeats, minimum unit length, maximum period. |
 | `repeatThinkingMinRepeats` / `repeatThinkingMinUnit` / `repeatThinkingPeriodMax` | `5` / `6` / `240` | Thinking repetition rule (wider than output: re-quoting one conclusion is legitimate). |
 | `repeatWindowChars` | `4096` | Tail length kept per channel for the check (characters). |
 | `repeatThinkingMaxChars` | `0` (off) | Cap on reasoning characters per attempt; over it the attempt is aborted. Off by default. |
+| `repeatRecoveryMaxRounds` | `3` | Max recovery turns after a repetition break (0 = none). **The counter resets once the model produces normal output again**, so it is only the budget for one continuous burst. |
 
 ## Repetition circuit-breaker
 
@@ -266,7 +289,7 @@ A model can get stuck in two ways, and tool-level guardrails only cover the firs
 
 The second needs a streaming rule: watch `agent/assistant-stream` deltas, and when the **tail is the same unit repeated consecutively**, abort the turn with `agent.cancel({kind:'hook'})`. The durable log stays intact; only the runaway generation stops.
 
-After the abort the plugin does not go silent — it queues one recovery directive: do not restate anything from the aborted turn, output the conclusion you already reached, and keep the reasoning short. A session gets at most 3 recoveries, so the breaker cannot become a loop of its own.
+After the abort the plugin does not go silent — it queues one recovery directive: do not restate anything from the aborted turn, output the conclusion you already reached, and keep the reasoning short. A session gets at most `repeatRecoveryMaxRounds` recoveries (default 3, configurable, 0 = none), so the breaker cannot become a loop of its own. **The counter resets once the model produces normal output again** (real text, not cancelled/errored), so one accidental repeat never burns the rest of the budget.
 
 A second layer covers reasoning-chain collapse (a model with no usable tool starts inventing tool names and repeating symbols): the injected "anti-collapse" rules require saying "I cannot call that, X is missing" instead of guessing a tool name, and put a hard cap on how long the reasoning may run before it must converge into a conclusion.
 

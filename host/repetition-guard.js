@@ -31,6 +31,9 @@ export const DEFAULT_REPEAT_GUARD_CONFIG = Object.freeze({
   // 单次尝试里思考的字符上限，超限直接熔断（0 = 不按长度熔断，只按重复熔断）。
   // 默认关：长而有意义的推理不该被长度误杀。
   repeatThinkingMaxChars: 0,
+  // 同一会话最多允许几次「重复熔断」的恢复轮次；超过就停，别让熔断变成新的循环。
+  // 可自定义：模型恢复正常输出后计数会归零，所以这只是「一次连续复读」的预算。
+  repeatRecoveryMaxRounds: 3,
 })
 
 const num = (value, fallback) => {
@@ -51,6 +54,7 @@ function normalize(config = {}) {
     thinkingPeriodMax: Math.max(1, num(cfg.repeatThinkingPeriodMax, DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingPeriodMax)),
     windowChars: Math.max(256, num(cfg.repeatWindowChars, DEFAULT_REPEAT_GUARD_CONFIG.repeatWindowChars)),
     thinkingMaxChars: Math.max(0, num(cfg.repeatThinkingMaxChars, DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingMaxChars)),
+    recoveryMaxRounds: Math.max(0, Math.floor(num(cfg.repeatRecoveryMaxRounds, DEFAULT_REPEAT_GUARD_CONFIG.repeatRecoveryMaxRounds))),
   }
 }
 
@@ -229,6 +233,7 @@ export function createRepeatGuard(config = {}, { now = () => Date.now() } = {}) 
         output: { minUnit: cfg.outputMinUnit, minRepeats: cfg.outputMinRepeats, periodMax: cfg.outputPeriodMax },
         thinking: { minUnit: cfg.thinkingMinUnit, minRepeats: cfg.thinkingMinRepeats, periodMax: cfg.thinkingPeriodMax },
         thinkingMaxChars: cfg.thinkingMaxChars,
+        recoveryMaxRounds: cfg.recoveryMaxRounds,
         textChars: state?.text.length ?? 0,
         thinkChars: state?.think.length ?? 0,
         tripped: state?.tripped ?? null,
@@ -239,6 +244,32 @@ export function createRepeatGuard(config = {}, { now = () => Date.now() } = {}) 
       else sessions.delete(String(sid ?? 'default'))
     },
   }
+}
+
+/**
+ * 恢复预算的纯判定：熔断轮累加，模型恢复正常输出后归零。
+ *
+ * 「恢复」的判据不是看文案里有没有 completed，而是看这一轮**真的产出了正常输出**：
+ * 不是熔断轮、没有出错、没有被用户/系统取消，且助手确实写了内容。这样恢复轮次
+ * 一旦正常输出，计数立刻归零——不会让一次偶发复读烧掉后续所有预算。
+ *
+ * @returns {{reset:boolean, recover:boolean, exhausted:boolean, count:number, round:number, maxRounds:number}}
+ */
+export function repeatRecoveryDecision({ hit, reason, lastAssistant, used = 0, maxRounds = 3 } = {}) {
+  const max = Number.isFinite(Number(maxRounds)) && Number(maxRounds) >= 0 ? Math.floor(Number(maxRounds)) : 3
+  const spent = Number.isFinite(Number(used)) && Number(used) > 0 ? Math.floor(Number(used)) : 0
+  if (hit) {
+    const next = spent + 1
+    return next <= max
+      ? { reset: false, recover: true, exhausted: false, count: next, round: next, maxRounds: max }
+      : { reset: false, recover: false, exhausted: true, count: 0, round: next, maxRounds: max }
+  }
+  const kind = String(reason ?? '')
+  const interrupted = kind === 'aborted' || kind === 'cancelled' || kind === 'error'
+  const hasOutput = String(lastAssistant ?? '').trim().length > 0
+  return !interrupted && hasOutput
+    ? { reset: true, recover: false, exhausted: false, count: 0, round: 0, maxRounds: max }
+    : { reset: false, recover: false, exhausted: false, count: spent, round: 0, maxRounds: max }
 }
 
 /**

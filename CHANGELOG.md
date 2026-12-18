@@ -2,6 +2,30 @@
 
 ## 未发布
 
+### pdsh_run 子进程隔离 + 内存硬限：OOM 不再连坐 DSH 宿主
+
+- **事故**：12-18 12:56 内核 OOM 杀掉 `lceda-pro`（pid 25605，899MB anon）。它跑在 `app-deepseek-harness-4298.scope` 里——是 08:59 另一个会话用 `pdsh_run` + `nohup` 起的嘉立创EDA，留在 DSH 的 cgroup 里。systemd 见该 scope 有进程被 OOM 杀，而该 scope `OOMPolicy=stop`（系统默认 `DefaultOOMPolicy=stop`）→ **停掉整个 DSH scope**，用户看到「DeepSeek Harness 已被 Linux 内核终止」。子进程被 OOM 杀 → 连坐宿主。
+- **修法（隔离 + 硬限）**：`pdsh_run` 的子进程默认改走 `systemd-run --user --scope -p MemoryMax=4096M -p MemorySwapMax=0 --quiet -- <cmd>`。独立 `run-*.scope` 让 OOM 只影响该子进程；`MemoryMax` 把它的内存封顶，超限由内核在该 scope 内动手（实测 `python3` 分配 80×16MB 在 512MB 上限下被 SIGKILL，宿主与系统内存毫发无伤）。
+- **fail-open**：非 Linux / 无 `XDG_RUNTIME_DIR` / 无 `DBUS_SESSION_BUS_ADDRESS` / `systemd-run` 探测失败（一次进程内缓存）→ 照旧直接 spawn，功能不受影响。
+- **关键坑（必须转义 `$`）**：`systemd-run` 会把 argv 里的 `$VAR` / `${...}` 当环境变量展开（`$$` 是它的字面 `$` 转义）。不转义时 `wrapBash` 的 `${!__pdshA[@]}` 被展开成空串——stderr 出现 `Invalid environment variable name...`，持久 shell 的环境变量回传直接断掉（2 个 persist 测试红）。`isolationArgs` 现在把每个参数里的 `$` 转义成 `$$`；实测 `$X`、`${X}world`、`$?`、`${!A[@]}` 全部恢复正常。
+- **ENOENT 归一**：`systemd-run` 找不到可执行文件时不抛 ENOENT，而是 exit 1 + `Failed to find executable X: No such file or directory`。`runProgram` 把它归一成 `error` 含 ENOENT，解释器回退链（`pwsh`→`powershell`、`python`→`py`）才不会断。
+- **SIGKILL 留痕**：被内核 OOM 杀掉时 node 给 `code=null` + `signal=SIGKILL`；`formatExec` 新增一行说明「可能是触及隔离 scope 的内存硬限（MemoryMax），或外部 kill」，不静默当作普通退出。
+- **配置**（`DEFAULT_CONFIG`，走 `config.save` 自动白名单）：`execIsolate`（默认 `true`）、`execMemoryMaxMb`（默认 `4096`）、`execMemorySwapMaxMb`（默认 `0`），在 `configureGuard` 里接给 `configureExec`。
+- **测试**：新增 `test/exec-isolation.test.mjs`（13 例：候选判定、参数拼装、`$` 转义、配置边界、隔离下 stdout/stderr/退出码/cwd/env/超时杀进程组、持久 shell 状态回传、SIGKILL 提示）。全量 898 项（897 通过 / 1 跳过 / 0 失败），accept 132/132。
+- **生效条件**：`host/exec.js` / `host/core.js` / `host/surface.js` 改动需宿主重启或 HMR 重载。
+
+### A+C 工作台：会话级换肤（无浮层，默认关闭）
+
+- **是什么**：把之前 `sample_interfaces/` 里的 A+C 配色做进 powerdsh 插件，但**只保留换肤、去掉全部浮层 UI**。早期版本把一套浮层控件（左上会话指示、悬浮侧栏卡片、右上工具条、底部控制条、流光）盖在 DSH 原生界面上，两套 UI 叠加、互相遮挡，已整体删除。现在工作台**不渲染任何界面**，只负责配色。
+- **会话级生效（关键修正）**：换肤组件挂在**会话作用域**的 `conversation.composer.dock` 上——每个对话单独挂载，挂载时覆盖主题、切换/关闭对话时自动 dispose，主题**不会泄漏到其他对话**。这是「主题只对本次对话生效」的实现：作用域即会话，而不是写死一个全局层。
+- **换肤走 DSH 官方 theme service**：`ctx.theme.overrideTokens('powerdsh', { token: { light, dark } })` 覆盖 `--dsw-alias-*` / `--dsw-specific-*`，由 layout 的 ThemePresenter 内联应用到 `body.style`。手写 `<style>` 里的 `!important` 赢不过内联样式，所以必须走这个 API；dispose 即恢复原生主题。明暗切换调用官方 `ctx.theme.setTheme`，与 DSH 外观设置同一处持久化。
+- **配置键读取修正**：组件从 `/pdsh/api?action=state` 读 `status.config`（完整项目配置，含 `workbenchEnabled/workbenchPalette`）；此前误读顶层 `config`（那是搜索配置投影，无工作台键），导致开关永远读不到、界面不生效。
+- **默认关闭，设置页「主题」分组控制**：`DEFAULT_CONFIG` 的 `workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置页「主题（A+C 工作台）」分组提供开关、4 套配色、明暗、尺寸、热力图、流光控制；关闭时组件返回 `null`，DSH 原生界面完全不变。
+- **数据面保留**：host 的 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死）与相关纯函数（`pdshHeatLevel/Stats/Months`）保留并单测，供后续独立界面复用；当前无浮层 UI 消费它。
+- **locale**：zh/en 内联字典与 `locale/*.json` 同步新增 `workbench.*` 与 `settings.groupTheme` 键（locale 一致性测试强制两边相等）。
+- **测试**：`test/client-boot.test.mjs`（工作台挂在会话作用域 composer.dock、热力图等级/统计/月份分组、配色投影回落、主题 overrideTokens 映射）；`test/surface.test.mjs`（workbench.data 空集与真实 journal 聚合）。全量 884 pass / 0 fail / 1 skip，accept 129/129。
+- **生效条件**：`client.js` 改动走 client HMR；`host/surface.js`/`host/core.js` 改动需宿主重启或 HMR 重载。设置项与换肤都在 client 侧，宿主重启后重开设置页即可。
+
 ### 工具注入层去重：pdsh 已替代的 DSH 工具不进 systemPrompt
 
 - **为什么需要**：`web_search`/`web_fetch` 原先只有「调用时拒绝 + preset 不挂」两层，模型仍可能在其他 preset 下看到它们的 schema。用户要求：**注入大模型时只注入 pdsh 工具，不注入已被 pdsh 替代的 DSH 原生工具**。
@@ -10,6 +34,14 @@
 - **范围只列完全等价替代**：`web_search`/`web_fetch` → `pdsh_search`/`pdsh_fetch`。`read`/`write`/`glob`/`grep`/`todo`/`subagent`/`ask_user_question`/`skill`/`present` 等**无 pdsh 等价物**，不进此列（砍掉会废掉编排、提问、技能加载与交付链路）。
 - **测试**：`test/wiring.test.mjs` 给 fakeHost 的 `agent.ctx` 补 `tools.restrict` 记录，新增断言「`agent/created` 触发一次 agent 作用域 restrict、deny 为 `web_search`/`web_fetch`、用 deny 而非 allow」。全量 877 pass / 0 fail。
 - **生效条件**：`host/surface.js` 改动在宿主 HMR 根内或需重启宿主；新会话生效（已开会话的注入段是旧的，需重开或重启）。
+
+### 重复熔断：恢复次数可自定义，恢复后计数重置
+
+- **用户要求**：「重复熔断需要可以自定义的次数，而且熔断恢复后（模型可以正常输出）熔断次数需要重置」。
+- **恢复次数可自定义**：原先硬编码在 `host/surface.js` 的 `const maxRecovery = 3` 抽成配置项 `repeatRecoveryMaxRounds`（默认 `3`，`0` = 熔断后不再恢复），落在 `DEFAULT_CONFIG`（`host/core.js`）与 `DEFAULT_REPEAT_GUARD_CONFIG`（`host/repetition-guard.js`），走 `config.save` 白名单；设置页「重复熔断」分组新增输入框「熔断后最多恢复几轮（0 = 不再恢复）」，中英 `locale/*.json` 与内联字典同步。
+- **恢复判据抽成纯函数 `repeatRecoveryDecision()`**：判定「模型恢复正常输出」不再只看 `payload.reason.kind === 'completed'`，而是看**这一轮真的有实际文字输出、且没有被取消/出错**（`aborted` / `cancelled` / `error` 都不算恢复）。这样熔断后的恢复轮次只要正常输出，计数立刻归零；反之一次偶发复读不会烧掉后续所有预算。
+- **计数语义**：熔断轮累加到上限就停（记一次 `exhausted` 并清零）；正常输出轮归零。诊断 `/pdsh/api?action=state` 的 `repeat` 投影新增 `recoveryMax`（当前上限）与 `recoveryUsed`（各会话已用次数），`repeatGuard.snapshot()` 暴露 `recoveryMaxRounds`。
+- **测试**：`test/repetition-guard.test.mjs` 新增 4 例（自定义上限累加/用尽、默认 3、正常输出归零、出错/空输出不重置）；`test/wiring.test.mjs` 新增 2 例（真实 turn/end 链路上自定义 2 轮且重置后再熔断从 1 起算；自定义 1 轮用尽记 `exhausted`）。全量测试通过。
 
 ### 重复输出 / 重复思考熔断（新增 `host/repetition-guard.js`）
 

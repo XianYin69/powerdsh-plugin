@@ -5,6 +5,7 @@ import {
   createRepeatGuard,
   findRepetition,
   repeatGuardLine,
+  repeatRecoveryDecision,
   repetitionRecoveryDirective,
 } from '../host/repetition-guard.js'
 
@@ -167,4 +168,52 @@ test('默认配置是保守的：输出 4 次、思考 5 次且单元更长', ()
   assert.equal(DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingMinRepeats, 5)
   assert.equal(DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingMinUnit, 6)
   assert.equal(DEFAULT_REPEAT_GUARD_CONFIG.repeatThinkingMaxChars, 0)
+})
+
+test('恢复预算可自定义：熔断轮累加，到上限就停', () => {
+  let used = 0
+  const step = (hit) => repeatRecoveryDecision({ hit, reason: hit ? 'aborted' : 'completed', lastAssistant: '正常输出', used, maxRounds: 5 })
+  // 自定义 5 轮：前 5 次都能恢复
+  for (let i = 1; i <= 5; i += 1) {
+    const r = step(true)
+    assert.equal(r.recover, true, `第 ${i} 次仍可恢复`)
+    assert.equal(r.round, i)
+    assert.equal(r.maxRounds, 5)
+    used = r.count
+  }
+  const over = step(true)
+  assert.equal(over.exhausted, true, '超过 5 次就停')
+  assert.equal(over.recover, false)
+  assert.equal(over.count, 0, '用尽后计数清零')
+})
+
+test('默认上限 3 轮，0 表示熔断后不再恢复', () => {
+  assert.equal(DEFAULT_REPEAT_GUARD_CONFIG.repeatRecoveryMaxRounds, 3)
+  assert.equal(repeatRecoveryDecision({ hit: true, used: 0, maxRounds: 3 }).recover, true)
+  assert.equal(repeatRecoveryDecision({ hit: true, used: 2, maxRounds: 3 }).recover, true)
+  const over = repeatRecoveryDecision({ hit: true, used: 3, maxRounds: 3 })
+  assert.equal(over.exhausted, true)
+  // 0 = 关掉恢复
+  const off = repeatRecoveryDecision({ hit: true, used: 0, maxRounds: 0 })
+  assert.equal(off.exhausted, true, '0 轮预算：一次都不恢复')
+})
+
+test('模型恢复正常输出后计数归零（重置）', () => {
+  // 连续熔断 2 次后，这一轮正常输出了 → 计数归零
+  const reset = repeatRecoveryDecision({ hit: false, reason: 'completed', lastAssistant: '结论：三处都改好了。', used: 2, maxRounds: 3 })
+  assert.equal(reset.reset, true, '恢复正常输出 → 计数归零')
+  assert.equal(reset.count, 0)
+  // 归零后又能拿到完整预算
+  assert.equal(repeatRecoveryDecision({ hit: true, used: reset.count, maxRounds: 3 }).round, 1, '下一次熔断从 1 重新起算')
+})
+
+test('出错 / 被取消 / 空输出都不算恢复，计数保留', () => {
+  for (const reason of ['error', 'aborted', 'cancelled']) {
+    const r = repeatRecoveryDecision({ hit: false, reason, lastAssistant: '有文字', used: 2, maxRounds: 3 })
+    assert.equal(r.reset, false, `${reason} 不重置`)
+    assert.equal(r.count, 2)
+  }
+  const empty = repeatRecoveryDecision({ hit: false, reason: 'completed', lastAssistant: '   ', used: 2, maxRounds: 3 })
+  assert.equal(empty.reset, false, '没有实际输出不算恢复')
+  assert.equal(empty.count, 2)
 })

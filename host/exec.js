@@ -134,16 +134,97 @@ export function pythonCandidatesFor(platform = process.platform) {
 /** 旧常量名保留为别名：按当前平台求值一次（运行期回退链用）。 */
 export const PYTHON_CANDIDATES = pythonCandidatesFor()
 
-// 模块级默认解释器覆盖：surface 不接（主线管），先留配置入口 + 单测。
-const execConfig = { defaultShell: '' }
+// 模块级执行配置：默认解释器覆盖 + 子进程隔离/内存硬限。
+const execConfig = {
+  defaultShell: '',
+  isolate: true,
+  memoryMaxMb: 4096,
+  memorySwapMaxMb: 0,
+}
 
 /**
- * 配置 pdsh_run 的默认解释器覆盖（core.js 的 DEFAULT_CONFIG.execDefaultShell）。
- * 空串 = 不覆盖，按平台选。返回当前生效配置的副本，便于测试断言。
+ * 配置 pdsh_run 的执行策略（core.js 的 DEFAULT_CONFIG.exec* 键）。
+ * 返回当前生效配置的副本，便于测试断言。
  */
-export function configureExec({ defaultShell } = {}) {
+export function configureExec({ defaultShell, isolate, memoryMaxMb, memorySwapMaxMb } = {}) {
   if (defaultShell !== undefined) execConfig.defaultShell = String(defaultShell ?? '').trim()
+  if (isolate !== undefined) execConfig.isolate = Boolean(isolate)
+  if (memoryMaxMb !== undefined) {
+    const n = Number(memoryMaxMb)
+    if (Number.isFinite(n) && n >= 0) execConfig.memoryMaxMb = n
+  }
+  if (memorySwapMaxMb !== undefined) {
+    const n = Number(memorySwapMaxMb)
+    if (Number.isFinite(n) && n >= 0) execConfig.memorySwapMaxMb = n
+  }
   return { ...execConfig }
+}
+
+/** 当前生效的执行配置副本（测试/诊断用）。 */
+export function execSettings() {
+  return { ...execConfig }
+}
+
+/**
+ * 纯函数：拼 systemd-run --scope 的参数。
+ *
+ * 为什么隔离：pdsh_run 的子进程默认继承 DSH 自己的 systemd scope
+ * （app-deepseek-harness-<pid>.scope）。该 scope 的 OOMPolicy=stop，一旦内核 OOM
+ * 杀掉其中任何一个进程，systemd 会把整个 scope 停掉——宿主 DSH 被连坐。
+ * 把子进程放进独立的 run-*.scope，OOM 只影响它自己；MemoryMax 再把它的内存
+ * 封顶，超限时由内核在它身上动手，而不是拖垮整台机器。
+ */
+export function isolationArgs(command, args = [], { memoryMaxMb = 0, memorySwapMaxMb = 0 } = {}) {
+  const props = []
+  const max = Number(memoryMaxMb)
+  if (Number.isFinite(max) && max > 0) {
+    props.push('-p', `MemoryMax=${Math.round(max)}M`)
+    const swap = Number(memorySwapMaxMb)
+    if (Number.isFinite(swap) && swap >= 0) props.push('-p', `MemorySwapMax=${Math.round(swap)}M`)
+  }
+  // systemd-run 会把 argv 里的 `$VAR` / `${...}` 当环境变量展开（实测 `$$` 是它的
+  // 字面 `$` 转义）。不转义的话 `bash -c 'echo "$HOME"'` 会被 systemd 先吃掉一层，
+  // wrapBash 里的 `${!__pdshA[@]}` 更是被展开成空串——状态回传直接断掉。
+  const escapeDollars = (value) => String(value).replace(/\$/g, '$$$$')
+  return ['--user', '--scope', ...props, '--quiet', '--', escapeDollars(command), ...args.map(escapeDollars)]
+}
+
+/** 平台/环境判定（纯函数）：只有 Linux 且有 user bus 才可能隔离。 */
+export function isolationCandidate({ platform = process.platform, env = process.env } = {}) {
+  if (platform !== 'linux') return false
+  return Boolean(env?.XDG_RUNTIME_DIR || env?.DBUS_SESSION_BUS_ADDRESS)
+}
+
+let isolationProbe = null
+/** 探测 systemd-run --user --scope 是否可用（一次，进程内缓存）。失败即 fail-open。 */
+function isolationAvailable(env) {  if (!isolationCandidate({ env })) return Promise.resolve(false)
+  if (!isolationProbe) {
+    isolationProbe = new Promise((resolve) => {
+      let done = false
+      const finish = (ok) => {
+        if (done) return
+        done = true
+        resolve(ok)
+      }
+      try {
+        const probe = spawn('systemd-run', ['--user', '--scope', '--quiet', '--', 'true'], { stdio: 'ignore', env })
+        probe.on('error', () => finish(false))
+        probe.on('close', (code) => finish(code === 0))
+        setTimeout(() => {
+          try { probe.kill('SIGKILL') } catch { /* already gone */ }
+          finish(false)
+        }, 3000).unref?.()
+      } catch {
+        finish(false)
+      }
+    })
+  }
+  return isolationProbe
+}
+
+/** 测试用：清掉探测缓存。 */
+export function resetIsolationProbe() {
+  isolationProbe = null
 }
 
 /** 截断是显式契约：调用方必须能从结果里看出「少了东西」。 */
@@ -162,6 +243,11 @@ export function formatExec(result) {
   if (err.text.trim()) lines.push('--- stderr ---', err.text.replace(/\s+$/, ''))
   if (out.truncated || err.truncated) lines.push(`[已截断：每个流只保留前 ${MAX_CAPTURE} 字符；要完整输出请重定向到文件再读]`)
   if (result.timedOut) lines.push(`[超时 ${result.timeoutMs}ms：进程已结束]`)
+  // 被内核 OOM 杀掉时 node 给 code=null + signal=SIGKILL。这不是超时也不是代码错误，
+  // 得说清楚是「内存硬限打中了」——否则看结果的人会以为命令凭空消失。
+  if (!result.timedOut && result.signal === 'SIGKILL') {
+    lines.push('[进程被 SIGKILL 终止（code=null）：可能是触及隔离 scope 的内存硬限（MemoryMax），或外部 kill]')
+  }
   if (result.adjustedTimeout) {
     lines.push(`[超时参数 ${result.requestedTimeoutMs}ms 超出 ${MIN_TIMEOUT}–${MAX_TIMEOUT}ms，已按 ${result.timeoutMs}ms 执行]`)
   }
@@ -224,12 +310,13 @@ export function cleanNoise(text) {
 function collect(child, state, timerMs, onDone) {
   const started = Date.now()
   let done = false
-  const finish = (code) => {
+  const finish = (code, signal = null) => {
     if (done) return
     done = true
     clearTimeout(timer)
     flush()
     state.code = code
+    if (signal) state.signal = signal
     state.durationMs = Date.now() - started
     onDone(state)
   }
@@ -258,7 +345,7 @@ function collect(child, state, timerMs, onDone) {
   child.on('error', (error) => {
     state.error = error?.message ?? String(error)
   })
-  child.on('close', (code) => finish(code))
+  child.on('close', (code, signal) => finish(code, signal))
 }
 
 /**
@@ -303,7 +390,7 @@ function cwdProblem(cwd) {
   }
 }
 
-function spawnCollect(command, args, { cwd, timeoutMs, env, shell }) {
+function spawnCollect(command, args, { cwd, timeoutMs, env, shell, isolate = false }) {
   return new Promise((resolve) => {
     const clamped = clampTimeout(timeoutMs)
     const effectiveTimeout = clamped.timeoutMs
@@ -324,9 +411,14 @@ function spawnCollect(command, args, { cwd, timeoutMs, env, shell }) {
       resolve({ ...state, error: problem })
       return
     }
+    const wrapped = isolate
+      ? isolationArgs(command, args, { memoryMaxMb: execConfig.memoryMaxMb, memorySwapMaxMb: execConfig.memorySwapMaxMb })
+      : null
+    const realCommand = wrapped ? 'systemd-run' : command
+    const realArgs = wrapped ?? args
     let child
     try {
-      child = spawn(command, args, {
+      child = spawn(realCommand, realArgs, {
         cwd,
         env: env ?? process.env,
         windowsHide: true,
@@ -381,12 +473,22 @@ export async function runProgram({ shell, code, cwd, timeoutMs = DEFAULT_TIMEOUT
 
   const attempt = async (shellName, command) => {
     const definition = SHELLS[shellName](program)
+    // 隔离：能拿到 systemd user scope 就放进独立 scope（+内存硬限），
+    // 拿不到（非 Linux / 无 user bus / 无 systemd）就照旧直接 spawn，fail-open。
+    const isolate = execConfig.isolate && (await isolationAvailable(effectiveEnv ?? process.env))
     const raw = await spawnCollect(command ?? definition.command, definition.args, {
       cwd: effectiveCwd,
       timeoutMs,
       env: effectiveEnv,
       shell: shellName,
+      isolate,
     })
+    // systemd-run 找不到可执行文件时不抛 ENOENT，而是自己以 exit 1 + 这句 stderr 退出。
+    // 归一回 ENOENT 形状，下面的解释器回退链（pwsh→powershell、python→py）才不会断。
+    if (isolate && raw.code !== 0) {
+      const hit = String(raw.stderr ?? '').match(/Failed to find executable [^:]+: No such file or directory/)
+      if (hit) raw.error = `spawn ${command ?? definition.command} ENOENT（systemd-run: ${hit[0]}）`
+    }
     if (!persistent) return raw
     const { stdout, next } = (name === 'bash' ? extractBashState : extractState)(raw.stdout, marker)
     if (next && key) sessionState.set(key, next)

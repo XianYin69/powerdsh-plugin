@@ -16,6 +16,14 @@ export const PDSH_DIR = '.pdsh'
 export const MEMORY_BRANCH = 'PowerDSH'
 export const DEFAULT_CONFIG = {
   enabled: true,
+  // A+C 工作台：默认关闭，用户从设置页开启后才接管界面。
+  workbenchEnabled: false,
+  workbenchPalette: 'paper',
+  workbenchMode: 'light',
+  workbenchScale: 1,
+  workbenchHeatmap: false,
+  workbenchFlow: true,
+  workbenchFolded: false,
   /** 备份落点：相对项目根或绝对路径；默认 .pdsh/backups（不进 git）。 */
   backupDir: '.pdsh/backups',
   /** 上次在设置页勾选的插件（profile:name），下次打开面板沿用。 */
@@ -245,9 +253,19 @@ export const DEFAULT_CONFIG = {
   // 两个通道各自留多长的尾部做判据；思考字符上限默认 0（不按长度熔断）。
   repeatWindowChars: 4096,
   repeatThinkingMaxChars: 0,
+  // 重复熔断后最多恢复几轮（默认 3）；模型恢复正常输出后计数归零。
+  repeatRecoveryMaxRounds: 3,
   // pdsh_run 的默认解释器覆盖（exec.js 的 configureExec 入口）；空串 = 按平台选
-  // （win32 → pwsh，其余 → bash）。surface 暂不接线，先留配置入口。
+  // （win32 → pwsh，其余 → bash）。
   execDefaultShell: '',
+  // pdsh_run 子进程隔离：放进独立 systemd user scope 并设内存硬限。
+  // 不隔离时子进程继承 DSH 自己的 scope，而该 scope OOMPolicy=stop——
+  // 其中任何一个进程被内核 OOM 杀掉，systemd 会停掉整个 scope（宿主被连坐）。
+  execIsolate: true,
+  // 内存硬限（MB）：0 = 不设。超限由内核在该 scope 内动手，不拖垮整台机器。
+  execMemoryMaxMb: 4096,
+  // swap 硬限（MB）：0 = 不许用 swap（配合 MemoryMax 才能让超限立刻 OOM 在子进程身上）。
+  execMemorySwapMaxMb: 0,
 }
 
 // ---------------------------------------------------------------- utilities

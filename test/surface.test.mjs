@@ -845,3 +845,43 @@ describe('continue queue survives a restart (关页面 / 重启宿主接回)', (
   })
 })
 
+describe('workbench.data (A+C 工作台数据面)', () => {
+  test('无有效项目根时返回空集而不是报错', async () => {
+    const res = await call('workbench.data', { query: { root: path.join(os.tmpdir(), 'pdsh-wb-no-such-project-' + Date.now()) }, handler: createHandler(ctx, {}) })
+    assert.ok(res.json, 'returns a JSON payload')
+    assert.deepEqual(res.json.sessions, [], 'no sessions for a missing project')
+    assert.equal(res.json.heatmap.length, 84, 'heatmap grid stays fixed at 84 days')
+    assert.ok(res.json.heatmap.every((d) => d.count === 0), 'all days are zero without journal data')
+    assert.equal(res.json.total, 0)
+  })
+
+  test('从 journal 真实轮次聚合出 84 天热力图与会话列表', async () => {
+    const { root } = await makeRepo({ name: 'wb-data' })
+    await authorizeProject(root)
+    const journalDir = path.join(root, '.pdsh', 'journal')
+    await fs.mkdir(journalDir, { recursive: true })
+    const day = new Date().toISOString().slice(0, 10)
+    await fs.writeFile(path.join(journalDir, day + '-ad-hoc.md'), [
+      '# Journal ad-hoc',
+      '',
+      '### 第 1 轮 · ' + day + 'T10:00:00.000Z · completed',
+      '',
+      '**用户**：你好',
+      '',
+      '### 第 2 轮 · ' + day + 'T11:00:00.000Z · completed',
+      '',
+      '**用户**：再试一次',
+      '',
+    ].join('\n'))
+    const res = await call('workbench.data', { query: { root }, handler: createHandler(ctx, {}) })
+    assert.equal(res.json.ok, true)
+    assert.equal(res.json.heatmap.length, 84, '近 12 周 = 84 天')
+    const today = res.json.heatmap[res.json.heatmap.length - 1]
+    assert.equal(today.date, day)
+    assert.equal(today.count, 2, '今天两轮聚合成 2')
+    assert.equal(res.json.total, 2)
+    assert.ok(res.json.sessions.length >= 1)
+    assert.equal(res.json.sessions[0].count, 2)
+  })
+})
+

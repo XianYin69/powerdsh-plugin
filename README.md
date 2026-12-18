@@ -5,7 +5,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 35 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，35 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
+这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 36 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，36 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -41,7 +41,7 @@
 
 | | 来自哪 | 切预设会变吗 |
 |---|---|---|
-| **35 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
+| **36 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
 | **fs / todo / subagent / skill / present 这些内置行** | 预设声明 | 会。预设决定挂哪些 |
 
 所以预设不是「解锁 pdsh」，而是**给 pdsh 配齐它需要的东西**：
@@ -86,6 +86,7 @@
 | `pdsh_hot_reload {action}` | 本地热刷新开关（status / enable / disable）：把本插件目录加进 profile **`cordis.patch.yml` 里 `hmr` 条目的 `config.root`**（写入前备份）。**只认这个位置**——profile `package.json` 的 `dsh.hmr.root` 在本机 DSH 上没有任何代码读，写那里会「看着开了其实没开」，`enable` 会顺手把那个旧键清掉。打开后 `host/` 改动由 HMR 比对并替换模块；宿主不支持模块替换时仍需重启 |
 | `pdsh_code_map {root?, delta?, maxChars?, maxFiles?}` | 仓库地图（离线）：路径 + 顶层符号与行号；默认 delta，只报上次以来变化的文件（未变的复用快照、不读盘） |
 | `pdsh_code_slice {file, symbol?, start?, end?, maxChars?, root?}` | 按符号名或行区间读一小段（离线）：返回该段 + 文件符号表 + 总行数，比整文件读省 token，并把省下的量记进账本 |
+| `pdsh_find {name?, content?, type?, match?, maxResults?, maxDepth?, maxFileBytes?, includeHidden?, root?}` | 本地查找（离线、流式）：按文件名/目录名或文件内容查找，`type=file|dir|all`（默认 all）、`match=regex|literal`（默认 regex）；给 `name` 查路径，给 `content` 查内容命中行（带行号、截 200 字符）。跳过 `.git/node_modules/.pdsh` 等依赖与产物目录，逐条流式遍历不物化路径数组，设 `maxResults`（默认 100）、`maxDepth`（默认 8）、`maxFileBytes`（默认 512KB）上限，结果带 `truncated` 标记。 |
 | `pdsh_file {action, file_path, offset?, limit?, maxChars?, old_string?, new_string?, replace_all?, root?}` | 本地文件读写（合并原文件读 / 文件编辑工具）：`action=read`（默认）读 UTF-8 行段（行号+Tab，offset 从 1 起，超过 2MB 拒绝）；`action=edit` 做唯一命中的字面量替换（`old_string` 必须唯一，除非 `replace_all=true`，CRLF 归一、原子写入）。路径限项目根内；先 read 确认原文再 edit |
 | `pdsh_recall {action, ids?, indices?, root?}` | 会话消息撤回：`list` 列最近消息及 id/序号，`recall` 按 id 或序号（负数倒数）撤回，`restore` 撤销，`clear` 清空。撤回的消息在下一轮 `agent/pre-step` 从送给模型的 messages 里过滤掉——**模型真正看不到，session 日志仍保留可追溯**。用户和模型都能调；撤回状态存全局 `~/.dsh/powerdsh/recall.json` |
 | `pdsh_desktop {action, confirm?, userApproved?, x?, y?, toX?, toY?, button?, count?, modifiers?, keys?, text?, dx?, dy?, id?, title?, className?, app?, maxDepth?, limit?, root?}` | **Linux 桌面驱动——只管「动」**（KDE Wayland：KWin 窗口 + EIS/libei 输入 + AT-SPI 控件树；截图已移到 `pdsh_vision`。**Windows 不支持**：入口 early-return unsupported，改用 `pdsh_run`（pwsh/CLI）与 CDP 文本）：`probe` 看能力、`windows` 列窗口（含每窗口 `desktop` 虚拟桌面编号）、`a11y` 读控件树（文本，零图像成本）、`cursor` 读指针、`invoke` 走 AT-SPI doAction（脚本优先，confirm:true）、`wait` 事件驱动等待、`steps` burst 动作流。**优先级 脚本 > 静默 > 抢占，抢占必须请示**：`click/key/type/scroll/drag/pointer/activate/close/minimize` 与含坐标步的 `steps` 是抢占型（会抢前台/接管鼠标键盘），除 `confirm:true` 还要 `userApproved:true`（先问过用户并得到同意才带；未带返回 `needsUserApproval`，绝不偷偷抢）。记账进 `.pdsh/computer.json`，和 `pdsh_computer` 同一本台账 |
@@ -210,6 +211,13 @@ note: 重启后复查
 | `peakCostMode` | `false` | 可选：按 DeepSeek 峰谷档位细分省流（北京时间工作日 09:00–12:00 / 14:00–18:00 高峰 ×2）；默认关，省 token 是常态 |
 | `peakWeekendValley` | `true` | 只在 `peakCostMode` 打开时有意义：周末全天按谷价 |
 | `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
+| `workbenchEnabled` | `false` | A+C 工作台：开启后在原生界面之上叠加透明浮层（悬浮侧栏、左上会话、右上工具条）并全局换肤、可真实收起侧栏；关闭恢复 DSH 原生界面 |
+| `workbenchPalette` | `paper` | 工作台配色：`paper` / `graphite` / `moss` / `ink` |
+| `workbenchMode` | `light` | 工作台明暗：`light` / `dark` |
+| `workbenchScale` | `1` | 工作台尺寸：`0.85` / `1` / `1.15` |
+| `workbenchHeatmap` | `false` | 新会话界面显示每日活跃热力图（近 12 周，数据来自 journal 真实轮次） |
+| `workbenchFlow` | `true` | 输入卡片任务态流光 |
+| `workbenchFolded` | `false` | 右上工具条默认折叠 |
 | `journalTurns` | `true` | 每轮结束把对话正文追加到任务流水（关掉就只留 `pdsh_journal_note` 的手写记录） |
 | `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
 | `distillWithLlm` | `false` | `pdsh_task_done` 没给节点时，用 `ctx.llm` 读流水自动蒸馏（**一次任务一次模型调用**，默认关） |
@@ -229,11 +237,15 @@ note: 重启后复查
 | `systemGuardMaxExecGlobal` / `systemGuardMaxDesktopGlobal` | `6` / `3` | 跨工作区的总并发封顶：总上限随活跃工作区数增长，但不超过这里，工作区再多也不会把机器叠爆 |
 | `systemGuardWaitMs` | `20000` | 拿不到并发槽时先轮询等这么久再拒（立刻拒会打断正在推进的任务） |
 | `systemGuardDeferRetryMs` / `systemGuardDeferMaxWaitMs` | `30000` / `600000` | 系统忙时自动续推改为**推迟重试**的间隔与总预算——忙只是晚一会儿，不是不做了 |
+| `execIsolate` | `true` | `pdsh_run` 子进程隔离：放进独立 systemd user scope（Linux）。不隔离时子进程继承 DSH 自己的 scope，而该 scope `OOMPolicy=stop`——其中任何一个进程被内核 OOM 杀掉，systemd 会停掉整个 scope（宿主被连坐）。无 systemd / 无 user bus / 非 Linux 自动 fail-open |
+| `execMemoryMaxMb` | `4096` | 隔离 scope 的内存硬限（MB）；`0` = 不设。超限由内核在该 scope 内动手（SIGKILL），不拖垮整台机器 |
+| `execMemorySwapMaxMb` | `0` | 隔离 scope 的 swap 硬限（MB）；`0` = 不许用 swap（配合 MemoryMax 才能让超限立刻 OOM 在子进程身上） |
 | `repeatGuard` | `true` | **重复输出 / 重复思考熔断**：模型在一次生成内部复读同一段文字时，在流式阶段就掐断这一轮（`agent.cancel` 带 hook 原因），并排一条「不复述、直接给结论」的恢复轮次；这一轮不蒸馏、不叠普通续推 |
 | `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` | `4` / `1` / `120` | 输出复读判据：同一单元至少连续重复几次、单元最短多少字符、周期上限多少字符（超出就不是复读，是正常长文） |
 | `repeatThinkingMinRepeats` / `repeatThinkingMinUnit` / `repeatThinkingPeriodMax` | `5` / `6` / `240` | 思考复读判据（阈值比输出宽：思维链里反复引用同一结论是合理的，不能误杀） |
 | `repeatWindowChars` | `4096` | 两个通道各自留多长的尾部做判据（字符）；只留尾部是为了不误伤正文中间的合理重复 |
 | `repeatThinkingMaxChars` | `0`（关） | 单次尝试的思考字符上限，超限直接熔断；默认关（长而有意义的推理不该被长度误杀） |
+| `repeatRecoveryMaxRounds` | `3` | 熔断后最多恢复几轮（0 = 不再恢复）；**模型恢复正常输出后计数归零**，所以它只是单次连续复读的预算 |
 
 ### 重复输出 / 重复思考熔断：让模型别在自己身上转圈
 
@@ -244,7 +256,7 @@ note: 重启后复查
 
 第二种只能用流式判据：盯 `agent/assistant-stream` 的增量，判定**尾部是同一个单元连续重复**（输出 4 次 / 思考 5 次，且思考的单元门槛更高），就 `agent.cancel({kind:'hook'})` 中止这一轮生成——不删持久日志，只是不再为复读的垃圾继续计费。
 
-熔断之后不是沉默，而是**排一条恢复指令**：禁止复述上一轮的任何句子，先把已想清楚的部分作为结论输出，思维链要短、绕圈就立刻停笔。同一条会话最多恢复 3 次，用完就停（不让熔断本身变成新的循环）。
+熔断之后不是沉默，而是**排一条恢复指令**：禁止复述上一轮的任何句子，先把已想清楚的部分作为结论输出，思维链要短、绕圈就立刻停笔。同一条会话最多恢复 `repeatRecoveryMaxRounds` 次（默认 3，可自定义，0 = 不再恢复），用完就停（不让熔断本身变成新的循环）。**模型恢复正常输出（有实际文字、且这一轮不是被取消/出错）后计数归零**，下一次真复读又能拿到完整预算——一次偶发复读不会把后续的恢复额度烧光。
 
 长思考的思维链崩溃（模型在没有可用工具时开始编造工具名、陷入符号复读）另有一层防护：注入的「思维链防塌」段要求**工具不可用就直说缺什么、不要猜名字硬编调用**，并给思维链一个硬性长度上限——写到上限必须收敛成结论输出。
 
@@ -254,6 +266,7 @@ note: 重启后复查
 
 - **系统负载护栏**（`host/guard.js`）：`/proc/loadavg` + `MemAvailable` + PSI 采样（3 秒 TTL），判 `none/soft/hard`。**内存主导**——只有可用内存能独立触发限流，负载与 PSI 只在内存已吃紧时加重；忙时自动续推**推迟重试**（不是丢掉）、并发按工作区配额放行、桌面操作串行；过载时新命令与截图直接拒绝并回报当前负载。并发槽带租约回收，一次没走到 `finally` 的调用不会永久占住槽。面板「设置 → 系统负载保护」可开关、调阈值、看当前负载与在跑的槽位。
 - **超时不再干等**：`pdsh_run` 超时后杀**整个进程组**（POSIX `detached` + `process.kill(-pid)`，Windows `taskkill /T /F`）并立即返回，不再等 `close`——子进程或孙进程装死时，老写法会让工具调用永久挂住，最像「DSH 把系统卡死」。
+- **子进程隔离 + 内存硬限**（Linux）：`pdsh_run` 的子进程默认放进**独立的 systemd user scope**（`systemd-run --user --scope -p MemoryMax=4096M -p MemorySwapMax=0`），不再继承 DSH 自己的 scope。原因是一次真实事故：DSH 的 scope `OOMPolicy=stop`，其中任何一个进程（当时是会话里 `nohup` 起的嘉立创EDA）被内核 OOM 杀掉，systemd 就会停掉**整个 scope**，宿主 DSH 一起被连坐终止。隔离后 OOM 只影响那个子进程；`MemoryMax` 再把它的内存封顶，超限时由内核在它身上动手。没有 systemd / 没有 user bus / 非 Linux 时自动 **fail-open**（照旧直接 spawn）；`execIsolate` / `execMemoryMaxMb` / `execMemorySwapMaxMb` 可关可调。注意 `systemd-run` 会展开 argv 里的 `$VAR`，参数里的 `$` 已按它的规则转义成 `$$`。
 - **面板轮询去重与降频**：飞行中的同 URL 请求复用同一个 promise（设置页/底栏/续推投递器三处同时问 state，原来每次跑 6 个 git 子进程 + 若干文件读）；页面隐藏时轮询间隔放大（state 2s→15s、dock 15s→60s、续推 3s→15s），后台 tab 不再空转烧 CPU。
 - 上面的 `qualityCommand` / 自检、`reflectMaxRounds` 熔断、`continueDedupeMs` 续推去重也在各自环节挡住「一轮接一轮空转」。
 
@@ -384,10 +397,21 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 ## 和 DSH 本体的融合
 
 - **系统提示**：`powerdsh:global-memory` / `powerdsh:memory` / `powerdsh:relay`（规则 + 工作流索引 + 工作台 + 待办）/ `pdsh:exec` 都是宿主 `systemPrompt` 的真实段，按 `order` 排序注入。
-- **工具面**：35 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
+- **工具面**：36 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
 - **面板**：设置页挂在 DSH 的 `settings.section`，看板挂在 `sidebar.right.pane.tab`；设置页 9 个可折叠分组。
 - **模型参数**：经 `agent/request` 瀑布真正下发到请求 config，不是在提示里假装。
 - **更新开关**：`pdsh_update_guard` 改的是桌面壳的 `resources/app-update.yml`（见上节）。
+
+## A+C 工作台（会话级换肤，默认关闭）
+
+一个**会话级换肤**功能，**不渲染任何界面、不叠加在原生界面上**。早期版本曾用 `shell.overlay` 浮层铺一套控件盖在 DSH 界面上，两套 UI 互相遮挡，已整体删除。现在工作台只负责配色。
+
+- **会话级生效**：换肤组件挂在**会话作用域**的 `conversation.composer.dock` 上——每个对话单独挂载，挂载时覆盖主题、切换或关闭对话时自动 dispose，主题**只对本次对话生效**，不会泄漏到其他对话。
+- **换肤走 DSH 官方 theme service**：通过 `ctx.theme.overrideTokens('powerdsh', { token: { light, dark } })` 覆盖 `--dsw-alias-*` / `--dsw-specific-*`，由 layout 的 ThemePresenter 内联应用到 `body.style`；dispose 即恢复原生主题。明暗切换调用官方 `ctx.theme.setTheme`。
+- **配置键读取**：组件从 `/pdsh/api?action=state` 的 `status.config` 读 `workbenchEnabled` / `workbenchPalette`（顶层 `config` 是搜索配置投影，不含工作台键，此前误读导致开关不生效）。
+- **默认关闭，设置页「主题」分组控制**：`workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置 → PowerDSH → 「主题（A+C 工作台）」分组提供开关、4 套配色（暖纸/石墨/苔绿/夜墨）、明暗、尺寸控制；关闭时组件返回 `null`，DSH 原生界面完全不变。
+- **数据面**：host 保留 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死），供后续独立界面复用；当前无浮层 UI 消费它。
+- **边界**：`host/surface.js` / `host/core.js` 改动需宿主 HMR 重载或重启；`client.js` 走 client HMR。
 
 ## 屏蔽 DSH 桌面更新
 

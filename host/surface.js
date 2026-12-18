@@ -36,6 +36,7 @@ import {
 } from './core.js'
 import { authorizeProject, projectStatus } from './project.js'
 import { applyEdit } from './edit.js'
+import { findInRoot } from './find.js'
 import { RecallSnapshots, filterRecalled, loadRecall, mutateRecall } from './recall.js'
 import { runDoctor } from './doctor.js'
 import { applyQuality, qualityDirective, runQuality, shouldRunQuality } from './quality.js'
@@ -3854,6 +3855,33 @@ export function createTools(ctx) {
           )
         }
         return JSON.stringify({ ok: false, reason: `未知 action：${action}` })
+      },
+    },
+    {
+      name: 'pdsh_find',
+      description:
+        '本地查找工具（离线、流式）：按文件名/目录名或文件内容查找，支持正则或字面量。type=file|dir|all（默认 all）；match=regex|literal（默认 regex）；给 name 查路径、给 content 查内容命中行（带行号）；可给 maxResults（默认 100）、maxDepth（默认 8）、maxFileBytes（默认 512KB）、includeHidden。跳过 .git/node_modules/.pdsh 等依赖与产物目录，结果带 truncated 标记。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string', description: '文件名或目录名模式（正则，或 match=literal 时按子串）。' },
+          content: { type: 'string', description: '要查找的文件内容模式；命中带行号与该行文本（截 200 字符）。' },
+          type: { type: 'string', description: 'file | dir | all（默认 all）。' },
+          match: { type: 'string', description: 'regex（默认）| literal（子串匹配）。' },
+          maxResults: { type: 'number', description: '最多返回条数（默认 100）。' },
+          maxDepth: { type: 'number', description: '最大遍历深度（默认 8）。' },
+          maxFileBytes: { type: 'number', description: '内容查找时单文件大小上限（默认 524288）。' },
+          includeHidden: { type: 'boolean', description: '是否包含隐藏文件/目录（默认 false）。' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        return JSON.stringify(await findInRoot(root, args), null, 2)
       },
     },
     {

@@ -1917,7 +1917,12 @@ window.__ModuleLoader__.load({
         'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-rightbar-col],',
         'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-side],',
         'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-sidebar-mask],',
-        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-shell-bottom]{display:none!important}',
+        'body[data-pdsh-wb] [data-pdsh-wb-frame] > [data-shell-bottom],',
+        // 原生会话头（标题/任务名/PowerDSH 标签/子智能体数/对话·轨迹 tab）也隐藏，
+        // 由 A+C 浮层的会话指示胶囊与状态栏接管这些信息。锚点都是稳定 data 属性。
+        'body[data-pdsh-wb] [data-window-drag],',
+        'body[data-pdsh-wb] [data-conversation-tabs],',
+        'body[data-pdsh-wb] [data-conversation-header-corner]{display:none!important}',
       ].join('\n')
       ;(document.head || document.documentElement).appendChild(style)
       function mark() {

@@ -5007,21 +5007,29 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * A+C 装饰浮层（设计稿的"左上会话指示 + 右上工具条 + 底部状态栏"）。
+         * A+C 视觉框架（设计稿 ac-merge.html 的三栏骨架）：
+         *   左上会话指示 / 右上工具条 / 左侧悬浮侧栏外壳（会话列表）/
+         *   右侧热力图 / 底部状态栏。中间消息区完全透明且 pointer-events:none，
+         *   原生消息流与输入框照常可见可交互——本组件只是"视觉框架"，不替代
+         *   真实输入/消息（DSH 不开放消息流渲染接口，自绘会丢流式/工具调用）。
+         *
          * 挂在 root 作用域的 shell.overlay（click-through list slot）：底容器
-         * pointer-events:none，只有小胶囊 opt-in 点击，绝不挡住原生界面。
-         * 输入/消息/会话列表仍由 DSH 原生组件负责——这里只做视觉框架，
-         * 颜色全部用 --dsw-alias-* token，自动跟随 WorkbenchTheme 的换肤。
-         * "满屏"上限：工具条按钮调 ctx.layout.toggleSidebar() 收侧栏到 rail，
-         * 不做聊天 absolute 满屏（AppFrame grid 硬约束，见 design-review.md）。
+         * pointer-events:none，只有胶囊/侧栏 opt-in 点击。颜色全用 --dsw-alias-*
+         * token 自动跟随 WorkbenchTheme 换肤。侧栏展开/收起走 ctx.layout API。
          */
         function WorkbenchOverlay() {
           var activeState = React.useState(PDSH_WB_ACTIVE)
           var active = activeState[0]
           var setActive = activeState[1]
-          var infoState = React.useState({ title: '', root: '' })
-          var info = infoState[0]
-          var setInfo = infoState[1]
+          var dataState = React.useState({ sessions: [], heatmap: [], total: 0, title: '', root: '', task: null })
+          var wb = dataState[0]
+          var setWb = dataState[1]
+          var sideState = React.useState(false)
+          var sideOpen = sideState[0]
+          var setSideOpen = sideState[1]
+          var foldState = React.useState(true)
+          var heatFolded = foldState[0]
+          var setHeatFolded = foldState[1]
           React.useEffect(function () {
             setActive(PDSH_WB_ACTIVE)
             return pdshSubscribeWorkbenchActive(function (next) { setActive(next) })
@@ -5029,34 +5037,83 @@ window.__ModuleLoader__.load({
           React.useEffect(function () {
             if (!active) return
             var stopped = false
-            apiGet('state').then(function (p) {
-              if (stopped) return
-              var sessions = (p && p.sessions) || []
-              var status = (p && p.status) || {}
-              var current = sessions.find(function (s) { return s && s.active }) || sessions[0]
-              setInfo({ title: (current && (current.title || current.name)) || t('workbench.noSession'), root: status.root || '' })
-            }, function () {})
-            return function () { stopped = true }
+            function pull() {
+              apiGet('state').then(function (st) {
+                if (stopped) return
+                var status = (st && st.status) || {}
+                var root = status.root || ''
+                var byRoot = root ? { root: root } : {}
+                apiGet('workbench.data', byRoot).then(function (d) {
+                  if (stopped) return
+                  var sessions = (d && d.sessions) || []
+                  setWb({
+                    sessions: sessions,
+                    heatmap: (d && d.heatmap) || [],
+                    total: (d && d.total) || 0,
+                    title: (sessions[0] && sessions[0].name) || t('workbench.noSession'),
+                    root: root,
+                    task: (d && d.activeTask) || null,
+                  })
+                }, function () {})
+              }, function () {})
+            }
+            pull()
+            var timer = setInterval(pull, pollInterval(8000, 30000))
+            return function () { stopped = true; clearInterval(timer) }
           }, [active])
           if (!active) return null
           var toggleSidebar = function () {
             try { if (ctx.layout && typeof ctx.layout.toggleSidebar === 'function') ctx.layout.toggleSidebar() } catch (e) {}
           }
-          var pill = {
-            display: 'flex', alignItems: 'center', gap: 6,
-            padding: '5px 10px', border: '0.5px solid var(--dsw-alias-border-l3)',
-            borderRadius: 12, background: 'var(--dsw-alias-bg-layer-1)',
-            color: 'var(--dsw-alias-label-secondary)', fontSize: 12,
-            boxShadow: 'var(--dsw-shadow-lv1)', pointerEvents: 'auto',
+          var shell = {
+            border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 12,
+            background: 'var(--dsw-alias-bg-layer-1)', boxShadow: 'var(--dsw-shadow-lv1)',
+            color: 'var(--dsw-alias-label-secondary)', pointerEvents: 'auto',
+          }
+          var heatColor = function (n) {
+            var lv = pdshHeatLevel ? pdshHeatLevel(n) : 0
+            return ['var(--dsw-alias-bg-layer-3)', 'var(--dsw-alias-interactive-bg-hover)', 'var(--dsw-alias-card-fill-hover)', 'var(--dsw-alias-button-info-fill)', 'var(--dsw-alias-state-business-primary)'][lv] || 'var(--dsw-alias-bg-layer-3)'
           }
           return h('div', { style: { position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 60, fontFamily: 'inherit' } },
-            h('div', { style: Object.assign({}, pill, { position: 'absolute', top: 12, left: 16, maxWidth: 260 }), title: t('workbench.overlayHint') },
+            // 左上：会话指示（镜像当前会话名，纯展示）。
+            h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 12, left: 16, maxWidth: 260, display: 'flex', alignItems: 'center', gap: 6, padding: '5px 10px' }), title: t('workbench.overlayHint') },
               h('span', { style: { color: 'var(--dsw-alias-state-business-primary)' } }, '◈'),
-              h('span', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, info.title || t('workbench.noSession')),
+              h('span', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, wb.title || t('workbench.noSession')),
             ),
-            h('div', { style: Object.assign({}, pill, { position: 'absolute', top: 12, right: 16 }) },
-              h('span', { style: { color: 'var(--dsw-alias-label-caption)' } }, t('workbench.overlayTools')),
+            // 右上：工具条（收侧栏 / 展开侧栏外壳）。
+            h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 12, right: 16, display: 'flex', alignItems: 'center', gap: 6, padding: '5px 8px' }) },
+              h('span', { style: { color: 'var(--dsw-alias-label-caption)', fontSize: 11 } }, t('workbench.overlayTools')),
+              button(t('workbench.sidebar'), function () { setSideOpen(!sideOpen) }, { primary: sideOpen }),
               button(t('workbench.overlayCollapse'), toggleSidebar, { primary: true }),
+            ),
+            // 左侧悬浮侧栏外壳：会话列表（来自 workbench.data，纯展示，不改原生导航）。
+            sideOpen ? h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 52, left: 16, width: 240, maxHeight: '60vh', overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 4 }) },
+              h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-caption)', padding: '2px 4px 6px' } }, t('workbench.sessions') + ' · ' + wb.sessions.length),
+              wb.sessions.slice(0, 20).map(function (s, i) {
+                return h('div', { key: s.id, style: { padding: '6px 8px', borderRadius: 8, background: i === 0 ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent', color: i === 0 ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)', fontSize: 12, display: 'flex', justifyContent: 'space-between', gap: 8 } },
+                  h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, s.name),
+                  h('span', { style: { color: 'var(--dsw-alias-label-caption)', fontSize: 10, flex: 'none' } }, String(s.count || 0)),
+                )
+              }),
+            ) : null,
+            // 右侧热力图小面板（可折叠）：近 12 周活跃，数据来自 workbench.data。
+            h('div', { style: Object.assign({}, shell, { position: 'absolute', top: 52, right: 16, padding: 8, display: 'flex', flexDirection: 'column', gap: 6, width: heatFolded ? 96 : 232 }) },
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 } },
+                h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-caption)' } }, t('workbench.heatmap') + ' · ' + t('workbench.heatmapWeeks')),
+                button(heatFolded ? '›' : '‹', function () { setHeatFolded(!heatFolded) }),
+              ),
+              heatFolded ? null : h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(12, 1fr)', gap: 2, width: 216 } },
+                wb.heatmap.map(function (cell, i) {
+                  return h('span', { key: cell.date, title: cell.date + ' · ' + cell.count, style: { width: 14, height: 14, borderRadius: 3, background: heatColor(cell.count || 0) } })
+                }),
+              ),
+            ),
+            // 底部状态栏：项目 / 任务 / 活跃统计（输入框下方，不遮挡输入）。
+            h('div', { style: Object.assign({}, shell, { position: 'absolute', bottom: 6, left: '50%', transform: 'translateX(-50%)', display: 'flex', alignItems: 'center', gap: 12, padding: '4px 12px', maxWidth: '90vw', overflow: 'hidden' }) },
+              h('span', { style: { color: 'var(--dsw-alias-state-success-primary, #4ea37a)', fontSize: 11 } }, '●'),
+              h('span', { style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 11 } },
+                (wb.root ? wb.root.split(/[\\/]/).filter(Boolean).pop() : t('workbench.noProject')) + (wb.task ? ' · ' + wb.task : '') + ' · ' + wb.total + ' ' + t('workbench.totalSessions'),
+              ),
             ),
           )
         }

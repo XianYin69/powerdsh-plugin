@@ -868,6 +868,15 @@ describe('A+C workbench', () => {
     for (const name of ['--dsw-alias-bg-base', '--dsw-specific-sidebar-fill', '--dsw-alias-label-primary', '--dsw-alias-state-business-primary']) {
       assert.ok(paper[name] && typeof paper[name].light === 'string' && typeof paper[name].dark === 'string', `${name} is a {light,dark} pair`)
     }
+    // 设计稿交互态 token：值来自 ac-merge.html 的 --interactive-hover/-solid，均为 {light,dark} 对。
+    assert.deepEqual(plain(paper['--dsw-alias-interactive-bg-hover']), { light: 'rgba(60,50,35,.06)', dark: 'rgba(255,240,215,.07)' })
+    assert.deepEqual(plain(paper['--dsw-alias-interactive-bg-hover-solid']), { light: '#efeade', dark: '#2e2922' })
+    assert.equal(paper['--dsw-alias-button-info-hover'].light, '#b06a4a')
+    assert.equal(paper['--dsw-alias-card-fill-hover'].light, '#ebe6da')
+    // border-l2 与 l3 不再同值（设计稿 .10 / .14 两档）。
+    assert.equal(paper['--dsw-alias-border-l2'].light, 'rgba(60,50,35,.10)')
+    assert.equal(paper['--dsw-alias-border-l3'].light, 'rgba(60,50,35,.14)')
+    assert.notDeepEqual(plain(paper['--dsw-alias-border-l2']), plain(paper['--dsw-alias-border-l3']))
   })
 
   test('pdshPayloadOf reads the result body, not the recorded call args', () => {

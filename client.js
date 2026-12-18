@@ -631,31 +631,38 @@ function pdshHeatMonths(heatmap) {
   return groups
 }
 
-/** 工作台配色 token 表：4 套低饱和方案 × 明暗，取自样例的设计定稿。 */
+/**
+ * 工作台配色 token 表：设计稿的 4 套低饱和方案 × 明暗，取自
+ * sample_interfaces/ac-merge.html（paper/graphite/moss/ink）；sand/slate 为
+ * 后续扩展，交互态值按同一规则（低饱和、明暗成对）推导。每套含：
+ *   bg/panel/input/selector 底色；primary/secondary/tertiary/caption 文字色；
+ *   border（l3 边界）+ border2（l2 边界，设计稿为 .10 强度）；business 功能色；
+ *   bubble 气泡；interactiveHover（交互悬停半透明）+ interactiveSolid（实色）。
+ */
 var PDSH_WORKBENCH_PALETTES = {
   paper: {
-    light: { bg:'#faf8f3', panel:'#f4f1e9', input:'#fffdf9', selector:'#ebe6da', primary:'#2f2c26', secondary:'#6b6659', tertiary:'#6f6859', caption:'#766f62', border:'rgba(60,50,35,.14)', business:'#b06a4a', bubble:'#f0e7dc' },
-    dark:  { bg:'#1a1815', panel:'#201d19', input:'#26221d', selector:'#2f2a24', primary:'#ece7dc', secondary:'#b3ab9c', tertiary:'#9a9284', caption:'#8f8778', border:'rgba(255,240,215,.14)', business:'#c98863', bubble:'#2b241d' },
+    light: { bg:'#faf8f3', panel:'#f4f1e9', input:'#fffdf9', selector:'#ebe6da', primary:'#2f2c26', secondary:'#6b6659', tertiary:'#6f6859', caption:'#766f62', border:'rgba(60,50,35,.14)', border2:'rgba(60,50,35,.10)', business:'#b06a4a', bubble:'#f0e7dc', interactiveHover:'rgba(60,50,35,.06)', interactiveSolid:'#efeade' },
+    dark:  { bg:'#1a1815', panel:'#201d19', input:'#26221d', selector:'#2f2a24', primary:'#ece7dc', secondary:'#b3ab9c', tertiary:'#9a9284', caption:'#8f8778', border:'rgba(255,240,215,.14)', border2:'rgba(255,240,215,.10)', business:'#c98863', bubble:'#2b241d', interactiveHover:'rgba(255,240,215,.07)', interactiveSolid:'#2e2922' },
   },
   graphite: {
-    light: { bg:'#f7f8f9', panel:'#eff1f3', input:'#ffffff', selector:'#e6e9ed', primary:'#1b1e22', secondary:'#5d636b', tertiary:'#5f666e', caption:'#676e76', border:'rgba(20,30,45,.14)', business:'#4a6b8a', bubble:'#e7edf3' },
-    dark:  { bg:'#14161a', panel:'#191c21', input:'#1f2329', selector:'#282d35', primary:'#e6e9ee', secondary:'#a7aeb8', tertiary:'#9aa1ab', caption:'#8b929c', border:'rgba(200,220,255,.14)', business:'#7d9bbd', bubble:'#1e2530' },
+    light: { bg:'#f7f8f9', panel:'#eff1f3', input:'#ffffff', selector:'#e6e9ed', primary:'#1b1e22', secondary:'#5d636b', tertiary:'#5f666e', caption:'#676e76', border:'rgba(20,30,45,.14)', border2:'rgba(20,30,45,.10)', business:'#4a6b8a', bubble:'#e7edf3', interactiveHover:'rgba(20,30,45,.055)', interactiveSolid:'#e9ecf0' },
+    dark:  { bg:'#14161a', panel:'#191c21', input:'#1f2329', selector:'#282d35', primary:'#e6e9ee', secondary:'#a7aeb8', tertiary:'#9aa1ab', caption:'#8b929c', border:'rgba(200,220,255,.14)', border2:'rgba(200,220,255,.10)', business:'#7d9bbd', bubble:'#1e2530', interactiveHover:'rgba(200,220,255,.07)', interactiveSolid:'#252a31' },
   },
   moss: {
-    light: { bg:'#f7f8f3', panel:'#eef0e7', input:'#fdfefb', selector:'#e3e7da', primary:'#20241d', secondary:'#5b6155', tertiary:'#5d6457', caption:'#666d5f', border:'rgba(30,40,25,.14)', business:'#5c7a52', bubble:'#e6ede1' },
-    dark:  { bg:'#141713', panel:'#191d17', input:'#1f241d', selector:'#282e25', primary:'#e6eadf', secondary:'#a8b0a1', tertiary:'#99a292', caption:'#8a9383', border:'rgba(210,240,200,.14)', business:'#8ba67d', bubble:'#1e261c' },
+    light: { bg:'#f7f8f3', panel:'#eef0e7', input:'#fdfefb', selector:'#e3e7da', primary:'#20241d', secondary:'#5b6155', tertiary:'#5d6457', caption:'#666d5f', border:'rgba(30,40,25,.14)', border2:'rgba(30,40,25,.10)', business:'#5c7a52', bubble:'#e6ede1', interactiveHover:'rgba(30,40,25,.055)', interactiveSolid:'#e7ebdf' },
+    dark:  { bg:'#141713', panel:'#191d17', input:'#1f241d', selector:'#282e25', primary:'#e6eadf', secondary:'#a8b0a1', tertiary:'#99a292', caption:'#8a9383', border:'rgba(210,240,200,.14)', border2:'rgba(210,240,200,.10)', business:'#8ba67d', bubble:'#1e261c', interactiveHover:'rgba(210,240,200,.07)', interactiveSolid:'#252c22' },
   },
   ink: {
-    light: { bg:'#f6f6f7', panel:'#ededf0', input:'#ffffff', selector:'#e4e4e8', primary:'#18181b', secondary:'#5b5b63', tertiary:'#5e5e67', caption:'#686871', border:'rgba(25,25,35,.14)', business:'#6b5b8a', bubble:'#ebe8f1' },
-    dark:  { bg:'#101012', panel:'#161618', input:'#1c1c20', selector:'#25252a', primary:'#e8e8ec', secondary:'#a9a9b2', tertiary:'#9a9aa4', caption:'#8b8b95', border:'rgba(220,220,255,.14)', business:'#9a8bb8', bubble:'#1e1c26' },
+    light: { bg:'#f6f6f7', panel:'#ededf0', input:'#ffffff', selector:'#e4e4e8', primary:'#18181b', secondary:'#5b5b63', tertiary:'#5e5e67', caption:'#686871', border:'rgba(25,25,35,.14)', border2:'rgba(25,25,35,.10)', business:'#6b5b8a', bubble:'#ebe8f1', interactiveHover:'rgba(25,25,35,.055)', interactiveSolid:'#e7e7eb' },
+    dark:  { bg:'#101012', panel:'#161618', input:'#1c1c20', selector:'#25252a', primary:'#e8e8ec', secondary:'#a9a9b2', tertiary:'#9a9aa4', caption:'#8b8b95', border:'rgba(220,220,255,.14)', border2:'rgba(220,220,255,.10)', business:'#9a8bb8', bubble:'#1e1c26', interactiveHover:'rgba(220,220,255,.07)', interactiveSolid:'#222227' },
   },
   sand: {
-    light: { bg:'#faf7f2', panel:'#f3ece1', input:'#fffdf8', selector:'#eae0d1', primary:'#33291d', secondary:'#6f6150', tertiary:'#726450', caption:'#7b6c59', border:'rgba(90,65,35,.14)', business:'#a2673f', bubble:'#f1e6d6' },
-    dark:  { bg:'#1b1814', panel:'#221d17', input:'#28221b', selector:'#312a21', primary:'#eee6d9', secondary:'#b8aa97', tertiary:'#9f9280', caption:'#948675', border:'rgba(255,235,205,.14)', business:'#cf9465', bubble:'#2d251b' },
+    light: { bg:'#faf7f2', panel:'#f3ece1', input:'#fffdf8', selector:'#eae0d1', primary:'#33291d', secondary:'#6f6150', tertiary:'#726450', caption:'#7b6c59', border:'rgba(90,65,35,.14)', border2:'rgba(90,65,35,.10)', business:'#a2673f', bubble:'#f1e6d6', interactiveHover:'rgba(90,65,35,.06)', interactiveSolid:'#efe5d6' },
+    dark:  { bg:'#1b1814', panel:'#221d17', input:'#28221b', selector:'#312a21', primary:'#eee6d9', secondary:'#b8aa97', tertiary:'#9f9280', caption:'#948675', border:'rgba(255,235,205,.14)', border2:'rgba(255,235,205,.10)', business:'#cf9465', bubble:'#2d251b', interactiveHover:'rgba(255,235,205,.07)', interactiveSolid:'#312a21' },
   },
   slate: {
-    light: { bg:'#f6f8fa', panel:'#eceff3', input:'#ffffff', selector:'#e2e8ef', primary:'#1c2430', secondary:'#5a6673', tertiary:'#5d6976', caption:'#677380', border:'rgba(25,40,60,.14)', business:'#3f6d85', bubble:'#e4edf2' },
-    dark:  { bg:'#131820', panel:'#181f28', input:'#1e2630', selector:'#28333f', primary:'#e5ebf1', secondary:'#a6b2be', tertiary:'#98a4b0', caption:'#8996a3', border:'rgba(200,225,255,.14)', business:'#74a5bd', bubble:'#1d2834' },
+    light: { bg:'#f6f8fa', panel:'#eceff3', input:'#ffffff', selector:'#e2e8ef', primary:'#1c2430', secondary:'#5a6673', tertiary:'#5d6976', caption:'#677380', border:'rgba(25,40,60,.14)', border2:'rgba(25,40,60,.10)', business:'#3f6d85', bubble:'#e4edf2', interactiveHover:'rgba(25,40,60,.055)', interactiveSolid:'#e9eef3' },
+    dark:  { bg:'#131820', panel:'#181f28', input:'#1e2630', selector:'#28333f', primary:'#e5ebf1', secondary:'#a6b2be', tertiary:'#98a4b0', caption:'#8996a3', border:'rgba(200,225,255,.14)', border2:'rgba(200,225,255,.10)', business:'#74a5bd', bubble:'#1d2834', interactiveHover:'rgba(200,225,255,.07)', interactiveSolid:'#26303b' },
   },
 }
 
@@ -664,11 +671,6 @@ var PDSH_WORKBENCH_PALETTE_NAMES = {
   paper: '暖纸', graphite: '石墨', moss: '苔绿', ink: '夜墨', sand: '沙丘', slate: '板岩',
 }
 
-/**
- * Every palette must define a complete light+dark pair with the same key set.
- * Returns a list of human-readable problems (empty = healthy); used by tests
- * so a half-filled new palette cannot ship with a missing token.
- */
 /**
  * In-memory preview bus between the settings page and the session-scoped
  * WorkbenchTheme component. Choosing a palette/mode in settings publishes here
@@ -692,9 +694,14 @@ function pdshSubscribePreview(fn) {
   }
 }
 
+/**
+ * Every palette must define a complete light+dark pair with the same key set.
+ * Returns a list of human-readable problems (empty = healthy); used by tests
+ * so a half-filled new palette cannot ship with a missing token.
+ */
 function pdshCheckPalettes() {
   var problems = []
-  var required = ['bg', 'panel', 'input', 'selector', 'primary', 'secondary', 'tertiary', 'caption', 'border', 'business', 'bubble']
+  var required = ['bg', 'panel', 'input', 'selector', 'primary', 'secondary', 'tertiary', 'caption', 'border', 'border2', 'business', 'bubble', 'interactiveHover', 'interactiveSolid']
   Object.keys(PDSH_WORKBENCH_PALETTES).forEach(function (name) {
     var scheme = PDSH_WORKBENCH_PALETTES[name]
     ;['light', 'dark'].forEach(function (mode) {
@@ -752,13 +759,20 @@ function pdshWorkbenchThemeTokens(palette) {
     '--dsw-alias-label-secondary': pair(L.secondary, D.secondary),
     '--dsw-alias-label-tertiary': pair(L.tertiary, D.tertiary),
     '--dsw-alias-label-caption': pair(L.caption, D.caption),
-    '--dsw-alias-border-l1': pair(L.border, D.border),
-    '--dsw-alias-border-l2': pair(L.border, D.border),
+    '--dsw-alias-border-l1': pair(L.border2, D.border2),
+    '--dsw-alias-border-l2': pair(L.border2, D.border2),
     '--dsw-alias-border-l3': pair(L.border, D.border),
     '--dsw-alias-state-business-primary': pair(L.business, D.business),
     '--dsw-alias-link': pair(L.business, D.business),
     '--dsw-specific-bubble': pair(L.bubble, D.bubble),
     '--dsw-alias-button-info-fill': pair(L.business, D.business),
+    // 设计稿交互态 → DSH 官方 token（值为 {light,dark} 对，validateOverrides 要求）。
+    // hover 用设计稿的半透明 rgba，solid 用实色；business hover 复用功能色。
+    '--dsw-alias-interactive-bg-hover': pair(L.interactiveHover, D.interactiveHover),
+    '--dsw-alias-interactive-bg-hover-solid': pair(L.interactiveSolid, D.interactiveSolid),
+    '--dsw-alias-card-fill-hover': pair(L.selector, D.selector),
+    '--dsw-alias-button-info-hover': pair(L.business, D.business),
+    '--dsw-alias-button-primary-hover': pair(L.business, D.business),
   }
 }
 

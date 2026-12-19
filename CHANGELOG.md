@@ -1,6 +1,22 @@
 # 更新日志
 
-## 未发布
+## 0.4.2
+
+### 决策卡（pdsh_issue）：输入框上方可点选卡，点完即时送回模型
+
+- **卡片位置**：`pdsh_issue` 的待拍板卡改注册在 `conversation.input.overlay`，浮在输入框卡片自身顶部（`top:0`，不再用 `bottom:100%` 压住消息流），鼠标点选即回答；消息流里的 `IssueCard` 降为只读摘要，两处不再重复。
+- **回答闭环**：`issue.answer` 成功后自动排一条免确认 `issue-answer` 续推把答复送回模型；client 提交成功即 `notifyContinueChanged()` 唤醒投递器，同刻注入，不再等 3 秒轮询。
+- **只弹新鲜卡**：`state.issues` 只投影最近 30 分钟内的 open issue，历史遗留问题不再反复弹；卡片带「稍后」按钮，按 session 记住忽略。
+- **注入策略统一**：编排策略 / 反思续推 / 续推指令全部改指 `pdsh_issue`，去掉教模型用 `ask_user_question` 或会话里列 A/B/C 的文案；收尾明确「不要反问要不要蒸馏」。
+- **测试**：`test/surface.test.mjs` 新增决策卡闭环测试；`test/client-boot.test.mjs` 锁定 `conversation.input.overlay` 注册；全量 912 项（911 通过 / 1 跳过 / 0 失败）。
+
+### 重复熔断误判修复：单字符数字/标点不当复读单元
+
+- `repeatOutputMinUnit` 默认 `1 → 2`；`findRepetition` 内部加硬闸门，纯单字符数字/标点（如构建号 `00-0000000000` 的尾段 `0`）永不作复读单元。有结构的短单元（如 `2/`）仍可命中。
+
+### 移除 A+C 工作台主题代码
+
+- 移除 `workbench*` 配置键、设置页主题分组与相关客户端组件/文档；保留 `pdsh_issue` 卡片修复。
 
 ### pdsh_run 子进程隔离 + 内存硬限：OOM 不再连坐 DSH 宿主
 

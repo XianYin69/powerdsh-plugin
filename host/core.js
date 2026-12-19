@@ -697,7 +697,38 @@ export async function validateProject(root) {
   return { ok: true, issues: [], authorized: Boolean(cfg?.enabled), config: cfg }
 }
 
+/**
+ * 任务 worktree（`.git` 是文件：`gitdir: <主项目>/.git/worktrees/<name>`）→ 主项目根。
+ *
+ * 配置是**项目级**的，不是 worktree 级：worktree 里的 `.pdsh/config.json` 只是
+ * 记忆分支创建时的快照，之后设置页改的值不会同步进去。之前运行在 worktree 的
+ * 会话读到的就是这份旧快照（没有新键 → 一律回落默认），表现成「设置自动恢复默认」。
+ *
+ * @returns 主项目根；不是 worktree 返回 null。
+ */
+export async function worktreeMainRoot(root) {
+  const dir = String(root ?? '')
+  if (!dir || isGlobalScope(dir)) return null
+  const gitFile = path.join(dir, '.git')
+  const stat = await fs.stat(gitFile).catch(() => null)
+  if (!stat?.isFile()) return null
+  const text = await fs.readFile(gitFile, 'utf8').catch(() => '')
+  const match = /^gitdir:\s*(.+)$/m.exec(text)
+  if (!match) return null
+  const gitdir = match[1].trim()
+  const marker = `${path.sep}.git${path.sep}worktrees${path.sep}`
+  const at = gitdir.lastIndexOf(marker)
+  if (at < 0) return null
+  const main = gitdir.slice(0, at)
+  if (!main) return null
+  const ok = await fs.stat(path.join(main, '.git')).catch(() => null)
+  return ok ? main : null
+}
+
 export async function loadConfig(root) {
+  // 任务 worktree 读主项目的配置：设置页改一次要在这条会话里立刻生效，
+  // 而不是等 worktree 快照更新（它永远不会更新）。
+  root = (await worktreeMainRoot(root).catch(() => null)) ?? root
   const cfg = await readJson(configPath(root), null)
   // 全局作用域没有「项目授权」这回事：它一存在就是启用状态，
   // 否则全局记忆/提示词会被项目的 enabled:false 语义误伤。

@@ -236,7 +236,8 @@ note: 重启后复查
 | `execMemoryMaxMb` | `4096` | 隔离 scope 的内存硬限（MB）；`0` = 不设。超限由内核在该 scope 内动手（SIGKILL），不拖垮整台机器 |
 | `execMemorySwapMaxMb` | `0` | 隔离 scope 的 swap 硬限（MB）；`0` = 不许用 swap（配合 MemoryMax 才能让超限立刻 OOM 在子进程身上） |
 | `repeatGuard` | `true` | **重复输出 / 重复思考熔断**：模型在一次生成内部复读同一段文字时，在流式阶段就掐断这一轮（`agent.cancel` 带 hook 原因），并排一条「不复述、直接给结论」的恢复轮次；这一轮不蒸馏、不叠普通续推 |
-| `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` | `4` / `2` / `120` | 输出复读判据：同一单元至少连续重复几次、单元最短多少字符、周期上限多少字符（超出就不是复读，是正常长文）；纯单字符数字/标点（如构建号 `00-0000000000`）永远不会当复读单元 |
+| `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` | `4` / `2` / `120` | 输出复读判据：同一单元至少连续重复几次、单元最短多少字符、周期上限多少字符（超出就不是复读，是正常长文）；纯单字符数字/标点（如构建号 `00-0000000000`）与纯标点结构单元（Markdown 表格分隔行 `\|---\|`、`------`）永远不会当复读单元 |
+| 配置作用域 | 项目级 | 配置写在 `<项目>/.pdsh/config.json`；任务 worktree 共享主项目的配置（worktree 里的 `.pdsh/config.json` 是旧快照，读写都归一到主项目根），所以设置页改一次在该项目的所有会话里生效。多会话/多项目并存时每个会话用自己的阈值，不会互相覆盖 |
 | `repeatThinkingMinRepeats` / `repeatThinkingMinUnit` / `repeatThinkingPeriodMax` | `5` / `6` / `240` | 思考复读判据（阈值比输出宽：思维链里反复引用同一结论是合理的，不能误杀） |
 | `repeatWindowChars` | `4096` | 两个通道各自留多长的尾部做判据（字符）；只留尾部是为了不误伤正文中间的合理重复 |
 | `repeatThinkingMaxChars` | `0`（关） | 单次尝试的思考字符上限，超限直接熔断；默认关（长而有意义的推理不该被长度误杀） |

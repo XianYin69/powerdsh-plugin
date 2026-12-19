@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.4.3
+
+### 重复熔断两个误判修复：Markdown 表格分隔行不再误杀、恢复次数设置不再「自动回默认」
+
+- **表格分隔行误判**：思维链里反复出现 `|---|` / `| --- | --- |` / `------` 这类 Markdown 表格分隔线时，`findRepetition` 把它们当「同一单元连续重复」而熔断（实测连烧 7 轮恢复预算）。根因：这些单元通篇是标点/符号，没有任何字母或数字，却被当成有信息量的复读单元。修法：`isTrivialUnit` 增加硬闸门——**不含任何 `Letter`/`Number` 的单元永不作复读单元**（含数字的 `2/2/`、含文字的 `结论|---|` 仍照常命中）。
+- **恢复次数「自动回默认」三因**：
+  1. **任务 worktree 读旧快照**：配置是项目级的，但任务 worktree 里的 `.pdsh/config.json` 是建分支时的快照，永不随设置页的修改更新。会话在 worktree 里运行时 `loadConfig` 读这份旧文件（没有新键 → 回落默认 3）。修法：`loadConfig` 与 `config.save` 都把 worktree（`.git` 是 `gitdir:` 文件）归一到主项目根；新增 `worktreeMainRoot()`。
+  2. **设置页根漂移**：`/state` 不带 session 时解析到「最近会话的项目」，保存写进 A、重载读回 B，输入框就显示回默认。修法：设置页把首次解析到的 `status.root` 钉死（pinnedRoot），之后 load/save 都用同一个根。
+  3. **跨会话配置串味**：`repeatGuard` 一个进程级 `cfg`，任何项目的 `/state` 轮询都会 `configureGuard()` 覆盖它。多会话/多项目并存时，A 的阈值被 B 的轮询改回默认。修法：阈值改为按会话存（`configureFor(sid)` / `cfgOf(sid)` / `limitOf(sid)`），surface 在 turn/end 与 stream 帧都按会话所属项目设值，全局 `configure()` 不再动已绑定的会话。
+- **数字输入中途写盘**：设置页的数字框原先每敲一个键就 `saveConfig` + 整页 `load`，输入 `100` 会依次写 1、10、100，中途 `load()` 把受控值刷回旧值——这是「设置自己变回去」的又一个来源。改为 `numberInput`：本地草稿，失焦/回车才提交。
+- **测试**：`test/repetition-guard.test.mjs` 新增表格分隔行 + 按会话阈值两例；`test/core.test.mjs` 新增 worktree 读主项目配置一例。全量 915 项（914 通过 / 1 跳过 / 0 失败），accept 126/126。
+- **生效条件**：`host/core.js` / `host/repetition-guard.js` / `host/surface.js` 改动需宿主重启或 HMR 重载；`client.js` 走 client HMR（重开设置页）。
+
 ## 0.4.2
 
 ### 决策卡（pdsh_issue）：输入框上方可点选卡，点完即时送回模型

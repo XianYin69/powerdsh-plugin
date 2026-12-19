@@ -51,6 +51,16 @@ test('构建号里的连续数字/标点不算复读（单字符平凡单元不�
   assert.equal(hit.unit, '2/')
 })
 
+test('Markdown 表格分隔行不算复读（纯标点结构单元）', () => {
+  // 实测误杀：思维链里反复画 `|---|---|` 表格，被判成同一单元连续重复并熔断。
+  assert.equal(findRepetition('|---|---|'.repeat(5), { minUnit: 3, minRepeats: 3 }), null)
+  assert.equal(findRepetition('| --- | --- | --- |'.repeat(4), { minUnit: 4, minRepeats: 3 }), null)
+  assert.equal(findRepetition('------'.repeat(6), { minUnit: 3, minRepeats: 4 }), null)
+  // 带字母/数字的单元仍可命中，别把真复读一起放过。
+  const hit = findRepetition('结论|---|'.repeat(5), { minUnit: 4, minRepeats: 4 })
+  assert.ok(hit, '含文字的表格行复读仍要命中')
+})
+
 test('重复次数会往前多算几轮', () => {
   const hit = findRepetition('abc'.repeat(6), { minUnit: 3, minRepeats: 4 })
   assert.ok(hit)
@@ -81,6 +91,19 @@ test('思考通道用更宽的判据：短单元不误杀', () => {
   const hit = guard.observe('s1', think('再确认一遍这个结论'.repeat(5)))
   assert.ok(hit, '长单元连续重复才算思考复读')
   assert.equal(hit.kind, 'thinking')
+})
+
+test('按会话配置阈值：别的会话 configure 不会改掉本会话的判据', () => {
+  const guard = createRepeatGuard({ repeatOutputMinRepeats: 4 })
+  guard.configureFor('a', { repeatOutputMinRepeats: 2 })
+  guard.configureFor('b', { repeatOutputMinRepeats: 6 })
+  // 后再来一次全局 configure（别的项目的 /state 轮询），不该影响 a/b。
+  guard.configure({ repeatOutputMinRepeats: 4 })
+  const s2 = '结论。'.repeat(2)
+  assert.ok(guard.observe('a', text(s2)), 'a 的阈值 2 仍在：2 次即命中')
+  assert.equal(guard.observe('b', text(s2)), null, 'b 的阈值 6 仍在：2 次不够')
+  guard.start('b')
+  assert.ok(guard.observe('b', text('结论。'.repeat(6))), 'b 到 6 次才命中')
 })
 
 test('关闭开关后一律不命中', () => {

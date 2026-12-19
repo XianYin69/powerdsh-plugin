@@ -74,7 +74,13 @@ function normalize(config = {}) {
 // 只排除「整段都是同一个字符」这种平凡单元，不排除 `2/2/`、`答案是 42 号`
 // 这类有结构的内容。判定放在 findRepetition 内部：即便调用方把 minUnit 设成 1，
 // 这类单元也不会命中。
-const isTrivialUnit = (unit) => /^(.)\1*$/u.test(unit) && /^[\d\p{P}\p{S}\s]$/u.test(unit[0])
+// 第二种平凡单元：**不含任何字母/数字**的结构单元。Markdown 表格分隔行
+// （`|---|---|---|---|` 的 `|---`、`| --- | --- |`）、分隔线 `-----`、`====`、
+// `......` 都会成片出现，但它们是排版语法，不是模型复读。
+// 只排除「通篇标点/符号/空白」的单元；`2/2/`（含数字）、`结论。`（含文字）
+// 这类有信息量的单元照旧能被判成复读。
+const isTrivialUnit = (unit) =>
+  !/[\p{L}\p{N}]/u.test(unit) || (/^(.)\1*$/u.test(unit) && /^[\d\p{P}\p{S}\s]$/u.test(unit[0]))
 
 export function findRepetition(text, { minUnit = 1, minRepeats = 4, periodMax = 120 } = {}) {
   const run = (source) => {
@@ -140,8 +146,13 @@ const thinkingRules = (cfg) => ({
  * 不依赖任何宿主 API，纯函数 + Map，可单测。
  */
 export function createRepeatGuard(config = {}, { now = () => Date.now() } = {}) {
+  // 进程里同时开着多个会话/项目：阈值必须按会话取自己的配置，不能用一个
+  // 全局 cfg（那会让别的项目的 /state 轮询把本会话的阈值改回默认）。
   let cfg = normalize(config)
+  const sessionCfg = new Map() // sid -> normalized config
+  const sessionCfgSource = new Map() // sid -> 原始配置对象（同一对象不重复 normalize）
   const sessions = new Map() // sid -> { text, think, tripped }
+  const cfgOf = (sid) => sessionCfg.get(String(sid ?? 'default')) ?? cfg
 
   const stateOf = (sid) => {
     const id = String(sid ?? 'default')
@@ -153,14 +164,28 @@ export function createRepeatGuard(config = {}, { now = () => Date.now() } = {}) 
     return state
   }
 
-  const clip = (value) => (value.length > cfg.windowChars ? value.slice(-cfg.windowChars) : value)
+  const clip = (value, c = cfg) => (value.length > c.windowChars ? value.slice(-c.windowChars) : value)
 
   return {
     configure(next = {}) {
       cfg = normalize(next)
     },
+    /**
+     * 给单个会话定阈值。会话所属项目的配置在 observation 之前就已知
+     * （surface 在 stream/start 与每帧用它自己的 root 配置），所以这里按 sid
+     * 覆盖全局默认，避免「另一个项目轮询一下就把本项目的设置改回 3」。
+     */
+    configureFor(sid, next = {}) {
+      const id = String(sid ?? 'default')
+      if (sessionCfgSource.get(id) === next) return // 同一个配置对象：别每帧都 normalize
+      sessionCfgSource.set(id, next)
+      sessionCfg.set(id, normalize(next))
+    },
     get limit() {
       return cfg
+    },
+    limitOf(sid) {
+      return cfgOf(sid)
     },
     /**
      * 一次尝试开始（frame.type === 'start'）：清掉上一轮的缓冲与**未被取走的**命中证据。
@@ -196,7 +221,8 @@ export function createRepeatGuard(config = {}, { now = () => Date.now() } = {}) 
      * @returns {{kind: 'output'|'thinking', detection: object} | null}
      */
     observe(sid, frame) {
-      if (!cfg.enabled) return null
+      const rules = cfgOf(sid)
+      if (!rules.enabled) return null
       const chunk = frame?.chunk
       if (!chunk || chunk.type !== 'text-delta' && chunk.type !== 'reasoning-delta') return null
       const state = stateOf(sid)
@@ -205,21 +231,21 @@ export function createRepeatGuard(config = {}, { now = () => Date.now() } = {}) 
       if (!delta) return null
       const thinking = chunk.type === 'reasoning-delta'
       const key = thinking ? 'think' : 'text'
-      state[key] = clip(`${state[key]}${delta}`)
+      state[key] = clip(`${state[key]}${delta}`, rules)
 
       // 长度熔断（默认关）：长到离谱且没结案的思考也是一种崩溃，按上限掐断。
       // 计数用**累计**字符数，不用裁剪后的缓冲——缓冲只有 windowChars 那么长，
       // 上限比它还大时就永远触发不了（那是真 bug，不是保守）。
       if (thinking) {
         state.thinkTotal += delta.length
-        if (cfg.thinkingMaxChars > 0 && state.thinkTotal >= cfg.thinkingMaxChars) {
+        if (rules.thinkingMaxChars > 0 && state.thinkTotal >= rules.thinkingMaxChars) {
           const detection = { unit: state.think.slice(-40), repeats: 0, period: 0, reason: 'thinking-too-long' }
           state.tripped = { kind: 'thinking', detection, at: now() }
           return { kind: 'thinking', detection }
         }
       }
 
-      const detection = findRepetition(state[key], thinking ? thinkingRules(cfg) : outputRules(cfg))
+      const detection = findRepetition(state[key], thinking ? thinkingRules(rules) : outputRules(rules))
       if (!detection) return null
       const kind = thinking ? 'thinking' : 'output'
       state.tripped = { kind, detection, at: now() }
@@ -235,23 +261,31 @@ export function createRepeatGuard(config = {}, { now = () => Date.now() } = {}) 
     },
     /** 只读：当前会话的缓冲规模，用于诊断。 */
     snapshot(sid) {
+      const c = sid === undefined ? cfg : cfgOf(sid)
       const state = sid === undefined ? null : sessions.get(String(sid ?? 'default'))
       return {
-        enabled: cfg.enabled,
+        enabled: c.enabled,
         sessions: sessions.size,
-        windowChars: cfg.windowChars,
-        output: { minUnit: cfg.outputMinUnit, minRepeats: cfg.outputMinRepeats, periodMax: cfg.outputPeriodMax },
-        thinking: { minUnit: cfg.thinkingMinUnit, minRepeats: cfg.thinkingMinRepeats, periodMax: cfg.thinkingPeriodMax },
-        thinkingMaxChars: cfg.thinkingMaxChars,
-        recoveryMaxRounds: cfg.recoveryMaxRounds,
+        windowChars: c.windowChars,
+        output: { minUnit: c.outputMinUnit, minRepeats: c.outputMinRepeats, periodMax: c.outputPeriodMax },
+        thinking: { minUnit: c.thinkingMinUnit, minRepeats: c.thinkingMinRepeats, periodMax: c.thinkingPeriodMax },
+        thinkingMaxChars: c.thinkingMaxChars,
+        recoveryMaxRounds: c.recoveryMaxRounds,
         textChars: state?.text.length ?? 0,
         thinkChars: state?.think.length ?? 0,
         tripped: state?.tripped ?? null,
       }
     },
     reset(sid) {
-      if (sid === undefined) sessions.clear()
-      else sessions.delete(String(sid ?? 'default'))
+      if (sid === undefined) {
+        sessions.clear()
+        sessionCfg.clear()
+        sessionCfgSource.clear()
+      } else {
+        sessions.delete(String(sid ?? 'default'))
+        sessionCfg.delete(String(sid ?? 'default'))
+        sessionCfgSource.delete(String(sid ?? 'default'))
+      }
     },
   }
 }

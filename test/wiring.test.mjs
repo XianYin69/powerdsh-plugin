@@ -441,9 +441,9 @@ describe('wire()', () => {
     const { recorded, agent, ctx } = fakeHost()
     wire(ctx, {})
     recorded.listeners['agent/created']({ agent })
-    assert.equal(recorded.restrictions.length, 1, '挂了一次 agent 作用域 restrict')
-    assert.deepEqual(recorded.restrictions[0].deny, ['web_search', 'web_fetch', 'glob', 'grep', 'read', 'todo_write', 'get_goal', 'create_goal', 'update_goal'], 'deny pdsh 已替代的工具')
-    assert.equal(recorded.restrictions[0].allow, undefined, '用 deny 而非 allow：新工具默认不误伤')
+    // 宿主 restrict 只认 global/祖先 scope 的工具名，整批传会抛错，所以逐个尝试。
+    assert.deepEqual(recorded.restrictions.map((r) => r.deny[0]), ['web_search', 'web_fetch', 'glob', 'grep', 'read', 'todo_write', 'get_goal', 'create_goal', 'update_goal'], '逐个 deny pdsh 已替代的工具')
+    assert.ok(recorded.restrictions.every((r) => r.allow === undefined), '用 deny 而非 allow：新工具默认不误伤')
   })
 
   test('memory is written in the user language (Chinese), and the prompts say so', async () => {

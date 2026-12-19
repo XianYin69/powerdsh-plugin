@@ -105,7 +105,7 @@ export function delayFor(attempt, cfg, failure = null, { random = Math.random } 
  */
 export function createRetryController({ readConfig = readRetryConfig, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), random = Math.random } = {}) {
   const states = new Map()
-  const debug = { takeovers: 0, attempts: 0, exhausted: 0, deadEnds: 0, overBudget: 0, lastAt: '', lastCode: '', lastDelayMs: 0 }
+  const debug = { takeovers: 0, attempts: 0, exhausted: 0, deadEnds: 0, overBudget: 0, downstreamThrows: 0, lastAt: '', lastCode: '', lastDelayMs: 0 }
 
   const stateFor = (agentId) => {
     let st = states.get(agentId)
@@ -118,14 +118,29 @@ export function createRetryController({ readConfig = readRetryConfig, now = Date
 
   async function handle(payload, next) {
     const cfg = await readConfig()
-    const downstream = await next()
-    if (!cfg.enabled) return downstream
-    if (downstream && downstream.kind === 'retry') return downstream
+    // waterfall 下游（内置 llm-retry 等）可能直接抛错。裸 await 会让异常穿过
+    // 整段接管逻辑，pdsh 永远拿不到重试机会——内置插件自己 settleDownstream
+    // 包了 try/catch，这里必须对齐：捕获后当作「下游让出终态」继续接管。
+    // 不接管时（disabled/死路/次数用尽）把异常原样抛回，不改变宿主语义。
+    let downstream
+    let downstreamError
+    try {
+      downstream = await next()
+    } catch (error) {
+      downstreamError = error
+      debug.downstreamThrows += 1
+    }
+    const yieldDownstream = () => {
+      if (downstreamError !== undefined) throw downstreamError
+      return downstream
+    }
+    if (!cfg.enabled) return yieldDownstream()
+    if (downstream && downstream.kind === 'retry') return yieldDownstream()
     const failure = payload?.failure
-    if (!failure) return downstream
+    if (!failure) return yieldDownstream()
     if (isDeadFailure(failure)) {
       debug.deadEnds += 1
-      return downstream
+      return yieldDownstream()
     }
     const agentId = payload?.agent?.id ?? 'default'
     const st = stateFor(agentId)
@@ -136,12 +151,12 @@ export function createRetryController({ readConfig = readRetryConfig, now = Date
     }
     if (cfg.maxTotalMs > 0 && at - st.startedAt > cfg.maxTotalMs) {
       debug.overBudget += 1
-      return downstream
+      return yieldDownstream()
     }
     // maxAttempts = 0 即无限次；只要还在总时长内就一直试。
     if (cfg.maxAttempts > 0 && st.attempts >= cfg.maxAttempts) {
       debug.exhausted += 1
-      return downstream
+      return yieldDownstream()
     }
     st.attempts += 1
     st.lastAt = at

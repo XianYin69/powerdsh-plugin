@@ -12,8 +12,10 @@ import {
   git,
   mergeBranchInto,
   resolveSessionRoot,
+  loadConfig,
   slug,
   validateProject,
+  worktreeMainRoot,
 } from '../host/core.js'
 import { branchTip, cleanupAll, makeRepo, read, revOut, treeFiles } from './helpers.mjs'
 
@@ -227,5 +229,24 @@ describe('dirtyPaths', () => {
     const { root: clean } = await makeRepo({ name: 'clean' })
     assert.deepEqual(await dirtyPaths(clean), [])
     assert.equal(await read(path.join(clean, 'app.txt')), 'v1\n')
+  })
+})
+
+describe('worktree 读主项目配置', () => {
+  test('任务 worktree 的 loadConfig / 配置写入归一到主项目根', async () => {
+    const { root, parent } = await makeRepo({ name: 'cfg-main' })
+    // 主项目写一份「自定义」配置；worktree 里故意留一份旧快照。
+    await fs.mkdir(path.join(root, '.pdsh'), { recursive: true })
+    await fs.writeFile(path.join(root, '.pdsh', 'config.json'), JSON.stringify({ repeatRecoveryMaxRounds: 42 }), 'utf8')
+    const wt = path.join(parent, '.pdsh-worktrees', 'cfg-main-task-1')
+    await fs.mkdir(path.dirname(wt), { recursive: true })
+    const added = await git(root, 'worktree', 'add', '-b', 'cfg-task', wt)
+    assert.equal(added.ok, true, added.stderr)
+    await fs.mkdir(path.join(wt, '.pdsh'), { recursive: true })
+    await fs.writeFile(path.join(wt, '.pdsh', 'config.json'), JSON.stringify({ repeatRecoveryMaxRounds: 3 }), 'utf8')
+
+    assert.equal(await worktreeMainRoot(wt), root)
+    assert.equal(await worktreeMainRoot(root), null, '普通项目不是 worktree')
+    assert.equal((await loadConfig(wt)).repeatRecoveryMaxRounds, 42, '读的是主项目的配置，不是 worktree 快照')
   })
 })

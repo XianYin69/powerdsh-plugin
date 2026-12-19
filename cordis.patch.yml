@@ -53,8 +53,10 @@
             name: '@deepseek-ai/dsh-tool-fs'
             config:
               applyPatch: false
-              # 编辑走自建 pdsh_edit（只用 node:fs，不依赖 DSH 的 fs 服务/策略）。
-              # read 已在预设层禁用（走 pdsh_file action=read）；保留 read_image/write：图片与整文件覆写无 pdsh 等价物。
+              # read 在预设层关闭注册（走 pdsh_file action=read），从注入层彻底摘除。
+              # 编辑走自建 pdsh_file（只用 node:fs，不依赖 DSH 的 fs 服务/策略）。
+              # 保留 read_image/write：图片与整文件覆写无 pdsh 等价物。
+              read: false
               edit: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'

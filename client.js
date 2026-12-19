@@ -1646,6 +1646,67 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /**
+     * 数字输入：本地草稿，失焦/回车才提交。
+     *
+     * 之前每个按键都 saveConfig + 整页 load，输入 "100" 会依次写 1、10、100，
+     * 中途的 `load()` 还会把受控值刷回旧值——用户看到的就是「设置自己变回去了」。
+     * 输入框里正在敲的字不该同时是写盘动作。
+     */
+    function numberInput(value, onCommit, options) {
+      return h(NumberInput, { value: value, onCommit: onCommit, options: options || {} })
+    }
+
+    function NumberInput(props) {
+      var opts = props.options || {}
+      var initial = props.value === null || props.value === undefined ? '' : String(props.value)
+      var textState = React.useState(initial)
+      var text = textState[0]
+      var setText = textState[1]
+      var focused = React.useRef(false)
+      // 外部值变了（保存后重新 load）且不在输入中，才同步草稿。
+      React.useEffect(function () {
+        if (focused.current) return
+        setText(props.value === null || props.value === undefined ? '' : String(props.value))
+      }, [props.value])
+      var commit = function () {
+        focused.current = false
+        var next = text
+        if (next !== initial) props.onCommit(next)
+      }
+      return h('input', {
+        value: text,
+        inputMode: 'numeric',
+        placeholder: opts.placeholder,
+        onFocus: function () {
+          focused.current = true
+        },
+        onChange: function (event) {
+          setText(event.target.value)
+        },
+        onBlur: commit,
+        onKeyDown: function (event) {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            event.currentTarget.blur()
+          }
+        },
+        style: {
+          height: 28,
+          padding: '0 9px',
+          borderRadius: 7,
+          border: '1px solid ' + C.line,
+          background: C.bg,
+          color: C.text,
+          fontSize: 12,
+          width: opts.width || 200,
+          minWidth: 0,
+          boxSizing: 'border-box',
+          outline: 'none',
+        },
+      })
+    }
+
     function select(value, options, onChange, width) {
       return h(
         'select',
@@ -3388,10 +3449,18 @@ window.__ModuleLoader__.load({
             })
           }
 
+          // 设置页必须钉死一个项目根：`/state` 不带 session 时会解析到「最近一次会话的
+          // 项目」，不同项目各自一份配置。不钉住的话，保存时写进 A，下轮 load 又解析到
+          // B，输入框就显示回 B 的默认值——看起来像「设置自动恢复默认」。
+          var pinnedRootState = React.useState(null)
+          var pinnedRoot = pinnedRootState[0]
+          var setPinnedRoot = pinnedRootState[1]
+
           var load = React.useCallback(function () {
-            apiGet('state').then(function (payload) {
+            var params = pinnedRoot ? { root: pinnedRoot } : undefined
+            apiGet('state', params).then(function (payload) {
               setData(payload)
-              var activeRoot = payload && payload.status && payload.status.root
+              var activeRoot = (payload && payload.status && payload.status.root) || pinnedRoot
               if (!activeRoot) return
               apiGet('backup.list', { root: activeRoot }).then(function (list) {
                 if (list && list.ok) setBackups(list.backups || [])
@@ -3423,7 +3492,7 @@ window.__ModuleLoader__.load({
                 })
               }, function () {})
             })
-          }, [])
+          }, [pinnedRoot])
           React.useEffect(function () {
             load()
           }, [load])
@@ -3431,7 +3500,10 @@ window.__ModuleLoader__.load({
           var status = (data && data.status) || {}
           var config = status.config || {}
           var projects = (data && data.projects) || []
-          var root = status.root
+          React.useEffect(function () {
+            if (!pinnedRoot && status.root) setPinnedRoot(status.root)
+          }, [pinnedRoot, status.root])
+          var root = pinnedRoot || status.root
           var stats = data && data.stats
   var cost = data && data.cost
           var retryInfo = (data && data.retry) || {}
@@ -3814,15 +3886,15 @@ window.__ModuleLoader__.load({
                     saveConfig({ repeatGuard: value })
                   }), t('settings.repeatHint')),
                   row(t('settings.repeatNow'), h('span', { style: { fontSize: 11, color: C.sub } }, (data && data.repeat && data.repeat.line) || '—')),
-                  row(t('settings.repeatOutput'), input(String(config.repeatOutputMinRepeats ?? 4), function (value) {
+                  row(t('settings.repeatOutput'), numberInput(config.repeatOutputMinRepeats ?? 4, function (value) {
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 2) saveConfig({ repeatOutputMinRepeats: Math.floor(parsed) })
                   }, { width: 80 })),
-                  row(t('settings.repeatThinking'), input(String(config.repeatThinkingMinRepeats ?? 5), function (value) {
+                  row(t('settings.repeatThinking'), numberInput(config.repeatThinkingMinRepeats ?? 5, function (value) {
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 2) saveConfig({ repeatThinkingMinRepeats: Math.floor(parsed) })
                   }, { width: 80 })),
-                  row(t('settings.repeatRecoveryMax'), input(String(config.repeatRecoveryMaxRounds ?? 3), function (value) {
+                  row(t('settings.repeatRecoveryMax'), numberInput(config.repeatRecoveryMaxRounds ?? 3, function (value) {
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ repeatRecoveryMaxRounds: Math.floor(parsed) })
                   }, { width: 80 })),

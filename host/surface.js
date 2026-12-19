@@ -29,6 +29,7 @@ import {
   run,
   scopeRoot,
   validateProject,
+  worktreeMainRoot,
   writeContinueQueue,
   writeJson,
   writeSessionContinueMode,
@@ -613,7 +614,12 @@ export function createHandler(ctx, hooks) {
           // actually works in; the registry default is only a fallback.
           const root = explicit ?? sessionRoot ?? (await pickDefaultRoot(projects))
           const status = root ? await projectStatus(root) : { ok: false, issues: ['no-project-root'] }
-          if (status?.config) configureGuard(status.config)
+          if (status?.config) configureGuard(status.config, root)
+          // 这个会话自己的判据/恢复预算，按它所属项目立即可读（不必等第一帧流式）。
+          // 只在请求没显式点名别的项目时套用：设置页可能带着 root 来看另一个项目。
+          if (status?.config && sessionId && (!explicit || explicit === sessionRoot)) {
+            repeatGuard.configureFor(sessionId, status.config)
+          }
           const guardNow = await currentGuard()
           // The board must answer "will this conversation compact?" with the same
           // numbers the hook acts on, for THIS session — the process-wide debug
@@ -747,9 +753,9 @@ export function createHandler(ctx, hooks) {
             },
             repeat: {
               ...repeatDebug,
-              recoveryMax: repeatGuard.limit.recoveryMaxRounds,
+              recoveryMax: sessionId ? repeatGuard.limitOf(sessionId).recoveryMaxRounds : repeatGuard.limit.recoveryMaxRounds,
               recoveryUsed: Object.fromEntries(repeatRecoveryRounds),
-              limit: repeatGuard.limit,
+              limit: sessionId ? repeatGuard.limitOf(sessionId) : repeatGuard.limit,
               snapshot: sessionId ? repeatGuard.snapshot(sessionId) : repeatGuard.snapshot(),
               line: repeatGuardLine({ snapshot: sessionId ? repeatGuard.snapshot(sessionId) : repeatGuard.snapshot() }),
             },
@@ -1262,7 +1268,10 @@ export function createHandler(ctx, hooks) {
           // is truly global: one change applies to every project and session
           // instead of snapping back to each project's own copy on switch.
           const isGlobal = String(rawPick('scope') ?? '').toLowerCase() === 'global'
-          const root = isGlobal ? GLOBAL_SCOPE : pick('root')
+          // 配置是项目级的：任务 worktree 里的 .pdsh/config.json 是旧快照，
+          // 写进去等于「设置没生效」，所以配置路径永远归一到主项目根。
+          const requested = isGlobal ? GLOBAL_SCOPE : pick('root')
+          const root = isGlobal ? requested : (await worktreeMainRoot(requested).catch(() => null)) ?? requested
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
           const current = await loadConfig(root)
           // Every knob that exists in DEFAULT_CONFIG is savable — a hand-kept
@@ -4104,7 +4113,7 @@ async function refreshGlobalMemory() {
 }async function refreshMemory(root) {
   try {
     const config = await loadConfig(root)
-    configureGuard(config)
+    configureGuard(config, root)
     subagentInjectEnabled = config.injectInSubagents === true
     dedupeReadsEnabled = config.dedupeReads !== false
     if (!config.enabled || config.injectEnabled === false) {
@@ -4412,6 +4421,8 @@ const missGuard = createMissGuard(2)
 const loopGuard = createExecGuard(DEFAULT_GUARD_CONFIG)
 /** 重复输出 / 思考熔断：盯 agent/assistant-stream，复读一到阈值就 cancel 这一轮生成。 */
 const repeatGuard = createRepeatGuard(DEFAULT_CONFIG)
+/** 每个项目 root（keyOf）最近一次的配置：流监听按会话所属项目取阈值，避免跨项目串味。 */
+const repeatConfigByRoot = new Map()
 /** 重复熔断的记账（/state 诊断用）。 */
 const repeatDebug = {
   enabled: true,
@@ -4442,11 +4453,14 @@ const upgradeNotice = () => {
   }
 }
 
-function configureGuard(config = {}) {
+function configureGuard(config = {}, root = null) {
   guardConfigured = { ...DEFAULT_GUARD_CONFIG }
   for (const key of Object.keys(DEFAULT_GUARD_CONFIG)) {
     if (config[key] !== undefined) guardConfigured[key] = config[key]
   }
+  // 重复熔断的阈值跟着「会话所属项目」走：这里的 config 来自某个 root，
+  // 记下来供 stream 监听按 sid 取用，避免别的项目的轮询把本会话改回默认。
+  if (root) repeatConfigByRoot.set(keyOf(root), config)
   // pdsh_run 的执行策略（默认解释器 / 子进程隔离 / 内存硬限）跟着项目配置走。
   configureExec({
     defaultShell: config.execDefaultShell,
@@ -4457,7 +4471,6 @@ function configureGuard(config = {}) {
   execGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxExec, globalMax: guardConfigured.systemGuardMaxExecGlobal })
   desktopGate.setLimit({ perWorkspace: guardConfigured.systemGuardMaxDesktop, globalMax: guardConfigured.systemGuardMaxDesktopGlobal })
   loopGuard.configure(guardConfigured)
-  repeatGuard.configure(config)
   upgradeRouter.configure({
     upgradeFailStreakMax: config.upgradeFailStreakMax,
     upgradeProvider: config.upgradeProvider,
@@ -5911,6 +5924,10 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
       return
     }
     const config = await loadConfig(root)
+    // 这条会话自己的重复熔断配置：本轮结束后的恢复预算按它算，下一轮流式也用它，
+    // 不再依赖「最后一次 /state 轮询碰巧是哪个项目」。
+    repeatGuard.configureFor(sessionId, config)
+    repeatConfigByRoot.set(keyOf(root), config)
     if (!config.enabled) {
       journalDebug.skipDisabled += 1
       return
@@ -6886,6 +6903,14 @@ export function wire(ctx, config = {}) {
         const sid = agent?.session?.id ?? agent?.session?.header?.id
         if (!sid || !isSessionActive(sid)) return
         repeatDebug.frames += 1
+        // 阈值按会话所属项目取：先从进程缓存拿，没有就现读一次并缓存。
+        // 这样别的项目的 /state 轮询改不了本会话的判据。
+        const root = agentRoots.get(sid)
+        if (root) {
+          const key = keyOf(root)
+          if (repeatConfigByRoot.has(key)) repeatGuard.configureFor(sid, repeatConfigByRoot.get(key))
+          else void loadConfig(root).then((c) => { repeatConfigByRoot.set(key, c); repeatGuard.configureFor(sid, c) }).catch(() => {})
+        }
         if (frame?.type === 'start') {
           repeatGuard.start(sid)
           return
@@ -6988,7 +7013,22 @@ export function wire(ctx, config = {}) {
     try {
       const agentCtx = agent?.ctx
       if (typeof agentCtx?.tools?.restrict === 'function') {
-        agentCtx.effect(() => agentCtx.tools.restrict({ deny: PDSH_REPLACED_HOST_TOOLS }))
+        agentCtx.effect(() => {
+          // restrict 只认 global/祖先 scope 的工具名；agent 自己 scope 的工具
+          // （read/glob/grep/todo/goal）不在 restrictableNames，整批传会抛错，
+          // 导致一个都摘不掉。逐个尝试：能摘几个摘几个，agent-scope 的由 preset
+          // 关闭注册（read / fs-search）或执行层 guard 拦调用（todo/goal）。
+          const disposers = []
+          for (const name of PDSH_REPLACED_HOST_TOOLS) {
+            try {
+              const off = agentCtx.tools.restrict({ deny: [name] })
+              if (typeof off === 'function') disposers.push(off)
+            } catch {
+              /* 该工具不在可 restrict 的 scope：已由 preset 不注册或 guard 兜底 */
+            }
+          }
+          return () => { for (const off of disposers) off() }
+        })
       }
     } catch {
       /* 宿主没有 restrict 或作用域不合法：fail-open，执行层 guard 仍是第二道闸 */

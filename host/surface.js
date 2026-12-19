@@ -85,6 +85,7 @@ import { loadSearchKeys, maskKey, saveSearchKeys, SEARCH_KEY_NAMES } from './sea
 import { createReadCache } from './dedup.js'
 import { SKILL_TARGETS, convertSkill, isValidSkillName, listSkills, readSkill, skillsRoot, smsSkeleton, writeSkill } from './skills.js'
 import { callEntity, createEntity, readEntities, routeEntities, smsHomeOf } from './sms.js'
+import { SOUND_KINDS, recordNotify, soundEvents } from './sound.js'
 import {
   estimateSaving,
   leanPromptSection,
@@ -813,6 +814,12 @@ export function createHandler(ctx, hooks) {
                   : null)
               : undefined,
           })
+        }
+        case 'sound.events': {
+          // 提示音增量：客户端按上次 seq 拉，宿主只回这一会话的新事件。
+          const sessionId = pick('session')
+          if (!sessionId) return send(res, 400, { ok: false, error: 'session is required' })
+          return send(res, 200, { ok: true, ...(await soundEvents(sessionId, pick('after') ?? 0)) })
         }
         case 'continue.ack': {
           const sessionId = pick('session')
@@ -1720,6 +1727,7 @@ export function createTools(ctx) {
           autoRounds.delete(sessionId)
           autoDecision.delete(sessionId)
           autonomousPending.delete(sessionId)
+          if (result.ok) void recordNotify(sessionId, 'task-done').catch(() => {})
         }
         try {
           await ctx.workingDirectory.set(exec.agent, root)
@@ -3949,6 +3957,9 @@ export function createTools(ctx) {
         try {
           if (args.action === 'ask') {
             const result = await createIssue(root, { title: args.title, question: args.question, options: args.options, context: args.context })
+            // 决策卡弹出需要用户拍板：记一次提示音事件（fail-open）。
+            const sid = exec?.agent?.session?.id
+            if (sid && result.ok) void recordNotify(sid, 'issue').catch(() => {})
             return JSON.stringify({ ...result, hint: '已落盘。用户在对话面板点选/填写后即完成；不要重复提问同一问题。' }, null, 2)
           }
           if (args.action === 'list') return JSON.stringify(await listIssues(root, { status: args.status, limit: args.limit }), null, 2)
@@ -5578,6 +5589,7 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
         maxRounds: decision.maxRounds,
         at: Date.now(),
       })
+      if (config.soundEnabled !== false) void recordNotify(sessionId, 'decision').catch(() => {})
     }
     if (decision.why === 'awaiting-user') autoDecision.delete(sessionId)
     return
@@ -5669,6 +5681,8 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
         autoDebug.lastReason = `round-${budget.round} queued`
         lastSkipped.delete(sessionId)
         lastForced.delete(sessionId)
+        // 续推要用户点头也是一种「需要你注意」：弹确认按钮时响一声。
+        if (needConsent && config.soundEnabled !== false) void recordNotify(sessionId, 'consent').catch(() => {})
       } catch (error) {
         autoDebug.errors += 1
         autoDebug.lastError = String(error?.message ?? error)
@@ -5944,6 +5958,13 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
     const lastAssistant = recorded?.lastAssistant
     const askedUser = detectQuestion(lastAssistant)
+    // 提示音：一轮结束就是「回复完成」。异常收尾（error / 熔断）改记 error，
+    // 让客户端按事件勾选播不同音效。config.soundEnabled 是总闸，fail-open。
+    if (config.soundEnabled !== false) {
+      const turnKind = String(payload?.reason?.kind ?? '')
+      const failed = /error|aborted|cancel/i.test(turnKind) && !/^(cancelled)$/i.test(turnKind)
+      void recordNotify(sessionId, failed ? 'error' : 'turn-complete').catch(() => {})
+    }
     // 重复熔断：这一轮被 assistant-stream 的复读检测掐断，turn/end 带着
     // `{kind:'aborted', reason:{kind:'hook', reason:'powerdsh:repeat-output'}}`。
     // 取走证据 → 排一条「不复述、直接给结论」的恢复轮次。
@@ -6854,8 +6875,13 @@ export function wire(ctx, config = {}) {
             try {
               const sid = exec?.agent?.session?.id ?? exec?.agent?.session?.header?.id
               const root = sid ? agentRoots.get(sid) : null
-              if (!root) return undefined
-              const cached = promptCache.get(keyOf(root))
+              // 不能因为 root 还没解析出来就整体放行：PDSH_REPLACED_HOST_TOOLS
+              // 是全局禁用（与项目无关），root 为空也该拦。agentRoots 由
+              // rememberAgent 异步填充（0/250/1000ms 重试），会话刚建时极可能
+              // 还没就位——旧写法 `if (!root) return undefined` 正好在这段窗口
+              // 漏放所有原生工具。mode 缺失时 modeToolAllowed 返回 true（全放开），
+              // 所以传 undefined 是安全的，禁用检查照常生效。
+              const cached = root ? promptCache.get(keyOf(root)) : null
               return guardDecision(exec?.name, cached?.mode)
             } catch {
               return undefined
@@ -7001,7 +7027,11 @@ export function wire(ctx, config = {}) {
     ),
   )
 
-  ctx.effect(() => ctx.on('agent/request-error', (payload, next) => retryController.handle(payload, next)))
+  // prepend 到瀑布最上游：必须由我们先 await next() 拿到内置 dsh-llm-retry 的
+  // 决定，才能在它放弃（返回 undefined / 抛错）时接手重试。注册在下游时，内置
+  // 一旦返回 {kind:'retry'} 就短路瀑布，我们永远收不到失败、debug 全 0——
+  // 这正是「配了自动重试却从不生效」的根因。
+  ctx.effect(() => ctx.on('agent/request-error', (payload, next) => retryController.handle(payload, next), { prepend: true }))
 
   // Per-agent project cache.
   ctx.on('agent/created', ({ agent }) => {

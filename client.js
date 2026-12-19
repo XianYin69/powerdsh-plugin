@@ -643,6 +643,81 @@ function pdshDismissIssues(sessionId, ids) {
   } catch (error) { /* localStorage 不可用时忽略 */ }
 }
 
+/**
+ * 提示音：纯函数部分（离线可测）。
+ *
+ * 内置音效不用音频文件，走 Web Audio 合成——每个 preset 是一串音符
+ * {freq, at, dur, wave}。不同事件在同一 preset 上做轻微变体（error 降调、
+ * issue 双音），让人不看屏幕也能分辨「回复完了」和「要我拍板」。
+ */
+var PDSH_SOUND_EVENTS = ['turn-complete', 'issue', 'decision', 'consent', 'task-done', 'error']
+var PDSH_SOUND_PRESETS = ['chime', 'bell', 'click', 'pop', 'custom', 'none']
+
+/** 默认勾选的事件：需要用户注意的时刻大多默认响，出错与拍板尤其不能静默。 */
+function pdshSoundDefaultKinds() {
+  return {
+    'turn-complete': true,
+    issue: true,
+    decision: true,
+    consent: true,
+    'task-done': true,
+    error: true,
+  }
+}
+
+/** 事件 kind（带连字符）→ 字典键名（驼峰：键名不允许连字符）。 */
+function pdshSoundKey(kind) {
+  return String(kind ?? '').replace(/-([a-z])/g, function (m, c) { return c.toUpperCase() })
+}
+
+/** 某一类事件该不该响：总开关 + 逐事件勾选，两道闸。 */
+function pdshSoundShouldPlay(kind, config, local) {
+  if (!config || config.soundEnabled === false) return false
+  var preset = String(config.soundPreset ?? 'chime')
+  if (preset === 'none') return false
+  var kinds = (local && local.kinds) || pdshSoundDefaultKinds()
+  return kinds[kind] !== false
+}
+
+/** 合成音符序列：preset 决定音色，kind 决定变体。freq=0 表示静默间隔。 */
+function pdshSoundTones(preset, kind) {
+  var base = {
+    chime: [[880, 0], [1174.66, 0.11]],
+    bell: [[659.25, 0], [987.77, 0.13], [1318.51, 0.26]],
+    click: [[1200, 0]],
+    pop: [[420, 0]],
+  }[preset] || [[880, 0]]
+  var tones = base.map(function (t) { return { freq: t[0], at: t[1], dur: 0.16, wave: 'sine' } })
+  if (kind === 'error') {
+    tones = [{ freq: 330, at: 0, dur: 0.22, wave: 'triangle' }, { freq: 247, at: 0.16, dur: 0.3, wave: 'triangle' }]
+  } else if (kind === 'issue' || kind === 'decision' || kind === 'consent') {
+    tones = tones.concat([{ freq: tones[tones.length - 1].freq * 1.25, at: 0.28, dur: 0.14, wave: 'sine' }])
+  } else if (kind === 'task-done') {
+    tones = [{ freq: 523.25, at: 0, dur: 0.14, wave: 'sine' }, { freq: 783.99, at: 0.12, dur: 0.14, wave: 'sine' }, { freq: 1046.5, at: 0.24, dur: 0.22, wave: 'sine' }]
+  } else if (preset === 'click' || preset === 'pop') {
+    tones[0].wave = preset === 'pop' ? 'triangle' : 'square'
+  }
+  return tones
+}
+
+/** 本地配置（事件勾选 + 自定义音频 data URL）读写，坏值回落默认。 */
+function pdshSoundLocalKey() { return 'pdsh-sound-local' }
+function pdshSoundLoadLocal() {
+  var fallback = { kinds: pdshSoundDefaultKinds(), customDataUrl: '' }
+  try {
+    var raw = JSON.parse(localStorage.getItem(pdshSoundLocalKey()) || 'null')
+    if (!raw || typeof raw !== 'object') return fallback
+    var kinds = pdshSoundDefaultKinds()
+    if (raw.kinds && typeof raw.kinds === 'object') {
+      PDSH_SOUND_EVENTS.forEach(function (k) { if (typeof raw.kinds[k] === 'boolean') kinds[k] = raw.kinds[k] })
+    }
+    return { kinds: kinds, customDataUrl: typeof raw.customDataUrl === 'string' ? raw.customDataUrl : '' }
+  } catch (error) { return fallback }
+}
+function pdshSoundSaveLocal(local) {
+  try { localStorage.setItem(pdshSoundLocalKey(), JSON.stringify(local)) } catch (error) { /* 无痕模式忽略 */ }
+}
+
 window.__ModuleLoader__.load({
   id: 'powerdsh',
   factory(require) {
@@ -826,6 +901,35 @@ window.__ModuleLoader__.load({
       'settings.groupProject': '项目与任务',
       'settings.groupMemory': '记忆与注入',
       'settings.groupRules': '规则、工作流与全局记忆',
+      'settings.groupSound': '提示音',
+      'settings.soundEnabled': '需要你注意时响一声',
+      'settings.soundEnabledHint': '一轮回复完成、弹出决策卡/续推确认、任务收尾、出错时响。事件可逐项勾选。',
+      'settings.soundPreset': '内置音效',
+      'settings.soundPresetChime': '清脆（chime）',
+      'settings.soundPresetBell': '铃声（bell）',
+      'settings.soundPresetClick': '咔哒（click）',
+      'settings.soundPresetPop': '啵（pop）',
+      'settings.soundPresetCustom': '自定义音频',
+      'settings.soundPresetNone': '不响',
+      'settings.soundVolume': '音量（0–1）',
+      'settings.soundVolumeHint': '0=静音，1=最响。内置音效与自定义音频都按这个音量。',
+      'settings.soundEvents': '响铃时机',
+      'settings.soundEventsHint': '勾选哪些事件需要提示音；默认全开。',
+      'settings.soundEvent.turnComplete': '一轮回复完成',
+      'settings.soundEvent.issue': '决策卡等你拍板',
+      'settings.soundEvent.decision': '续推轮次用完的决策卡',
+      'settings.soundEvent.consent': '续推待你确认',
+      'settings.soundEvent.taskDone': '任务收尾',
+      'settings.soundEvent.error': '出错 / 熔断',
+      'settings.soundUpload': '自定义音频',
+      'settings.soundUploadHint': '上传一个音频文件（≤2MB），选「自定义音频」后用它播放；存在浏览器本地。',
+      'settings.soundUploaded': '已上传',
+      'settings.soundUploadedHint': '已设置自定义音频。',
+      'settings.soundTooLarge': '音频文件不能超过 2MB',
+      'settings.soundClear': '清除',
+      'settings.soundTest': '试听',
+      'settings.soundTestGo': '试听一下',
+      'settings.soundNoCustom': '还没上传自定义音频',
       'settings.groupSearch': '网络搜索（pdsh_search）',
       'settings.searchEnabled': '启用外部搜索',
       'settings.searchEnabledHint': '关掉后 pdsh_search 直接拒绝；这是全局开关。',
@@ -1153,6 +1257,35 @@ window.__ModuleLoader__.load({
       'settings.groupProject': 'Project and tasks',
       'settings.groupMemory': 'Memory and injection',
       'settings.groupRules': 'Rules, workflows and global memory',
+      'settings.groupSound': 'Notification sound',
+      'settings.soundEnabled': 'Chime when your attention is needed',
+      'settings.soundEnabledHint': 'Plays on turn completion, decision/consent cards, task finish, and errors. Pick events below.',
+      'settings.soundPreset': 'Built-in sound',
+      'settings.soundPresetChime': 'Chime',
+      'settings.soundPresetBell': 'Bell',
+      'settings.soundPresetClick': 'Click',
+      'settings.soundPresetPop': 'Pop',
+      'settings.soundPresetCustom': 'Custom audio',
+      'settings.soundPresetNone': 'Silent',
+      'settings.soundVolume': 'Volume (0–1)',
+      'settings.soundVolumeHint': '0 = mute, 1 = loudest. Applies to built-in and custom audio.',
+      'settings.soundEvents': 'When to chime',
+      'settings.soundEventsHint': 'Pick which events should play a sound; all on by default.',
+      'settings.soundEvent.turnComplete': 'A turn finished replying',
+      'settings.soundEvent.issue': 'A decision card awaits your call',
+      'settings.soundEvent.decision': 'Round budget decision card',
+      'settings.soundEvent.consent': 'A continuation awaits confirmation',
+      'settings.soundEvent.taskDone': 'Task finished',
+      'settings.soundEvent.error': 'Error / repetition breaker',
+      'settings.soundUpload': 'Custom audio',
+      'settings.soundUploadHint': 'Upload an audio file (≤2MB), pick "Custom audio" to use it; stored in this browser.',
+      'settings.soundUploaded': 'Uploaded',
+      'settings.soundUploadedHint': 'Custom audio is set.',
+      'settings.soundTooLarge': 'Audio file must be under 2MB',
+      'settings.soundClear': 'Clear',
+      'settings.soundTest': 'Preview',
+      'settings.soundTestGo': 'Play a preview',
+      'settings.soundNoCustom': 'No custom audio uploaded yet',
       'settings.groupSearch': 'Web search (pdsh_search)',
       'settings.searchEnabled': 'Enable external search',
       'settings.searchEnabledHint': 'Off makes pdsh_search refuse immediately; global switch.',
@@ -3404,6 +3537,92 @@ window.__ModuleLoader__.load({
           return null
         }
 
+        // ------------------------------------------------------------- sound player
+        // 挂在每个会话的 composer.dock（会话作用域）：按 session 拉增量通知事件，
+        // 命中勾选的事件就播一声。播放只在用户 Theatre/非静音且有 AudioContext 时发生，
+        // 任何异常都吞掉——提示音是增强，绝不能把会话搞崩。
+        function playTones(tones, volume) {
+          try {
+            var Ctx = window.AudioContext || window.webkitAudioContext
+            if (!Ctx) return
+            var audio = new Ctx()
+            var start = audio.currentTime
+            tones.forEach(function (tone) {
+              var osc = audio.createOscillator()
+              var gain = audio.createGain()
+              osc.type = tone.wave || 'sine'
+              osc.frequency.value = tone.freq
+              var at = start + (tone.at || 0)
+              var peak = Math.max(0, Math.min(1, volume))
+              gain.gain.setValueAtTime(0.0001, at)
+              gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak * 0.3), at + 0.01)
+              gain.gain.exponentialRampToValueAtTime(0.0001, at + tone.dur)
+              osc.connect(gain)
+              gain.connect(audio.destination)
+              osc.start(at)
+              osc.stop(at + tone.dur + 0.02)
+            })
+            setTimeout(function () { try { audio.close() } catch (error) {} }, 1600)
+          } catch (error) { /* 浏览器禁止自动播放等：忽略 */ }
+        }
+
+        function playCustom(dataUrl, volume) {
+          try {
+            var audio = new Audio(dataUrl)
+            audio.volume = Math.max(0, Math.min(1, volume))
+            var promise = audio.play()
+            if (promise && typeof promise.catch === 'function') promise.catch(function () {})
+          } catch (error) { /* 忽略 */ }
+        }
+
+        function SoundPlayer(props) {
+          var sessionId = props && props.sessionId
+          var cursorRef = React.useRef(0)
+          var primedRef = React.useRef(false)
+          React.useEffect(function () {
+            if (!sessionId) return undefined
+            var disposed = false
+            var inflight = false
+            function tick() {
+              if (disposed || inflight) return
+              inflight = true
+              apiGet('state', { session: sessionId })
+                .then(function (payload) {
+                  if (disposed) return null
+                  var config = (payload && payload.status && payload.status.config) || {}
+                  var local = pdshSoundLoadLocal()
+                  return apiGet('sound.events', { session: sessionId, after: cursorRef.current })
+                    .then(function (result) {
+                      if (disposed || !result || !result.ok) return
+                      var events = result.events || []
+                      if (Number.isFinite(Number(result.seq))) cursorRef.current = Number(result.seq)
+                      // 首次挂载只对齐游标，不 replay 历史事件（否则每次开页面都响一串）。
+                      if (!primedRef.current) {
+                        primedRef.current = true
+                        return
+                      }
+                      var volume = Number(config.soundVolume)
+                      if (!Number.isFinite(volume)) volume = 0.5
+                      events.forEach(function (event) {
+                        if (!pdshSoundShouldPlay(event.kind, config, local)) return
+                        if (String(config.soundPreset || 'chime') === 'custom') {
+                          if (local.customDataUrl) playCustom(local.customDataUrl, volume)
+                        } else {
+                          playTones(pdshSoundTones(config.soundPreset || 'chime', event.kind), volume)
+                        }
+                      })
+                    })
+                })
+                .catch(function () {})
+                .then(function () { inflight = false })
+            }
+            var timer = setInterval(tick, 2500)
+            tick()
+            return function () { disposed = true; clearInterval(timer) }
+          }, [sessionId])
+          return null
+        }
+
         // -------------------------------------------------------- settings page
         function SettingsPage() {
           var state = React.useState(null)
@@ -3437,6 +3656,17 @@ window.__ModuleLoader__.load({
           var updateInfoState = React.useState(null)
           var updateInfo = updateInfoState[0]
           var setUpdateInfo = updateInfoState[1]
+          // 提示音的本地配置（事件勾选 + 自定义音频 data URL），存浏览器 localStorage。
+          var soundLocalState = React.useState(pdshSoundLoadLocal)
+          var soundLocal = soundLocalState[0]
+          var setSoundLocal = soundLocalState[1]
+          function patchSoundLocal(patch) {
+            setSoundLocal(function (prev) {
+              var next = Object.assign({}, prev, patch)
+              pdshSoundSaveLocal(next)
+              return next
+            })
+          }
           // pdsh_search 的 key 输入草稿：掩码回显来自 data.search.keys，明文只在本地草稿里。
           var searchKeyDraftState = React.useState({})
           var searchKeyDraft = searchKeyDraftState[0]
@@ -3924,6 +4154,76 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ computerBudget: Math.floor(parsed) })
                   }, { width: 80 }), t('settings.computerBudgetHint')),
+                  foldMark(t('settings.groupSound'), null, false),
+                  row(t('settings.soundEnabled'), toggle(config.soundEnabled !== false, function (value) {
+                    saveConfig({ soundEnabled: value })
+                  }), t('settings.soundEnabledHint')),
+                  row(t('settings.soundPreset'), select(String(config.soundPreset || 'chime'), [
+                    { value: 'chime', label: t('settings.soundPresetChime') },
+                    { value: 'bell', label: t('settings.soundPresetBell') },
+                    { value: 'click', label: t('settings.soundPresetClick') },
+                    { value: 'pop', label: t('settings.soundPresetPop') },
+                    { value: 'custom', label: t('settings.soundPresetCustom') },
+                    { value: 'none', label: t('settings.soundPresetNone') },
+                  ], function (value) { saveConfig({ soundPreset: value }) }, 150)),
+                  row(t('settings.soundVolume'), input(String(config.soundVolume === undefined ? 0.5 : config.soundVolume), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) saveConfig({ soundVolume: parsed })
+                  }, { width: 80 }), t('settings.soundVolumeHint')),
+                  row(t('settings.soundEvents'), h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' } },
+                    PDSH_SOUND_EVENTS.map(function (kind) {
+                      return h('label', { key: kind, style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 11, color: C.text } },
+                        h('input', {
+                          type: 'checkbox',
+                          checked: (soundLocal.kinds && soundLocal.kinds[kind] !== false),
+                          onChange: function (event) {
+                            var kinds = Object.assign({}, soundLocal.kinds)
+                            kinds[kind] = event.target.checked
+                            patchSoundLocal({ kinds: kinds })
+                          },
+                        }),
+                        t('settings.soundEvent.' + pdshSoundKey(kind)),
+                      )
+                    }),
+                  ), t('settings.soundEventsHint')),
+                  row(t('settings.soundUpload'), h(
+                    'div',
+                    { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                    h('input', {
+                      type: 'file',
+                      accept: 'audio/*',
+                      onChange: function (event) {
+                        var file = event.target.files && event.target.files[0]
+                        if (!file) return
+                        if (file.size > 2 * 1024 * 1024) {
+                          setNotice(t('settings.soundTooLarge'))
+                          return
+                        }
+                        var reader = new FileReader()
+                        reader.onload = function () {
+                          patchSoundLocal({ customDataUrl: String(reader.result || '') })
+                          setNotice(t('settings.soundUploaded'))
+                        }
+                        reader.readAsDataURL(file)
+                      },
+                      style: { fontSize: 11, maxWidth: 200 },
+                    }),
+                    soundLocal.customDataUrl ? button(t('settings.soundClear'), function () {
+                      patchSoundLocal({ customDataUrl: '' })
+                    }) : null,
+                  ), (soundLocal.customDataUrl ? t('settings.soundUploadedHint') : '') + ' ' + t('settings.soundUploadHint')),
+                  row(t('settings.soundTest'), button(t('settings.soundTestGo'), function () {
+                    var volume = Number(config.soundVolume)
+                    if (!Number.isFinite(volume)) volume = 0.5
+                    if (String(config.soundPreset || 'chime') === 'custom') {
+                      if (soundLocal.customDataUrl) playCustom(soundLocal.customDataUrl, volume)
+                      else setNotice(t('settings.soundNoCustom'))
+                    } else {
+                      playTones(pdshSoundTones(config.soundPreset || 'chime', 'turn-complete'), volume)
+                    }
+                  })),
                   foldMark(t('settings.groupSearch'), null, false),
                   row(t('settings.searchEnabled'), toggle(config.searchEnabled !== false, function (value) {
                     saveConfig({ searchEnabled: value })
@@ -4773,6 +5073,20 @@ window.__ModuleLoader__.load({
           return ctx.slots.register(
             { name: 'conversation.composer.dock', id: 'powerdsh-continue', order: 901, locale: NS },
             ContinuationRunner,
+          )
+        })
+
+        // 提示音播放器：会话作用域，每会话一个，只拉本会话的事件。
+        ctx.slots.inject('conversation.composer.dock', function () {
+          return ctx.slots.register(
+            {
+              name: 'conversation.composer.dock',
+              id: 'powerdsh-sound',
+              order: 902,
+              locale: NS,
+              inject: function (sessionId) { return { sessionId: sessionId } },
+            },
+            SoundPlayer,
           )
         })
 

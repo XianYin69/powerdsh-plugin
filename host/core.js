@@ -123,6 +123,11 @@ export const DEFAULT_CONFIG = {
   computerMode: true,
   // 一段桌面任务允许的截图张数上限（超出先问人，不自动续）。
   computerBudget: 40,
+  // 提示音：需要用户注意的时刻响一声。真正的音效/音量/事件勾选在浏览器本地
+  // （localStorage），这里只放总开关与内置音效选择，走 config.save 白名单。
+  soundEnabled: true,
+  soundPreset: 'chime', // chime | bell | click | pop | none
+  soundVolume: 0.5, // 0..1
   // 注入目录里每条摘要的截断长度（字符）。越短越省；正文始终能 pdsh_memory_get 取回。
   injectSummaryChars: 32,
   // 巩固：同一个 tag 下至少几条才值得再蒸馏成一条（少于这个数说明还没堆积）。

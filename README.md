@@ -5,7 +5,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 39 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，36 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
+这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 39 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，37 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -200,6 +200,9 @@ note: 重启后复查
 | `codingMode` | `true` | 编程省 token：注入「先定位再切片、只写最小 patch」的硬规则，并启用 `pdsh_code_map` / `pdsh_code_slice` 的用量记账；纯离线 |
 | `computerMode` | `true` | 桌面/computer use 护栏：装了桌面插件才注入约 100 tokens 的短规则，最近 45 分钟有桌面活动才展开成完整段；没有桌面任务时一个 token 都不花 |
 | `computerBudget` | `40` | 一段桌面任务允许的截图张数；超出先问人，不自动续 |
+| `soundEnabled` | `true` | 提示音总开关：需要你注意时响一声（一轮回复完成、决策卡/续推确认、任务收尾、出错）。逐事件勾选、内置音效、自定义音频与音量存在浏览器本地，不走项目配置 |
+| `soundPreset` | `chime` | 内置音效：`chime` / `bell` / `click` / `pop` / `custom`（用浏览器里上传的自定义音频）/ `none`。合成音走 Web Audio，不打包音频文件 |
+| `soundVolume` | `0.5` | 提示音音量 `0..1`（0 静音）。内置合成音与自定义音频都按它播放 |
 | `customPrompt` | `true` | 用户自定义提示词注入开关：项目 `.pdsh/prompt.md` + 全局 `~/.dsh/powerdsh/prompt.md` 合并成 `powerdsh:custom` 段；没有文件时空字符串 |
 | `customPromptTokens` | `800` | 自定义指令每级的 token 预算；超了按行截断并标注 |
 | `mode` | `（空）` | 当前模式名，对应 `.pdsh/modes/<name>.md`（frontmatter 的角色定义 + 参数 + 工具白名单） |
@@ -314,6 +317,18 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 - **输入**：KWin EIS D-Bus + libei（无需 root、无需 uinput）：绝对指针、左/右/中键、连点、modifier、滚轮、拖拽、组合键、ASCII 直打（evdev）、非 ASCII 走剪贴板粘贴。
 - **闸门**：`pdsh_desktop` 写操作必须 `confirm:true`；`pdsh_vision` 的 `shot` 预检失败不占槽位、不写操作；不依赖宿主审批（`danger-full-access` 下审批会被拒），注入提示要求不可逆动作先问人。
 - **依赖**：`python3-gi` + `gir1.2-atspi-2.0`（控件树）、`libei.so.1`（输入）、`spectacle` + `Pillow`（截图/裁剪/缩放）、`tesseract-ocr`（ocr，缺则 `ocr` 返回 ok:false 不影响 shot/crop/diff）；缺哪个只在 `probe` 里标 null，不影响其余能力。
+
+## 提示音（默认开，设置页可自定义）
+
+任务进行中**大多数需要你注意的时刻**响一声，不用盯着屏幕等：
+
+- **响的时机（六类，逐项可勾选）**：一轮回复完成、决策卡等你拍板（`pdsh_issue`）、续推轮次用完的决策卡、续推待你确认、任务收尾（`pdsh_task_done`）、出错 / 重复熔断。默认全开，设置页「提示音 → 响铃时机」可以单独关掉某一类。
+- **内置合成音效（不打包音频文件）**：`chime` / `bell` / `click` / `pop` 四种，全部用 Web Audio 现场合成；不同事件做轻微变体（出错降调双音、需要拍板加一个高音、任务收尾三连音），**闭着眼也能分辨是「回复完了」还是「要我拍板」**。
+- **自定义音频**：设置页直接上传（≤2MB），选「自定义音频」后就用它播放；音频以 data URL 存在**浏览器本地**（`localStorage`），不进项目 git、不进备份。旁边有「试听一下」按钮。
+- **音量**：`soundVolume` 0–1，内置音效与自定义音频都按它播。
+- **怎么送达**：宿主把「需要你注意」记成事件台账（`<DSH_HOME>/powerdsh/sound.json`，按会话分桶 + 全局递增 `seq`），客户端每个会话挂一个播放器按游标拉增量（`/pdsh/api?action=sound.events`）。所以刷新页面、重启宿主都不丢；**首次挂载只对齐游标、不 replay 历史事件**，不会一开页面就响一串。同类事件 1.5 秒内合并，避免连珠炮。
+- **三道闸**：总开关 `soundEnabled` → 音效不是 `none` → 该事件被勾选。任何一道不过都不响；播放全程 try/catch，浏览器禁止自动播放也只是静默跳过，绝不把会话搞崩。
+- **配置**：`soundEnabled` / `soundPreset` / `soundVolume` 落项目配置（走 `config.save` 白名单）；逐事件勾选与自定义音频在浏览器本地。
 
 ## 自定义提示词与模式（Kilo Code 风格，默认开）
 

@@ -1,5 +1,39 @@
 # 更新日志
 
+## 0.5.0 — 提示音：需要你注意时响一声，可自定义
+
+### 新增
+
+- **提示音（默认开）**：任务进行中大多数需要你注意的时刻响一声。六类事件可**逐项勾选**：一轮回复完成、决策卡等你拍板（`pdsh_issue`）、续推轮次用完的决策卡、续推待你确认、任务收尾（`pdsh_task_done`）、出错 / 重复熔断。默认全开——「出错」与「要我拍板」尤其不能静默。
+- **内置合成音效**：`chime` / `bell` / `click` / `pop` 四种，全部用 Web Audio 现场合成，**不打包任何音频文件**。不同事件做变体：出错降调双音、需要拍板加一个高音、任务收尾三连音，闭眼也能分辨「回复完了」还是「要我拍板」。未知 preset 回落到一组可播的音，不抛错。
+- **自定义音频**：设置页上传（≤2MB，超限直接提示），选「自定义音频（custom）」后就用它播放；音频以 data URL 存在浏览器 `localStorage`，不进项目 git、不进备份。附「试听一下」。
+- **音量** `soundVolume`（0–1）：内置音效与自定义音频都按它播。
+- **送达链路**：宿主把事件记成台账 `host/sound.js` → `<DSH_HOME>/powerdsh/sound.json`（按会话分桶 + 全局递增 `seq`，串行写盘避免并发覆盖）；客户端每会话在 `conversation.composer.dock` 挂一个播放器，按游标拉 `/pdsh/api?action=sound.events` 的增量。刷新页面、重启宿主都不丢；**首次挂载只对齐游标、不 replay 历史事件**（不会一开页面响一串）；同类事件 1.5 秒内合并，避免连珠炮。
+- **三道闸 + fail-open**：总开关 `soundEnabled` → 音效不为 `none` → 该事件被勾选；播放全程 try/catch，浏览器禁止自动播放只静默跳过，绝不把会话搞崩。事件类型白名单在宿主侧（越界 kind 直接忽略），坏 JSON 归一成空台账。
+
+### 实现要点
+
+- 配置键 `soundEnabled` / `soundPreset` / `soundVolume` 加进 `DEFAULT_CONFIG`，自动走 `config.save` 白名单；逐事件勾选与自定义音频在浏览器本地（`pdsh-sound-local`）。
+- 事件记录点：`handleTurnEnd`（完成 / 异常收尾）、`pdsh_issue` 的 `action=ask`、`pdsh_task_done` 收尾成功、`scheduleContinue` 的 round-budget 决策与 `needConsent` 提案。
+- 客户端纯函数（可离线单测）：`pdshSoundShouldPlay`（总开关 + 逐事件）、`pdshSoundTones`（音符表 + 事件变体）、`pdshSoundKey`（连字符 kind → 驼峰字典键，因为 `t()` 键名不允许连字符）。
+- 空转 bug 修复：合并窗口原来用 `Number(last.at)` 比较 ISO 字符串，恒得 `NaN` 导致去重永远失效——改 `Date.parse`。
+
+### 测试
+
+新增 `test/sound.test.mjs`（7 例：kind 白名单、seq 单调与游标增量、会话隔离、1.5s 合并窗口、坏 JSON 归一、落盘重启读回、未知会话为空）；`test/surface.test.mjs` 新增 2 例（sound 配置键进白名单并被 `/state` 回显、`sound.events` 会话隔离与增量）；`test/client-boot.test.mjs` 新增 5 例（播放判定三道闸、逐事件静音、未知 preset 可播、事件音色互不相同）并锁定 dock 上新增的 `powerdsh-sound`。全量 931 项（930 通过 / 1 跳过 / 0 失败）。
+
+### 生效条件
+
+`host/sound.js`、`host/core.js`、`host/surface.js` 改动需宿主重启或 HMR 重载；`client.js` 走 client HMR。
+
+## 未发布 — 自动重试与原生工具屏蔽的真正生效修复
+
+- **自动重试从不生效的根因与修法**：`agent/request-error` 是瀑布事件，内置 `dsh-llm-retry` 先注册；`pdsh_retry` 的监听器注册在下游，内置一旦返回 `{kind:'retry'}` 就短路瀑布，我们的 `handle` 永远收不到失败（`pdsh_retry status` 的 debug 全 0 就是证据）。修法：`ctx.on('agent/request-error', ..., { prepend: true })`，抢占瀑布最上游，先 `await next()` 拿到内置决定——内置重试就透传（尊重它），内置放弃（返回 undefined / 抛错）才按自配置退避接管。Cordis 4.1.0 确认 `options.prepend` 合法（`unshift` 监听器）。
+- **原生工具屏蔽的执行层漏放修法**：`tools.guard` 回调里有 `if (!root) return undefined`，而 `agentRoots` 由 `rememberAgent` 异步填充（0/250/1000ms 重试），会话刚建时 root 还没就位——这段窗口里所有被禁工具（read/glob/grep/todo/goal）被整体漏放。修法：删掉该早退，root 为空时传 `mode: undefined` 给 `guardDecision`（`modeToolAllowed` 对无模式返回 true，全放开），禁用清单检查与项目无关照常生效。
+- **注入层探索结论（为何不 register 覆盖）**：宿主 0.2.2-rc.5 的 `tools.restrict({deny})` 明确 `does not affect scoped registrations`——`PDSH_REPLACED_HOST_TOOLS` 里 glob/grep/todo/goal 是 preset 在 agent/preset scope 无条件注册的，deny 调用抛错被 catch 吞掉，摘不掉；`read`/`edit` 已在 `cordis.patch.yml` 的 `tool-fs` 配置里 `read:false/edit:false` 关掉注册。`tool-fs-search`/`tool-goal`/`tool-todo` 无 per-tool 开关，preset 层关不掉。`agent.ctx.tools.register` 同名覆盖只能 shadow（工具名仍在注入面），与 guard 效果重叠且易碎，不做。最终方案 = guard 硬拦 + persona 提示改名。
+- **测试**：`test/wiring.test.mjs` 新增两条——retry 监听必须 prepend、guard 在 root 未解析时仍拦禁用工具；`fakeHost` 记录 `listenerOpts`。全量 916 pass / 0 fail / 1 skip，accept 126/126。
+- **生效条件**：`host/surface.js` 改动需宿主重启或 HMR 重载。
+
 ## 0.4.3
 
 ### 重复熔断两个误判修复：Markdown 表格分隔行不再误杀、恢复次数设置不再「自动回默认」

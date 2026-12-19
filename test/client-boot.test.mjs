@@ -138,8 +138,11 @@ describe('client module boot', () => {
     assert.deepEqual(left.map((entry) => entry.order).sort(), [20, 21])
 
     const dock = byName('conversation.composer.dock')
-    assert.deepEqual(dock.map(key).sort(), ['powerdsh-continue', 'powerdsh-status'])
-    assert.deepEqual(dock.map((entry) => entry.order).sort(), [900, 901])
+    // 提示音播放器也挂在会话作用域的 dock 上：每会话一份，只拉本会话的事件。
+    assert.deepEqual(dock.map(key).sort(), ['powerdsh-continue', 'powerdsh-sound', 'powerdsh-status'])
+    assert.deepEqual(dock.map((entry) => entry.order).sort(), [900, 901, 902])
+    const sound = dock.filter((entry) => entry.id === 'powerdsh-sound')[0]
+    assert.equal(sound.inject('s1').sessionId, 's1')
 
     // 待拍板卡常驻输入框上方（conversation.input.overlay），不在消息流里列 A/B/C。
     const overlay = byName('conversation.input.overlay')
@@ -318,6 +321,54 @@ describe('localization (flat dictionaries only)', () => {
       assert.match(zh[key], /\{\w+\}/, `zh["${key}"] needs a {placeholder}`)
       assert.match(en[key], /\{\w+\}/, `en["${key}"] needs a {placeholder}`)
     }
+  })
+})
+
+describe('notification sound (pure decision + tone tables)', () => {
+  const { sandbox } = boot()
+
+  test('the sound helpers are exported at module scope for this test', () => {
+    for (const name of ['pdshSoundShouldPlay', 'pdshSoundTones', 'pdshSoundDefaultKinds']) {
+      assert.equal(typeof sandbox[name], 'function', `${name} must be callable`)
+    }
+    assert.deepEqual([...sandbox.PDSH_SOUND_EVENTS], ['turn-complete', 'issue', 'decision', 'consent', 'task-done', 'error'])
+  })
+
+  test('the master switch and the silent preset both win over per-event ticks', () => {
+    const on = { soundEnabled: true, soundPreset: 'chime' }
+    assert.equal(sandbox.pdshSoundShouldPlay('turn-complete', on, null), true)
+    assert.equal(sandbox.pdshSoundShouldPlay('turn-complete', { ...on, soundEnabled: false }, null), false)
+    assert.equal(sandbox.pdshSoundShouldPlay('turn-complete', { ...on, soundPreset: 'none' }, null), false)
+    assert.equal(sandbox.pdshSoundShouldPlay('turn-complete', null, null), false, 'no config read yet means stay quiet')
+  })
+
+  test('per-event ticks can silence one kind without touching the rest', () => {
+    const config = { soundEnabled: true, soundPreset: 'chime' }
+    const local = { kinds: { ...sandbox.pdshSoundDefaultKinds(), issue: false } }
+    assert.equal(sandbox.pdshSoundShouldPlay('issue', config, local), false)
+    assert.equal(sandbox.pdshSoundShouldPlay('turn-complete', config, local), true)
+    // 默认全开：不给 local 时每个事件都响
+    for (const kind of sandbox.PDSH_SOUND_EVENTS) {
+      assert.equal(sandbox.pdshSoundShouldPlay(kind, config, null), true, `${kind} defaults on`)
+    }
+  })
+
+  test('an unknown preset still yields a playable tone instead of throwing', () => {
+    for (const preset of [...sandbox.PDSH_SOUND_PRESETS, 'nope']) {
+      const tones = sandbox.pdshSoundTones(preset, 'turn-complete')
+      assert.ok(Array.isArray(tones) && tones.length >= 1, `${preset} must produce tones`)
+      for (const tone of tones) {
+        assert.ok(Number.isFinite(tone.freq) && tone.freq > 0, `${preset} freq`)
+        assert.ok(Number.isFinite(tone.dur) && tone.dur > 0, `${preset} dur`)
+      }
+    }
+  })
+
+  test('error and attention kinds are audibly distinct from a plain completion', () => {
+    const plain = JSON.stringify(sandbox.pdshSoundTones('chime', 'turn-complete'))
+    assert.notEqual(JSON.stringify(sandbox.pdshSoundTones('chime', 'error')), plain)
+    assert.notEqual(JSON.stringify(sandbox.pdshSoundTones('chime', 'issue')), plain)
+    assert.notEqual(JSON.stringify(sandbox.pdshSoundTones('chime', 'task-done')), plain)
   })
 })
 

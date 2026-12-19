@@ -875,3 +875,36 @@ describe('continue queue survives a restart (关页面 / 重启宿主接回)', (
     assert.equal(state.json.continue, null, '任务已经没了，指令不能对着空气投递')
   })
 })
+
+describe('sound.events (提示音增量通道)', () => {
+  test('config.save accepts the sound keys into the whitelist and state echoes them', async () => {
+    const { root } = await makeRepo({ name: 'sound-config' })
+    await authorizeProject(root)
+    const saved = await call('config.save', { method: 'POST', body: { root, soundEnabled: false, soundPreset: 'bell', soundVolume: 0.8 } })
+    assert.equal(saved.status, 200)
+    assert.deepEqual(saved.json.accepted.sort(), ['soundEnabled', 'soundPreset', 'soundVolume'])
+    const state = await call('state', { session: 'ses-sound-cfg', query: { root } })
+    assert.equal(state.json.status.config.soundEnabled, false)
+    assert.equal(state.json.status.config.soundPreset, 'bell')
+    assert.equal(state.json.status.config.soundVolume, 0.8)
+  })
+
+  test('sound.events returns only the named session and only newer events', async () => {
+    const { recordNotify } = await import('../host/sound.js')
+    const session = 'ses-sound-' + Date.now()
+    await recordNotify(session, 'turn-complete')
+    await recordNotify(session, 'issue')
+    const first = await call('sound.events', { session })
+    assert.equal(first.status, 200)
+    assert.deepEqual(first.json.events.map((e) => e.kind), ['turn-complete', 'issue'])
+    const cursor = first.json.seq
+    await recordNotify(session, 'error')
+    const second = await call('sound.events', { session, query: { after: String(cursor) } })
+    assert.deepEqual(second.json.events.map((e) => e.kind), ['error'])
+    // 其他会话看不到，也不串
+    const other = await call('sound.events', { session: 'ses-elsewhere-' + Date.now() })
+    assert.deepEqual(other.json.events, [])
+    // 缺 session 直接拒
+    assert.equal((await call('sound.events')).status, 400)
+  })
+})

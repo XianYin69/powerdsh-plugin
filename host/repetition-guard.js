@@ -19,7 +19,9 @@
 export const DEFAULT_REPEAT_GUARD_CONFIG = Object.freeze({
   repeatGuard: true,
   // 输出（text-delta）的判据：单元最短长度、最少连续重复次数、周期上限。
-  repeatOutputMinUnit: 1,
+  // 单元最短 2：单字符（尤其数字 0 / 标点）在正常文本里密集出现（构建号、
+  // 表格、列表），不能当复读证据——构建号尾段 `0000000000` 曾被误杀。
+  repeatOutputMinUnit: 2,
   repeatOutputMinRepeats: 4,
   repeatOutputPeriodMax: 120,
   // 思考（reasoning-delta）比输出更容易出现合理重复（反复引用同一结论），阈值更宽。
@@ -67,6 +69,13 @@ function normalize(config = {}) {
  *
  * @returns {{unit: string, repeats: number, period: number, stripped: boolean} | null}
  */
+// 单个数字/标点/空白不构成复读单元：`0000000000`（构建号）、`......`、
+// `------` 在正常文本里密集出现，把它们当复读会误杀（实测构建号被熔断 2/100）。
+// 只排除「整段都是同一个字符」这种平凡单元，不排除 `2/2/`、`答案是 42 号`
+// 这类有结构的内容。判定放在 findRepetition 内部：即便调用方把 minUnit 设成 1，
+// 这类单元也不会命中。
+const isTrivialUnit = (unit) => /^(.)\1*$/u.test(unit) && /^[\d\p{P}\p{S}\s]$/u.test(unit[0])
+
 export function findRepetition(text, { minUnit = 1, minRepeats = 4, periodMax = 120 } = {}) {
   const run = (source) => {
     const n = source.length
@@ -77,6 +86,7 @@ export function findRepetition(text, { minUnit = 1, minRepeats = 4, periodMax = 
     const limit = Math.min(maxPeriod, Math.floor(n / repeats))
     for (let period = minLen; period <= limit; period += 1) {
       const block = source.slice(n - period)
+      if (isTrivialUnit(block)) continue
       const start = n - period * repeats
       let ok = true
       for (let k = 0; k < repeats; k += 1) {

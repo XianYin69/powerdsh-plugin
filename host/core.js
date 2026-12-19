@@ -16,14 +16,6 @@ export const PDSH_DIR = '.pdsh'
 export const MEMORY_BRANCH = 'PowerDSH'
 export const DEFAULT_CONFIG = {
   enabled: true,
-  // A+C 工作台：默认关闭，用户从设置页开启后才接管界面。
-  workbenchEnabled: false,
-  workbenchPalette: 'paper',
-  workbenchMode: 'light',
-  workbenchScale: 1,
-  workbenchHeatmap: false,
-  workbenchFlow: true,
-  workbenchFolded: false,
   /** 备份落点：相对项目根或绝对路径；默认 .pdsh/backups（不进 git）。 */
   backupDir: '.pdsh/backups',
   /** 上次在设置页勾选的插件（profile:name），下次打开面板沿用。 */
@@ -242,8 +234,10 @@ export const DEFAULT_CONFIG = {
   execFailStreakMax: 5,
   // ---- 重复输出 / 重复思考熔断（一次生成内部的复读，在流式阶段就掐断）----
   // 输出判据：单元最短长度、最少连续重复次数、周期上限（字符）。
+  // 单元最短 2：单字符数字/标点在正常文本里密集出现（如构建号 `00-0000000000`），
+  // 不能当复读证据；findRepetition 内部还会排除纯单字符平凡单元。
   repeatGuard: true,
-  repeatOutputMinUnit: 1,
+  repeatOutputMinUnit: 2,
   repeatOutputMinRepeats: 4,
   repeatOutputPeriodMax: 120,
   // 思考判据：阈值更宽，避免把合理的反复引用误判成复读。

@@ -41,11 +41,28 @@ test('带空格/换行的复读也能命中', () => {
   assert.ok(split, '空格把单元拆开也要能命中')
 })
 
+test('构建号里的连续数字/标点不算复读（单字符平凡单元不误杀）', () => {
+  // 实测误杀：完整构建号 `..._00-0000000000` 的尾段「0」连续 6 次被熔断。
+  assert.equal(findRepetition('build/IV0000-GAMR00115_00-0000000000', { minUnit: 1, minRepeats: 4 }), null)
+  assert.equal(findRepetition('...----....0000000000', { minUnit: 1, minRepeats: 4 }), null)
+  // 有结构的短单元仍可命中，别把真复读一起放过。
+  const hit = findRepetition('2/2/2/2/2/2/', { minUnit: 1, minRepeats: 4 })
+  assert.ok(hit)
+  assert.equal(hit.unit, '2/')
+})
+
 test('重复次数会往前多算几轮', () => {
   const hit = findRepetition('abc'.repeat(6), { minUnit: 3, minRepeats: 4 })
   assert.ok(hit)
   assert.equal(hit.repeats, 6)
   assert.equal(hit.period, 3)
+})
+
+test('真实 guard 链路：构建号尾段不触发输出熔断（即便 minUnit 显式设为 1）', () => {
+  const guard = createRepeatGuard({ repeatOutputMinUnit: 1, repeatOutputMinRepeats: 4 })
+  guard.start('s1')
+  const hit = guard.observe('s1', text('build/IV0000-GAMR00115_00-0000000000'))
+  assert.equal(hit, null, '构建号里的连续 0 不该熔断')
 })
 
 test('输出通道到阈值就命中，思考通道阈值更宽', () => {
@@ -75,7 +92,7 @@ test('关闭开关后一律不命中', () => {
 test('命中后同一会话不再重复报，take 取走一次后复位', () => {
   const guard = createRepeatGuard({ repeatOutputMinRepeats: 4 })
   guard.start('s1')
-  guard.observe('s1', text('。'.repeat(4)))
+  guard.observe('s1', text('结论。'.repeat(4)))
   assert.equal(guard.observe('s1', text('。')), null, '一次尝试只报一次')
   const taken = guard.take('s1')
   assert.equal(taken.kind, 'output')
@@ -85,7 +102,7 @@ test('命中后同一会话不再重复报，take 取走一次后复位', () => 
 test('end 帧清缓冲但保留命中证据（turn/end 之后才取）', () => {
   const guard = createRepeatGuard({ repeatOutputMinRepeats: 4 })
   guard.start('s1')
-  guard.observe('s1', text('。'.repeat(4)))
+  guard.observe('s1', text('结论。'.repeat(4)))
   guard.end('s1')
   const taken = guard.take('s1')
   assert.ok(taken, 'end 帧之后证据还在')
@@ -95,9 +112,9 @@ test('end 帧清缓冲但保留命中证据（turn/end 之后才取）', () => {
 test('新的 start 帧清掉上一轮的缓冲，避免跨尝试拼出假复读', () => {
   const guard = createRepeatGuard({ repeatOutputMinRepeats: 4 })
   guard.start('s1')
-  guard.observe('s1', text('。'.repeat(2)))
+  guard.observe('s1', text('结论。'.repeat(2)))
   guard.start('s1')
-  assert.equal(guard.observe('s1', text('。'.repeat(2))), null, '两轮各两次不算复读')
+  assert.equal(guard.observe('s1', text('结论。'.repeat(2))), null, '两轮各两次不算复读')
 })
 
 test('没人取走的命中证据会被下一次 start 清掉（否则检测永久失效）', () => {
@@ -105,24 +122,24 @@ test('没人取走的命中证据会被下一次 start 清掉（否则检测永�
   // tripped 会永远挂着，observe 见到它就直接返回 null——这个会话再也不熔断。
   const guard = createRepeatGuard({ repeatOutputMinRepeats: 4 })
   guard.start('s1')
-  guard.observe('s1', text('。'.repeat(4)))
+  guard.observe('s1', text('结论。'.repeat(4)))
   assert.ok(guard.snapshot('s1').tripped, '证据挂上了')
   guard.start('s1')
   assert.equal(guard.snapshot('s1').tripped, null, '新的尝试开始 → 旧的证据作废')
-  guard.observe('s1', text('。'.repeat(4)))
+  guard.observe('s1', text('结论。'.repeat(4)))
   assert.ok(guard.snapshot('s1').tripped, '检测重新生效')
 })
 
 test('会话之间互不干扰：各自独立计数，也不吃别的会话的命中状态', () => {
   const guard = createRepeatGuard({ repeatOutputMinRepeats: 4 })
   guard.start('a')
-  guard.observe('a', text('。'.repeat(2)))
+  guard.observe('a', text('结论。'.repeat(2)))
   // a 累积了两段，还没到 4；b 是新会话，自己的缓冲是空的，不能算上 a 的。
   guard.start('b')
   assert.equal(guard.snapshot('b').textChars, 0)
-  const hit = guard.observe('b', text('。'.repeat(4)))
+  const hit = guard.observe('b', text('结论。'.repeat(4)))
   assert.ok(hit, 'b 自己的 4 个字符就能命中（状态是独立的，不是继承 a 的）')
-  assert.equal(guard.snapshot('a').textChars, 2, 'a 的缓冲没被 b 影响')
+  assert.equal(guard.snapshot('a').textChars, 6, 'a 的缓冲没被 b 影响')
 })
 
 test('思考长度上限可以单独开（默认关）', () => {
@@ -157,7 +174,7 @@ test('诊断一行说明当前状态', () => {
   guard.start('s1')
   const line = repeatGuardLine({ snapshot: guard.snapshot('s1') })
   assert.match(line, /重复熔断：开/)
-  guard.observe('s1', text('。'.repeat(4)))
+  guard.observe('s1', text('结论。'.repeat(4)))
   const hit = repeatGuardLine({ snapshot: guard.snapshot('s1') })
   assert.match(hit, /命中 output/)
 })

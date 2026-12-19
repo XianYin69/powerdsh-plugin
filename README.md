@@ -213,13 +213,6 @@ note: 重启后复查
 | `peakCostMode` | `false` | 可选：按 DeepSeek 峰谷档位细分省流（北京时间工作日 09:00–12:00 / 14:00–18:00 高峰 ×2）；默认关，省 token 是常态 |
 | `peakWeekendValley` | `true` | 只在 `peakCostMode` 打开时有意义：周末全天按谷价 |
 | `autoAuthorize` | `true` | 进入工作区就自动接管为项目（无 git 也会 init）；关掉则退回手动授权 |
-| `workbenchEnabled` | `false` | A+C 工作台：开启后在原生界面之上叠加透明浮层（悬浮侧栏、左上会话、右上工具条）并全局换肤、可真实收起侧栏；关闭恢复 DSH 原生界面 |
-| `workbenchPalette` | `paper` | 工作台配色：`paper` / `graphite` / `moss` / `ink` |
-| `workbenchMode` | `light` | 工作台明暗：`light` / `dark` |
-| `workbenchScale` | `1` | 工作台尺寸：`0.85` / `1` / `1.15` |
-| `workbenchHeatmap` | `false` | 新会话界面显示每日活跃热力图（近 12 周，数据来自 journal 真实轮次） |
-| `workbenchFlow` | `true` | 输入卡片任务态流光 |
-| `workbenchFolded` | `false` | 右上工具条默认折叠 |
 | `journalTurns` | `true` | 每轮结束把对话正文追加到任务流水（关掉就只留 `pdsh_journal_note` 的手写记录） |
 | `journalTurnMaxChars` | `4000` | 单轮记录上限，超出截断并标注原文长度 |
 | `distillWithLlm` | `false` | `pdsh_task_done` 没给节点时，用 `ctx.llm` 读流水自动蒸馏（**一次任务一次模型调用**，默认关） |
@@ -243,7 +236,7 @@ note: 重启后复查
 | `execMemoryMaxMb` | `4096` | 隔离 scope 的内存硬限（MB）；`0` = 不设。超限由内核在该 scope 内动手（SIGKILL），不拖垮整台机器 |
 | `execMemorySwapMaxMb` | `0` | 隔离 scope 的 swap 硬限（MB）；`0` = 不许用 swap（配合 MemoryMax 才能让超限立刻 OOM 在子进程身上） |
 | `repeatGuard` | `true` | **重复输出 / 重复思考熔断**：模型在一次生成内部复读同一段文字时，在流式阶段就掐断这一轮（`agent.cancel` 带 hook 原因），并排一条「不复述、直接给结论」的恢复轮次；这一轮不蒸馏、不叠普通续推 |
-| `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` | `4` / `1` / `120` | 输出复读判据：同一单元至少连续重复几次、单元最短多少字符、周期上限多少字符（超出就不是复读，是正常长文） |
+| `repeatOutputMinRepeats` / `repeatOutputMinUnit` / `repeatOutputPeriodMax` | `4` / `2` / `120` | 输出复读判据：同一单元至少连续重复几次、单元最短多少字符、周期上限多少字符（超出就不是复读，是正常长文）；纯单字符数字/标点（如构建号 `00-0000000000`）永远不会当复读单元 |
 | `repeatThinkingMinRepeats` / `repeatThinkingMinUnit` / `repeatThinkingPeriodMax` | `5` / `6` / `240` | 思考复读判据（阈值比输出宽：思维链里反复引用同一结论是合理的，不能误杀） |
 | `repeatWindowChars` | `4096` | 两个通道各自留多长的尾部做判据（字符）；只留尾部是为了不误伤正文中间的合理重复 |
 | `repeatThinkingMaxChars` | `0`（关） | 单次尝试的思考字符上限，超限直接熔断；默认关（长而有意义的推理不该被长度误杀） |
@@ -403,17 +396,6 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 - **面板**：设置页挂在 DSH 的 `settings.section`，看板挂在 `sidebar.right.pane.tab`；设置页 9 个可折叠分组。
 - **模型参数**：经 `agent/request` 瀑布真正下发到请求 config，不是在提示里假装。
 - **更新开关**：`pdsh_update_guard` 改的是桌面壳的 `resources/app-update.yml`（见上节）。
-
-## A+C 工作台（会话级换肤，默认关闭）
-
-一个**会话级换肤**功能，**不渲染任何界面、不叠加在原生界面上**。早期版本曾用 `shell.overlay` 浮层铺一套控件盖在 DSH 界面上，两套 UI 互相遮挡，已整体删除。现在工作台只负责配色。
-
-- **会话级生效**：换肤组件挂在**会话作用域**的 `conversation.composer.dock` 上——每个对话单独挂载，挂载时覆盖主题、切换或关闭对话时自动 dispose，主题**只对本次对话生效**，不会泄漏到其他对话。
-- **换肤走 DSH 官方 theme service**：通过 `ctx.theme.overrideTokens('powerdsh', { token: { light, dark } })` 覆盖 `--dsw-alias-*` / `--dsw-specific-*`，由 layout 的 ThemePresenter 内联应用到 `body.style`；dispose 即恢复原生主题。明暗切换调用官方 `ctx.theme.setTheme`。
-- **配置键读取**：组件从 `/pdsh/api?action=state` 的 `status.config` 读 `workbenchEnabled` / `workbenchPalette`（顶层 `config` 是搜索配置投影，不含工作台键，此前误读导致开关不生效）。
-- **默认关闭，设置页「主题」分组控制**：`workbenchEnabled`（默认 `false`）与 `workbenchPalette/workbenchMode/workbenchScale/workbenchHeatmap/workbenchFlow/workbenchFolded`。设置 → PowerDSH → 「主题（A+C 工作台）」分组提供开关、4 套配色（暖纸/石墨/苔绿/夜墨）、明暗、尺寸控制；关闭时组件返回 `null`，DSH 原生界面完全不变。
-- **数据面**：host 保留 `/pdsh/api?action=workbench.data`（journal 轮次统计的 84 天热力图与会话列表，非写死），供后续独立界面复用；当前无浮层 UI 消费它。
-- **边界**：`host/surface.js` / `host/core.js` 改动需宿主 HMR 重载或重启；`client.js` 走 client HMR。
 
 ## 屏蔽 DSH 桌面更新
 

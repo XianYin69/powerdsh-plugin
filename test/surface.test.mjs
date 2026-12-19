@@ -13,6 +13,7 @@ import { Readable } from 'node:stream'
 import { auxRoute, createHandler, createTools, guardDecision, makeDistill, resolveInProject, safeRelativePath, wire } from '../host/surface.js'
 import { authorizeProject } from '../host/project.js'
 import { MEMORY_BRANCH, readContinueQueue, writeContinueQueue } from '../host/core.js'
+import { createIssue } from '../host/issue.js'
 import { cleanupAll, isolateHome, makeRepo, readJsonFile } from './helpers.mjs'
 
 let home
@@ -371,6 +372,36 @@ describe('continue.mode / continue.consent (the "是否续推？" button)', () =
     assert.equal(decline.status, 200)
     assert.equal(decline.json.decision, 'decline')
     assert.equal(decline.json.queued, false)
+  })
+})
+
+describe('issue.answer → 决策卡答复送回会话', () => {
+  test('点选答案后排一条免确认续推，把答复送回模型', async () => {
+    const { root } = await makeRepo({ name: 'issue-answer-loop' })
+    await authorizeProject(root)
+    const made = await createIssue(root, { title: '选方案', question: 'A 还是 B？', options: ['A', 'B'] })
+    assert.equal(made.ok, true)
+    const id = made.issue.id
+
+    const answered = await call('issue.answer', {
+      method: 'POST',
+      session: 'ses-issue-loop',
+      body: { root, id, answer: 'A', option: 'A' },
+    })
+    assert.equal(answered.status, 200)
+    assert.equal(answered.json.issue.status, 'answered')
+
+    const state = await call('state', { session: 'ses-issue-loop', query: { root } })
+    const pending = state.json.continue
+    assert.ok(pending, '答复进入续推队列（state 投影）')
+    assert.equal(pending.kind, 'issue-answer')
+    assert.equal(pending.needConsent, false, '点卡即回答，不再要一次点头')
+    assert.match(pending.text, /选方案/)
+    assert.match(pending.text, /A/)
+    assert.match(pending.text, /不要反问要不要蒸馏/)
+
+    // 新鲜度：state 只投影最近 30 分钟内的 open issue，不弹历史遗留卡。
+    assert.ok(Array.isArray(state.json.issues))
   })
 })
 
@@ -844,44 +875,3 @@ describe('continue queue survives a restart (关页面 / 重启宿主接回)', (
     assert.equal(state.json.continue, null, '任务已经没了，指令不能对着空气投递')
   })
 })
-
-describe('workbench.data (A+C 工作台数据面)', () => {
-  test('无有效项目根时返回空集而不是报错', async () => {
-    const res = await call('workbench.data', { query: { root: path.join(os.tmpdir(), 'pdsh-wb-no-such-project-' + Date.now()) }, handler: createHandler(ctx, {}) })
-    assert.ok(res.json, 'returns a JSON payload')
-    assert.deepEqual(res.json.sessions, [], 'no sessions for a missing project')
-    assert.equal(res.json.heatmap.length, 84, 'heatmap grid stays fixed at 84 days')
-    assert.ok(res.json.heatmap.every((d) => d.count === 0), 'all days are zero without journal data')
-    assert.equal(res.json.total, 0)
-  })
-
-  test('从 journal 真实轮次聚合出 84 天热力图与会话列表', async () => {
-    const { root } = await makeRepo({ name: 'wb-data' })
-    await authorizeProject(root)
-    const journalDir = path.join(root, '.pdsh', 'journal')
-    await fs.mkdir(journalDir, { recursive: true })
-    const day = new Date().toISOString().slice(0, 10)
-    await fs.writeFile(path.join(journalDir, day + '-ad-hoc.md'), [
-      '# Journal ad-hoc',
-      '',
-      '### 第 1 轮 · ' + day + 'T10:00:00.000Z · completed',
-      '',
-      '**用户**：你好',
-      '',
-      '### 第 2 轮 · ' + day + 'T11:00:00.000Z · completed',
-      '',
-      '**用户**：再试一次',
-      '',
-    ].join('\n'))
-    const res = await call('workbench.data', { query: { root }, handler: createHandler(ctx, {}) })
-    assert.equal(res.json.ok, true)
-    assert.equal(res.json.heatmap.length, 84, '近 12 周 = 84 天')
-    const today = res.json.heatmap[res.json.heatmap.length - 1]
-    assert.equal(today.date, day)
-    assert.equal(today.count, 2, '今天两轮聚合成 2')
-    assert.equal(res.json.total, 2)
-    assert.ok(res.json.sessions.length >= 1)
-    assert.equal(res.json.sessions[0].count, 2)
-  })
-})
-

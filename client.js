@@ -578,132 +578,6 @@ function pdshFenceModel(code) {
   return model
 }
 
-/* A+C 工作台：纯函数部分（模块作用域，node harness 可直接断言）。
-   heatmap 项是 { date:'YYYY-MM-DD', count:N }，由 host 的 workbench.data 提供。 */
-
-/** 每日会话数 → 热力图等级 0..4；阈值与样例一致，非负数、整数输入。 */
-function pdshHeatLevel(count) {
-  var n = Number(count)
-  if (!Number.isFinite(n) || n <= 0) return 0
-  n = Math.floor(n)
-  if (n >= 4) return 4
-  return n
-}
-
-/**
- * 从 84 天热力图聚合统计：活跃天数、会话总数、末尾连续天数。
- * 全部由传入数据算出，不返回写死的展示数字。
- */
-function pdshHeatStats(heatmap) {
-  var days = Array.isArray(heatmap) ? heatmap : []
-  var activeDays = 0
-  var total = 0
-  for (var i = 0; i < days.length; i++) {
-    var c = Number(days[i] && days[i].count)
-    var n = Number.isFinite(c) && c > 0 ? Math.floor(c) : 0
-    if (n > 0) activeDays++
-    total += n
-  }
-  var streak = 0
-  for (var j = days.length - 1; j >= 0; j--) {
-    var v = Number(days[j] && days[j].count)
-    if (Number.isFinite(v) && v > 0) streak++
-    else break
-  }
-  return { activeDays: activeDays, total: total, streak: streak, weeks: Math.ceil(days.length / 7) }
-}
-
-/**
- * 月份标签分组：按每个格子日期的月份聚合连续列数，供网格列宽对齐。
- * 每项是 { month:'M月', span:列数 }；空输入返回空数组。
- */
-function pdshHeatMonths(heatmap) {
-  var days = Array.isArray(heatmap) ? heatmap : []
-  var groups = []
-  for (var w = 0; w < days.length; w += 7) {
-    var date = String((days[w] && days[w].date) || days[w + 6] && days[w + 6].date || '')
-    var m = /^\d{4}-(\d{2})-\d{2}$/.exec(date)
-    var label = m ? (Number(m[1]) + '月') : ''
-    var last = groups[groups.length - 1]
-    if (last && last.month === label) last.span++
-    else groups.push({ month: label, span: 1 })
-  }
-  return groups
-}
-
-/** 工作台配色 token 表：4 套低饱和方案 × 明暗，取自样例的设计定稿。 */
-var PDSH_WORKBENCH_PALETTES = {
-  paper: {
-    light: { bg:'#faf8f3', panel:'#f4f1e9', input:'#fffdf9', selector:'#ebe6da', primary:'#2f2c26', secondary:'#6b6659', tertiary:'#6f6859', caption:'#766f62', border:'rgba(60,50,35,.14)', business:'#b06a4a', bubble:'#f0e7dc' },
-    dark:  { bg:'#1a1815', panel:'#201d19', input:'#26221d', selector:'#2f2a24', primary:'#ece7dc', secondary:'#b3ab9c', tertiary:'#9a9284', caption:'#8f8778', border:'rgba(255,240,215,.14)', business:'#c98863', bubble:'#2b241d' },
-  },
-  graphite: {
-    light: { bg:'#f7f8f9', panel:'#eff1f3', input:'#ffffff', selector:'#e6e9ed', primary:'#1b1e22', secondary:'#5d636b', tertiary:'#5f666e', caption:'#676e76', border:'rgba(20,30,45,.14)', business:'#4a6b8a', bubble:'#e7edf3' },
-    dark:  { bg:'#14161a', panel:'#191c21', input:'#1f2329', selector:'#282d35', primary:'#e6e9ee', secondary:'#a7aeb8', tertiary:'#9aa1ab', caption:'#8b929c', border:'rgba(200,220,255,.14)', business:'#7d9bbd', bubble:'#1e2530' },
-  },
-  moss: {
-    light: { bg:'#f7f8f3', panel:'#eef0e7', input:'#fdfefb', selector:'#e3e7da', primary:'#20241d', secondary:'#5b6155', tertiary:'#5d6457', caption:'#666d5f', border:'rgba(30,40,25,.14)', business:'#5c7a52', bubble:'#e6ede1' },
-    dark:  { bg:'#141713', panel:'#191d17', input:'#1f241d', selector:'#282e25', primary:'#e6eadf', secondary:'#a8b0a1', tertiary:'#99a292', caption:'#8a9383', border:'rgba(210,240,200,.14)', business:'#8ba67d', bubble:'#1e261c' },
-  },
-  ink: {
-    light: { bg:'#f6f6f7', panel:'#ededf0', input:'#ffffff', selector:'#e4e4e8', primary:'#18181b', secondary:'#5b5b63', tertiary:'#5e5e67', caption:'#686871', border:'rgba(25,25,35,.14)', business:'#6b5b8a', bubble:'#ebe8f1' },
-    dark:  { bg:'#101012', panel:'#161618', input:'#1c1c20', selector:'#25252a', primary:'#e8e8ec', secondary:'#a9a9b2', tertiary:'#9a9aa4', caption:'#8b8b95', border:'rgba(220,220,255,.14)', business:'#9a8bb8', bubble:'#1e1c26' },
-  },
-}
-
-/** 把配色方案投影成一组 CSS 变量；未知方案回落到 paper。 */
-function pdshWorkbenchVars(palette, mode) {
-  var schemes = PDSH_WORKBENCH_PALETTES[palette] || PDSH_WORKBENCH_PALETTES.paper
-  var p = schemes[mode === 'dark' ? 'dark' : 'light']
-  return {
-    '--pdsh-wb-bg': p.bg,
-    '--pdsh-wb-panel': p.panel,
-    '--pdsh-wb-input': p.input,
-    '--pdsh-wb-selector': p.selector,
-    '--pdsh-wb-primary': p.primary,
-    '--pdsh-wb-secondary': p.secondary,
-    '--pdsh-wb-tertiary': p.tertiary,
-    '--pdsh-wb-caption': p.caption,
-    '--pdsh-wb-border': p.border,
-    '--pdsh-wb-business': p.business,
-    '--pdsh-wb-bubble': p.bubble,
-  }
-}
-
-/**
- * 把配色方案映射成 DSH 官方 theme service 的 overrideTokens 表：
- * { '--dsw-alias-bg-base': { light, dark }, ... }。
- * DSH 主题由 layout 的 ThemePresenter 用 body.style.setProperty 内联应用，
- * 手写 <style> 里的 !important 赢不过内联样式，所以必须走这个官方 API。
- * 每个 token 同时给出 light/dark，DSH 切明暗时会自动取对应值。
- */
-function pdshWorkbenchThemeTokens(palette) {
-  var schemes = PDSH_WORKBENCH_PALETTES[palette] || PDSH_WORKBENCH_PALETTES.paper
-  var L = schemes.light
-  var D = schemes.dark
-  function pair(light, dark) { return { light: light, dark: dark } }
-  return {
-    '--dsw-alias-bg-base': pair(L.bg, D.bg),
-    '--dsw-alias-bg-layer-1': pair(L.panel, D.panel),
-    '--dsw-alias-bg-layer-2': pair(L.panel, D.panel),
-    '--dsw-alias-bg-layer-3': pair(L.input, D.input),
-    '--dsw-specific-sidebar-fill': pair(L.panel, D.panel),
-    '--dsw-specific-input-major': pair(L.input, D.input),
-    '--dsw-specific-selector': pair(L.selector, D.selector),
-    '--dsw-alias-label-primary': pair(L.primary, D.primary),
-    '--dsw-alias-label-secondary': pair(L.secondary, D.secondary),
-    '--dsw-alias-label-tertiary': pair(L.tertiary, D.tertiary),
-    '--dsw-alias-label-caption': pair(L.caption, D.caption),
-    '--dsw-alias-border-l1': pair(L.border, D.border),
-    '--dsw-alias-border-l2': pair(L.border, D.border),
-    '--dsw-alias-border-l3': pair(L.border, D.border),
-    '--dsw-alias-state-business-primary': pair(L.business, D.business),
-    '--dsw-alias-link': pair(L.business, D.business),
-    '--dsw-specific-bubble': pair(L.bubble, D.bubble),
-    '--dsw-alias-button-info-fill': pair(L.business, D.business),
-  }
-}
-
 /**
  * Flatten the strings inside a tool-result block for payload sniffing.
  * Kept at module scope so the vm sandbox can unit-test it directly.
@@ -752,6 +626,21 @@ function pdshPayloadOf(props) {
     if (fromResult) return fromResult
   }
   return pdshParseJsonStrings(pdshCollectStrings(block, [], 0))
+}
+
+// 用户在输入框上方的决策卡点「稍后」后，按 session 记住忽略过的 issue id。
+// 历史遗留的 open issue 不该每次开面板都弹出来挡视线。
+function pdshDismissedIssues(sessionId) {
+  try {
+    return JSON.parse(localStorage.getItem('pdsh-dismissed-issues-' + sessionId) || '[]')
+  } catch (error) { return [] }
+}
+function pdshDismissIssues(sessionId, ids) {
+  try {
+    var list = pdshDismissedIssues(sessionId)
+    ids.forEach(function (id) { if (list.indexOf(id) < 0) list.push(id) })
+    localStorage.setItem('pdsh-dismissed-issues-' + sessionId, JSON.stringify(list))
+  } catch (error) { /* localStorage 不可用时忽略 */ }
 }
 
 window.__ModuleLoader__.load({
@@ -869,7 +758,6 @@ window.__ModuleLoader__.load({
       'settings.noProjectYet': '还没有自动接管到项目',
       'settings.autoAuthorize': '自动接管工作区',
       'settings.autoAuthorizeHint': '默认开启：进入工作区就接管，不必手动授权；关掉后退回只读状态（不建 .pdsh/）。',
-      'settings.groupTheme': '主题（A+C 工作台）',
       'settings.autoCommit': '每轮结束自动提交到 PowerDSH',
       'settings.inject': '注入记忆目录到系统上下文',
       'settings.subagents': '子智能体也注入记忆',
@@ -1092,38 +980,6 @@ window.__ModuleLoader__.load({
       'dock.injectStable': '前缀稳定',
       'dock.injectDriftTitle': '记忆段字节与上一轮不同：上游缓存会从这里断开',
       'dock.injectStableTitle': '记忆段与上一轮逐字节相同：稳定前缀能命中缓存',
-      'workbench.enable': 'A+C 工作台',
-      'workbench.enableHint': '默认关闭：开启后在原生界面之上叠加一层透明浮层（悬浮侧栏、左上会话指示、右上工具条），并用全局 token 给整个 DSH 换肤、可真实收起侧栏。随时可关，恢复 DSH 原生界面。',
-      'workbench.current': '当前会话',
-      'workbench.sidebar': '侧栏',
-      'workbench.newSession': '新会话',
-      'workbench.workspace': '工作区',
-      'workbench.sessions': '会话',
-      'workbench.settings': '设置',
-      'workbench.today': '今天想做点什么？',
-      'workbench.preview': '预览',
-      'workbench.heatmap': '每日活跃',
-      'workbench.heatmapWeeks': '近 12 周',
-      'workbench.activeDays': '天活跃',
-      'workbench.totalSessions': '条会话',
-      'workbench.streak': '天连续',
-      'workbench.less': '少',
-      'workbench.more': '多',
-      'workbench.noSession': '无会话',
-      'workbench.enterHint': '给 DSH 发消息…',
-      'workbench.palette': '界面配色',
-      'workbench.mode': '明暗',
-      'workbench.scale': '尺寸',
-      'workbench.light': '浅',
-      'workbench.dark': '深',
-      'workbench.standard': '标准',
-      'workbench.flow': '任务流光',
-      'workbench.files': '文件',
-      'workbench.terminal': '终端',
-      'workbench.browser': '浏览器',
-      'workbench.attach': '附件',
-      'workbench.model': '模型',
-      'workbench.noProject': '未绑定项目，工作台显示空数据',
     }
     var en = {
       'tab.title': 'PowerDSH',
@@ -1229,7 +1085,6 @@ window.__ModuleLoader__.load({
       'settings.noProjectYet': 'No project adopted yet',
       'settings.autoAuthorize': 'Auto-adopt the workspace',
       'settings.autoAuthorizeHint': 'On by default: opening a workspace adopts it, no manual authorising. Off falls back to read-only (no .pdsh/ is created).',
-      'settings.groupTheme': 'Theme (A+C Workbench)',
       'settings.autoCommit': 'Commit to PowerDSH at the end of each turn',
       'settings.inject': 'Inject the memory directory into the system context',
       'settings.subagents': 'Inject memory into subagents too',
@@ -1452,38 +1307,6 @@ window.__ModuleLoader__.load({
       'dock.injectStable': 'prefix stable',
       'dock.injectDriftTitle': 'the memory section differs from the last assembly: the provider cache breaks here',
       'dock.injectStableTitle': 'the memory section is byte-identical to the last assembly, so the stable prefix can hit the cache',
-      'workbench.enable': 'A+C Workbench',
-      'workbench.enableHint': 'Off by default: when on, a transparent overlay sits above the native UI (floating sidebar, top-left session indicator, top-right tool rail) and re-themes the whole DSH via global tokens, with a real sidebar collapse. Turn off any time to restore the native DSH UI.',
-      'workbench.current': 'Current session',
-      'workbench.sidebar': 'Sidebar',
-      'workbench.newSession': 'New session',
-      'workbench.workspace': 'Workspace',
-      'workbench.sessions': 'Sessions',
-      'workbench.settings': 'Settings',
-      'workbench.today': 'What shall we do today?',
-      'workbench.preview': 'Preview',
-      'workbench.heatmap': 'Daily activity',
-      'workbench.heatmapWeeks': 'Last 12 weeks',
-      'workbench.activeDays': 'active days',
-      'workbench.totalSessions': 'sessions',
-      'workbench.streak': 'day streak',
-      'workbench.less': 'Less',
-      'workbench.more': 'More',
-      'workbench.noSession': 'No sessions',
-      'workbench.enterHint': 'Message DSH…',
-      'workbench.palette': 'Palette',
-      'workbench.mode': 'Theme',
-      'workbench.scale': 'Size',
-      'workbench.light': 'Light',
-      'workbench.dark': 'Dark',
-      'workbench.standard': 'Normal',
-      'workbench.flow': 'Task glow',
-      'workbench.files': 'Files',
-      'workbench.terminal': 'Terminal',
-      'workbench.browser': 'Browser',
-      'workbench.attach': 'Attach',
-      'workbench.model': 'Model',
-      'workbench.noProject': 'No project bound — the workbench shows empty data',
     }
 
     /**
@@ -3318,53 +3141,103 @@ window.__ModuleLoader__.load({
           return card('PowerDSH · ' + label, phase === 'result' ? '#3fa45b' : C.accent, rows)
         }
 
-        // pdsh_issue 的可回答卡：把 ask 落盘的问题渲染成选项按钮 + 自由输入，
-        // 点选后经 /pdsh/api issue.answer 回写（与 ask_user_question 的决策卡分开）。
+        // pdsh_issue 在消息流里只留一条只读摘要（对话可追溯）；可点选的回答卡
+        // 只在输入框上方的 IssueOverlayCard 里渲染，避免两处重复、也不挡消息。
         function IssueCard(props) {
           var data = pdshPayloadOf(props)
           var issue = data && data.issue
-          var answeredState = React.useState(false)
-          var textState = React.useState('')
-          var busyState = React.useState(false)
-          var errState = React.useState('')
           if (!issue) return null
-          var submit = function (answer, option) {
-            if (!answer || busyState[0]) return
-            busyState[1](true); errState[1]('')
-            apiPost('issue.answer', { id: issue.id, answer: answer, option: option || null, root: issue.root || undefined })
-              .then(function (r) {
-                if (r && r.ok) { answeredState[1](true) } else { errState[1]((r && r.reason) || '回答失败') }
-              })
-              .catch(function (e) { errState[1](String(e && e.message || e)) })
-              .then(function () { busyState[1](false) })
-          }
-          var done = answeredState[0] || issue.status === 'answered' || issue.status === 'closed'
-          var rows = [
-            kv('问题', issue.title || issue.question),
-          ]
-          if (issue.context) rows.push(kv('背景', issue.context))
-          if (done) rows.push(kv('回答', issue.answer || '已提交'))
-          if (errState[0]) rows.push(kv('错误', errState[0]))
-          var options = (issue.options || []).map(function (opt) {
-            return button(opt, function () { submit(opt, opt) }, { disabled: done || busyState[0], primary: true })
-          })
-          if (!done) {
-            options.push(
-              h('input', {
-                type: 'text', placeholder: '或直接输入答案', value: textState[0],
-                onChange: function (e) { textState[1](e.target.value) },
-                style: { height: 26, minWidth: 140, border: '1px solid ' + C.line, borderRadius: 6, padding: '0 8px', background: C.layer, color: C.text }
-              })
-            )
-            options.push(button('提交', function () { submit(textState[0], null) }, { disabled: !textState[0] || busyState[0] }))
-          }
-          return h('div', { style: { border: '1px solid ' + C.accent + '', borderRadius: 9, padding: '9px 11px', margin: '4px 0', background: C.layer, color: C.text, fontSize: 12 } },
-            h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '需要你拍板 · ' + issue.id),
-            rows.map(function (row, i) { return h('div', { key: i }, row) }),
-            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 7 } }, options),
+          var done = issue.status === 'answered' || issue.status === 'closed'
+          return h('div', { style: { border: '1px solid ' + C.line, borderRadius: 8, padding: '7px 10px', margin: '4px 0', background: C.layer, color: C.sub, fontSize: 12 } },
+            h('div', { style: { fontWeight: 600, marginBottom: 4, color: C.text } },
+              (done ? '已拍板 · ' : '待拍板（请在输入框上方点选）· ') + issue.id),
+            h('div', { style: { lineHeight: 1.5 } }, issue.title || issue.question),
+            done && issue.answer ? h('div', { style: { marginTop: 4, color: C.text } }, '回答：' + issue.answer) : null,
           )
         }
 
+
+        // 输入框上方的待拍板卡：从 state 的 open issues 渲染成可点选按钮，鼠标点一下即回答。
+        // 和消息流里的 IssueCard 分开——这张常驻在输入框上方（conversation.input.overlay），
+        // 只在那～个 session 有 open issue 时出现，回答后随下一轮 state 轮询消失。
+        function IssueOverlayCard(props) {
+          var sessionId = props && props.sessionId
+          var state = React.useState(null)
+          var data = state[0]
+          var setData = state[1]
+          var busyState = React.useState(false)
+          var busy = busyState[0]
+          var setBusy = busyState[1]
+          var errState = React.useState('')
+          var err = errState[0]
+          var setErr = errState[1]
+          var load = React.useCallback(function () {
+            apiGet('state', { session: sessionId })
+              .then(function (payload) { setData((payload && payload.issues) || []) })
+              .catch(function () { setData([]) })
+          }, [sessionId])
+          React.useEffect(function () {
+            load()
+            var timer = setInterval(load, pollInterval(2500, 12000))
+            return function () { clearInterval(timer) }
+          }, [load])
+
+          var dismissed = pdshDismissedIssues(sessionId)
+          var issues = (Array.isArray(data) ? data : []).filter(function (x) {
+            return x && x.id && dismissed.indexOf(x.id) < 0
+          })
+          // 只显示最近一张未回答的卡：一次拍板一件事，不堆一叠。
+          var issue = issues.length ? issues[0] : null
+          if (!issue) return null
+
+          function drop(id) {
+            setData(function (prev) { return (prev || []).filter(function (x) { return x.id !== id }) })
+          }
+          function submit(answer, option) {
+            if (!answer || busy) return
+            setBusy(true); setErr('')
+            apiPost('issue.answer', { id: issue.id, answer: answer, option: option || null, root: issue.root || undefined, session: sessionId })
+              .then(function (r) {
+                if (r && r.ok) { drop(issue.id); load() }
+                else setErr(String((r && r.reason) || '回答失败'))
+              })
+              .catch(function (e) { setErr(String((e && e.message) || e)) })
+              .then(function () { setBusy(false) })
+          }
+          function later() {
+            pdshDismissIssues(sessionId, [issue.id])
+            drop(issue.id)
+          }
+          // 浮层定位：overlay 锚点是 position:absolute;height:0，弹层相对它
+          // bottom:100% 浮在输入框正上方；不透明背景 + 模糊，绝不透出底下文字。
+          var surface = 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #ffffff))'
+          var buttons = (issue.options || []).map(function (opt) {
+            return button(opt, function () { submit(opt, opt) }, { primary: true, disabled: busy, title: '点选即回答' })
+          })
+          buttons.push(button('稍后', later, { disabled: busy }))
+          return h(
+            'div',
+            {
+              'aria-label': '待拍板 · ' + issue.id,
+              style: {
+                position: 'absolute', bottom: 'calc(100% + 8px)', left: 0, right: 0,
+                zIndex: 1200, maxWidth: '100%', boxSizing: 'border-box',
+                borderRadius: 10, padding: '10px 12px',
+                background: surface,
+                backdropFilter: 'blur(14px)', WebkitBackdropFilter: 'blur(14px)',
+                color: C.text, fontSize: 13,
+                boxShadow: 'var(--dsw-elevation-prominent, 0 10px 30px rgba(0,0,0,.3))',
+                border: '1px solid var(--dsw-alias-border-l1, #e4e7ec)',
+              },
+            },
+            h('div', { style: { fontWeight: 700, fontSize: 14, marginBottom: 6, color: C.text } }, '需要你拍板'),
+            h('div', { style: { fontWeight: 600, marginBottom: 5, lineHeight: 1.4 } },
+              issue.title || issue.question),
+            issue.context ? h('div', { style: { color: C.sub, fontSize: 12, lineHeight: 1.5, marginBottom: 5 } }, issue.context) : null,
+            err ? h('div', { style: { color: '#c0392b', fontSize: 12, marginBottom: 5 } }, err) : null,
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 4 } }, buttons),
+          )
+        }
 
         // ---------------------------------- auto-continue delivery (host → here)
         // Host-side appends into a live session are refused, so the directive is
@@ -3886,38 +3759,6 @@ window.__ModuleLoader__.load({
                   foldMark(t('settings.groupProject'), null, true),
                   row(t('settings.autoCommit'), toggle(Boolean(config.autoCommit), function (value) {
                     saveConfig({ autoCommit: value })
-                  })),
-                  foldMark(t('settings.groupTheme'), config.workbenchEnabled === true ? t('workbench.enable') : null, false),
-                  row(t('workbench.enable'), toggle(config.workbenchEnabled === true, function (value) {
-                    window.__PDSH_WB_PREFS__ = {
-                      palette: config.workbenchPalette || 'paper',
-                      mode: config.workbenchMode || 'light',
-                      scale: config.workbenchScale || '1',
-                      heatmap: config.workbenchHeatmap === true,
-                      flow: config.workbenchFlow !== false,
-                      folded: config.workbenchFolded === true,
-                    }
-                    saveConfig({ workbenchEnabled: value })
-                  }), t('workbench.enableHint')),
-                  row(t('workbench.palette'), h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
-                    [['paper', '暖纸'], ['graphite', '石墨'], ['moss', '苔绿'], ['ink', '夜墨']].map(function (pair) {
-                      return button(pair[1], function () { saveConfig({ workbenchPalette: pair[0] }) }, { primary: (config.workbenchPalette || 'paper') === pair[0] })
-                    })
-                  )),
-                  row(t('workbench.mode'), h('div', { style: { display: 'flex', gap: 4 } },
-                    button(t('workbench.light'), function () { saveConfig({ workbenchMode: 'light' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('light') } catch (e) {} }, { primary: (config.workbenchMode || 'light') === 'light' }),
-                    button(t('workbench.dark'), function () { saveConfig({ workbenchMode: 'dark' }); try { if (ctx.theme && typeof ctx.theme.setTheme === 'function') ctx.theme.setTheme('dark') } catch (e) {} }, { primary: config.workbenchMode === 'dark' })
-                  )),
-                  row(t('workbench.scale'), h('div', { style: { display: 'flex', gap: 4 } },
-                    button('紧凑', function () { saveConfig({ workbenchScale: '0.85' }) }, { primary: String(config.workbenchScale || '1') === '0.85' }),
-                    button(t('workbench.standard'), function () { saveConfig({ workbenchScale: '1' }) }, { primary: String(config.workbenchScale || '1') === '1' }),
-                    button('宽松', function () { saveConfig({ workbenchScale: '1.15' }) }, { primary: String(config.workbenchScale || '1') === '1.15' })
-                  )),
-                  row(t('workbench.heatmap'), toggle(config.workbenchHeatmap === true, function (value) {
-                    saveConfig({ workbenchHeatmap: value })
-                  }), t('workbench.heatmapWeeks')),
-                  row(t('workbench.flow'), toggle(config.workbenchFlow !== false, function (value) {
-                    saveConfig({ workbenchFlow: value })
                   })),
                   foldMark(t('settings.groupMemory'), null, true),
                   row(t('settings.inject'), toggle(Boolean(config.injectEnabled), function (value) {
@@ -4749,48 +4590,6 @@ window.__ModuleLoader__.load({
         }
 
 
-        /* A+C 工作台主题：会话级生效。
-           组件挂在会话作用域的 conversation.composer.dock 上——每个对话单独挂载，
-           组件挂载时用 ctx.theme.overrideTokens 覆盖配色，卸载（切会话/关闭）即
-           自动 dispose，主题不会泄漏到其他对话。组件本身不渲染任何 UI（返回 null），
-           主题控制入口在设置页，浮层已全部移除，不再叠加在原生界面上。 */
-        function WorkbenchTheme(props) {
-          var sessionId = props && props.sessionId
-          var cfgState = React.useState({ enabled: false, palette: 'paper', loaded: false })
-          var cfg = cfgState[0]
-          var setCfg = cfgState[1]
-          React.useEffect(function () {
-            var stopped = false
-            function pull() {
-              apiGet('state', sessionId ? { session: sessionId } : {}).then(function (p) {
-                if (stopped) return
-                // 完整项目配置在 status.config（含 workbenchEnabled/palette）；
-                // state 顶层那个 config 字段是搜索配置投影，没有工作台键。
-                var c = (p && p.status && p.status.config) || {}
-                setCfg({
-                  enabled: c.workbenchEnabled === true,
-                  palette: c.workbenchPalette || 'paper',
-                  loaded: true,
-                })
-              }, function () { if (!stopped) setCfg({ enabled: false, palette: 'paper', loaded: true }) })
-            }
-            pull()
-            var timer = setInterval(pull, pollInterval(3000, 15000))
-            return function () { stopped = true; clearInterval(timer) }
-          }, [sessionId])
-
-          // 主题覆盖只属于当前会话：挂载时覆盖，卸载时由 cleanup 撤销。
-          React.useEffect(function () {
-            if (!cfg.enabled || !cfg.loaded) return
-            var theme = null
-            try { theme = ctx.theme || null } catch (e) { theme = null }
-            if (!theme || typeof theme.overrideTokens !== 'function') return
-            var dispose = theme.overrideTokens('powerdsh', pdshWorkbenchThemeTokens(cfg.palette))
-            return function () { if (dispose) dispose() }
-          }, [cfg.enabled, cfg.palette, cfg.loaded, sessionId])
-
-          return null
-        }
 
         // --------------------------------------------------------- registrations
         ctx.inject(['sidebarRightTabs'], function (child) {
@@ -4860,15 +4659,19 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('conversation.composer.dock', function () {
           return ctx.slots.register(
-            { name: 'conversation.composer.dock', id: 'powerdsh-theme', order: 902, locale: NS },
-            WorkbenchTheme,
+            { name: 'conversation.composer.dock', id: 'powerdsh-status', order: 900, locale: NS },
+            DockStatus,
           )
         })
 
-        ctx.slots.inject('conversation.composer.dock', function () {
+        // 待拍板卡常驻输入框上方，取代会话里列 A/B/C 让你敲键盘。
+        ctx.slots.inject('conversation.input.overlay', function () {
           return ctx.slots.register(
-            { name: 'conversation.composer.dock', id: 'powerdsh-status', order: 900, locale: NS },
-            DockStatus,
+            {
+              name: 'conversation.input.overlay', id: 'powerdsh-issue', order: 3, locale: NS,
+              inject: function (sessionId) { return { sessionId: sessionId } },
+            },
+            IssueOverlayCard,
           )
         })
 
@@ -4903,6 +4706,7 @@ window.__ModuleLoader__.load({
               id: 'powerdsh-recall',
               order: 900,
               label: function () { return t('recall.do') },
+              inject: function (sessionId) { return { sessionId: sessionId } },
             },
             AssistantRecallButton,
           )

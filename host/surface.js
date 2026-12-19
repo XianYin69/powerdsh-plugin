@@ -297,10 +297,10 @@ const ORCHESTRATION_POLICY = [
   '- `pdsh_project` 返回的 pressure.ratio > 0.65 时，先委派或先 `pdsh_task_done`，再继续。',
   '- 取记忆先 `pdsh_memory_search` 看摘要，确认要细节才 `pdsh_memory_get`（默认 4000 字符上限）。',
   '- 一轮能做完的小改动不要拆；拆片本身也要花 token。',
-  '- 重大/不可逆/多方案取舍（架构选型、删数据、推远端、花钱路径）默认开对抗会诊：先载入 `decision-council` 技能，把决策写成可判真伪的论断，2-4 个立场各自独立给「建议+论据+何时改主意」并同一轮并行出，列冲突与可证伪性后收敛成唯一推荐（放弃什么/回退办法），高危不可逆节点仍交 `ask_user_question` 拍板。简单二选一或纯知识问答不开会诊，直接自辩。',
+  '- 重大/不可逆/多方案取舍（架构选型、删数据、推远端、花钱路径）默认开对抗会诊：先载入 `decision-council` 技能，把决策写成可判真伪的论断，2-4 个立场各自独立给「建议+论据+何时改主意」并同一轮并行出，列冲突与可证伪性后收敛成唯一推荐（放弃什么/回退办法），高危不可逆节点仍交 `pdsh_issue` 拍板。简单二选一或纯知识问答不开会诊，直接自辩。',
   '- 写入类产物一律用中文：`pdsh_task_done` 的节点（标题/摘要/正文/标签）与 `pdsh_journal_note` 的流水都写中文，跟随用户语言；记忆是给人看的，不要写成英文。',
-  '- 需要用户拍板时用 `ask_user_question`（带选项的卡片），不要用纯文字提问；宿主会把「提问」当作暂停而不是收尾——纯文字提问会让续推暂停等你回答，答完那轮结束才接上。',
-  '- **等待不是收尾**：命令被护栏拒绝、或要等一会儿才有空位时，不要停下来把活交回给用户（别让他自己写代码、自己开终端）。换用不占并发的步骤继续推进（读代码/`pdsh_code_map`/`pdsh_code_slice`/`pdsh_memory_search`/`pdsh_fetch`），或把命令拆小重试；只有确实需要用户决策时才用 `ask_user_question`。',
+  '- 需要用户拍板时用 `pdsh_issue {action:"ask", title, question, options}`（渲染成**输入框上方的可点选卡**，用户鼠标点一下即回答），**绝不在会话里列 A/B/C 让人敲键盘，也不用 `ask_user_question`**；提问后本轮就停下，等用户点卡。回答会由面板回写到 issue，下一轮读回即可。',
+  '- **等待不是收尾**：命令被护栏拒绝、或要等一会儿才有空位时，不要停下来把活交回给用户（别让他自己写代码、自己开终端）。换用不占并发的步骤继续推进（读代码/`pdsh_code_map`/`pdsh_code_slice`/`pdsh_memory_search`/`pdsh_fetch`），或把命令拆小重试；只有确实需要用户决策时才用 `pdsh_issue`。',
 ].join('\n')
 
 /**
@@ -688,10 +688,15 @@ export function createHandler(ctx, hooks) {
             envSet: searchEnvSet,
             keysSource: SEARCH_KEY_NAMES.some((n) => searchSaved[n]) ? 'global' : (Object.values(searchEnvSet).some(Boolean) ? 'env' : 'none'),
           }
+          // Global settings: the settings page reads and writes one file
+          // (~/.dsh/powerdsh/config.json) so a change applies to every project
+          // and session instead of snapping back to each project's own copy.
+          const globalConfig = await loadConfig(GLOBAL_SCOPE).catch(() => null)
           return send(res, 200, {
             ok: true,
             projects,
             status,
+            globalConfig,
             session: sessionId
               ? { id: sessionId, enabled: isSessionActive(sessionId), continueMode: continueModeOf(sessionId) }
               : null,
@@ -765,6 +770,15 @@ export function createHandler(ctx, hooks) {
               source: explicit ? 'explicit' : sessionRoot ? (sessionScope?.source ?? 'agent-cache') : 'registry-default',
               sessionCwd: sessionScope?.sessionCwd ?? null,
             },
+            // 待回答的 pdsh_issue：client 在输入框上方的 overlay 里渲染成可点选卡。
+            // 只给 open 的，回答/关闭后下一轮轮询自然消失；再只取最近 30 分钟内
+            // 创建的——历史遗留的 open issue 不许反复弹出来挡界面。
+            issues: root
+              ? (await openIssues(root).catch(() => [])).filter((item) => {
+                  const created = Date.parse(item?.createdAt ?? '')
+                  return Number.isFinite(created) && Date.now() - created < 30 * 60 * 1000
+                })
+              : [],
             decision: sessionId ? autoDecision.get(sessionId) ?? null : null,
             continue: live
               ? {
@@ -825,6 +839,25 @@ export function createHandler(ctx, hooks) {
           const issueRoot = pick('root')
           if (!issueRoot) return send(res, 400, { ok: false, error: 'root is required' })
           const result = await answerIssue(issueRoot, pick('id'), { answer: body.answer, option: body.option, note: body.note })
+          if (result.ok) {
+            // 回答闭环：把用户的点选答案送回当前会话，模型才知道拍板结果并接着做。
+            // 免确认直接投递——用户点卡本身就是"回答"，不该再点一次"是否续推"。
+            const sessionId = pick('session')
+            const answerText = String(result.issue?.answer ?? body.answer ?? '').trim()
+            const chosen = result.issue?.option ? `（选项：${result.issue.option}）` : ''
+            if (sessionId && answerText) {
+              enqueueContinue(sessionId, {
+                text: `[PowerDSH 拍板答复] 你在决策卡上回答了「${result.issue?.title ?? result.issue?.id ?? ''}」：${answerText}${chosen}。请据此接着把这件事做完，做完给结论；不要反问要不要蒸馏。`,
+                taskId: (await loadState(issueRoot).catch(() => null))?.activeTask?.id ?? '__session__',
+                round: 0,
+                ...stampContinue({}),
+                kind: 'issue-answer',
+                needConsent: false,
+              })
+              autoDebug.queued += 1
+              autoDebug.lastReason = 'issue-answer delivered'
+            }
+          }
           return send(res, result.ok ? 200 : 400, result)
         }
         case 'issue.close': {
@@ -851,7 +884,7 @@ export function createHandler(ctx, hooks) {
             const directive = [
               '[PowerDSH 续推授权] 用户同意继续推进（当前没有开任务）。',
               `项目根：${root}`,
-              '接着做上一轮未完成的事；做完了就一句话说明并停下；要拍板就用 ask_user_question。',
+              '接着做上一轮未完成的事；做完了就一句话说明并停下；要拍板就用 pdsh_issue（输入框上方的可点选卡），不要在会话里列 A/B/C。',
             ].join('\n')
             // Clicking the decision card IS the consent: no second ask.
             enqueueContinue(sessionId, {
@@ -1225,7 +1258,11 @@ export function createHandler(ctx, hooks) {
           return send(res, 200, { ok: true, status, line: describeUpdate(status) })
         }
         case 'config.save': {
-          const root = pick('root')
+          // scope=global writes ~/.dsh/powerdsh/config.json so the settings page
+          // is truly global: one change applies to every project and session
+          // instead of snapping back to each project's own copy on switch.
+          const isGlobal = String(rawPick('scope') ?? '').toLowerCase() === 'global'
+          const root = isGlobal ? GLOBAL_SCOPE : pick('root')
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
           const current = await loadConfig(root)
           // Every knob that exists in DEFAULT_CONFIG is savable — a hand-kept
@@ -1235,7 +1272,7 @@ export function createHandler(ctx, hooks) {
           const accepted = []
           const rejected = []
           for (const [key, value] of Object.entries(body)) {
-            if (key === 'root' || key === 'session') continue
+            if (key === 'root' || key === 'session' || key === 'scope') continue
             if (!Object.prototype.hasOwnProperty.call(DEFAULT_CONFIG, key)) {
               rejected.push(key)
               continue
@@ -1259,58 +1296,16 @@ export function createHandler(ctx, hooks) {
           if (!Number.isFinite(next.injectTokenCap) || next.injectTokenCap < 200) next.injectTokenCap = current.injectTokenCap
           if (!Number.isFinite(next.compactAtPressure)) next.compactAtPressure = current.compactAtPressure
           await writeJson(configPath(root), next)
-          const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: update config`)
-          await hooks?.onProjectChanged?.(root)
-          return send(res, 200, { ok: true, config: next, commit, accepted, rejected })
-        }
-        case 'workbench.data': {
-          // A+C 工作台的数据面：会话列表 + 近 12 周每日活跃热力图。
-          // 全部从项目 .pdsh 的真实文件统计，不返回假数据；无项目时返回空集。
-          const wbRoot = pick('root')
-          if (!wbRoot) return send(res, 200, { ok: false, reason: 'no project root could be resolved', sessions: [], heatmap: [] })
-          try {
-            const meta = await loadState(wbRoot).catch(() => null)
-            const journalDir = path.join(wbRoot, '.pdsh', 'journal')
-            const sessions = []
-            const byDay = Object.create(null)
-            let entryCount = 0
-            let names = []
-            try {
-              names = (await fs.readdir(journalDir)).filter((n) => n.endsWith('.md')).sort()
-            } catch { names = [] }
-            for (const name of names) {
-              const text = await fs.readFile(path.join(journalDir, name), 'utf8')
-              // 每轮标题形如 `### 第 N 轮 · 2026-12-17T...Z · status`，取其时间戳计活跃日。
-              const stamps = [...text.matchAll(/###[^\n]*?·\s*(\d{4}-\d{2}-\d{2})T[^\n]*?·/g)].map((m) => m[1])
-              for (const day of stamps) byDay[day] = (byDay[day] || 0) + 1
-              entryCount += stamps.length
-              const title = (text.match(/^#\s+Journal\s+(.+)$/m) || [])[1] || name.replace(/\.md$/, '')
-              sessions.push({
-                id: name.replace(/\.md$/, ''),
-                name: String(title).replace(/^ad-hoc$/, '临时会话'),
-                count: stamps.length,
-                latest: stamps[stamps.length - 1] || (name.match(/\d{4}-\d{2}-\d{2}/) || [])[0] || '',
-              })
-            }
-            sessions.sort((a, b) => String(b.latest).localeCompare(String(a.latest)))
-            // 近 84 天（12 周 × 7），最左最早、最后一项为今天。
-            const today = new Date(); today.setHours(0, 0, 0, 0)
-            const heatmap = []
-            for (let i = 83; i >= 0; i--) {
-              const d = new Date(today.getTime() - i * 86400000)
-              const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-              heatmap.push({ date: key, count: byDay[key] || 0 })
-            }
-            return send(res, 200, {
-              ok: true,
-              sessions,
-              heatmap,
-              activeTask: meta?.activeTask?.id ?? null,
-              total: entryCount,
-            })
-          } catch (error) {
-            return send(res, 200, { ok: false, reason: error?.message || 'workbench data failed', sessions: [], heatmap: [] })
+          let commit = null
+          if (isGlobal) {
+            // Global config lives outside any project; there is no memory branch
+            // to snapshot into and no project to notify.
+            await hooks?.onGlobalConfigChanged?.()
+          } else {
+            commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: update config`)
+            await hooks?.onProjectChanged?.(root)
           }
+          return send(res, 200, { ok: true, config: next, commit, accepted, rejected, scope: isGlobal ? 'global' : 'project' })
         }
         case 'journal.append': {
           const root = pick('root')
@@ -4914,9 +4909,9 @@ export function reflectOnTurn({ lastAssistant, tools, reason, config, mutated, c
 export function reflectionDirective({ task, root, round, maxRounds, pressure, why, penalty } = {}) {
   const p = Number(penalty?.level) || 0
   // 反复提问的强硬阶梯：第 2 次起不许再用「要不要/是否需要」敷衍，
-  // 第 3 次起封死 ask_user_question 逃生口——必须自己查证、动手、给结论。
+  // 第 3 次起封死 pdsh_issue 逃生口——必须自己查证、动手、给结论。
   const escalation = p >= 3
-    ? '你已经连续多轮把问题抛回来。这一轮禁止使用 `ask_user_question`，也禁止以任何疑问句收尾；能查就查、能跑就跑，直接给结论。'
+    ? '你已经连续多轮把问题抛回来。这一轮禁止使用 `pdsh_issue`，也禁止以任何疑问句收尾；能查就查、能跑就跑，直接给结论。'
     : p >= 2
       ? '你已经连续两轮把问题抛回来。这一轮不许再用「要不要 / 是否需要 / 要我吗」这类问句敷衍——自己拿主意做掉，做完给结论。'
       : p >= 1
@@ -4932,8 +4927,8 @@ export function reflectionDirective({ task, root, round, maxRounds, pressure, wh
     '做法：',
     '1. 先把上一条里那个疑问自己回答掉——能查就查（`pdsh_search {mode:"solve"}` / `pdsh_fetch` / 读代码 / 跑命令验证；不要用 DSH 自带的 web_search/web_fetch，它们走 DeepSeek 欠费 402），能试就试，不要用提问换进度；',
     '2. 按你自己的回答继续把事做完，做完给结论，不要复述过程；',
-    '3. 只有「必须我拍板、且从上下文/代码/文档都推不出来」时才用 `ask_user_question`（那会真的停下等我）；',
-    '4. 真的做完了就一句话说明并停下，不要为了续推而造工作。',
+    '3. 只有「必须我拍板、且从上下文/代码/文档都推不出来」时才用 `pdsh_issue`（输入框上方的可点选卡，用户鼠标点一下即回答），不要在会话里列 A/B/C 让我敲键盘；',
+    '4. 真的做完了就调 `pdsh_task_done {summary, nodes}` 收尾，不要反问「要不要蒸馏」；也不要为了续推而造工作。',
   ]
   return lines.filter(Boolean).join('\n')
 }
@@ -5631,7 +5626,7 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
               '做法：',
               '1. 先看你上一轮留下的未完成事项（TODO、失败的测试、写了一半的功能），直接做；',
               '2. 真的做完了就用一句话说明完成情况并停下（不要为了续推而造工作）；',
-              '3. 需要我拍板的事用 `ask_user_question` 提出来，不要用文字问。',
+              '3. 需要我拍板的事用 `pdsh_issue` 提到输入框上方的可点选卡，不要在会话里列 A/B/C 让我敲键盘。',
             ]
               .filter(Boolean)
               .join('\n')

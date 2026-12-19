@@ -456,7 +456,8 @@ describe('wire()', () => {
 
     const policy = recorded.sections.find((section) => section.name === 'powerdsh:orchestration')
     assert.match(policy.text, /写入类产物一律用中文/)
-    assert.match(policy.text, /ask_user_question/, 'questions go through the card tool, not prose')
+    assert.match(policy.text, /pdsh_issue/, 'questions go through the clickable card tool, not prose')
+    assert.doesNotMatch(policy.text, /需要用户拍板时用 `ask_user_question`/, 'must not point at ask_user_question')
     // and the section really is an instruction the model reads, not a comment
     assert.ok(policy.text.includes('pdsh_task_done'))
   })

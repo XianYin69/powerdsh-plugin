@@ -433,7 +433,7 @@ describe('reflectionDirective (反思续推说什么)', () => {
     assert.match(text, /接入支付回调/)
     assert.match(text, new RegExp(`项目根：${root}`))
     assert.match(text, /不要用提问换进度/)
-    assert.match(text, /ask_user_question/)
+    assert.match(text, /pdsh_issue/)
     assert.doesNotMatch(text, /\n\s*\n\s*\n/)
   })
 
@@ -464,13 +464,13 @@ describe('连续提问惩罚 (反复用提问换进度，成本递增)', () => {
     assert.equal(questionPenalty(99).level, 3, '强硬等级封顶 3')
   })
 
-  test('reflectionDirective 随等级越来越强硬，最高级封死 ask_user_question', () => {
+  test('reflectionDirective 随等级越来越强硬，最高级封死 pdsh_issue', () => {
     const base = { root, round: 2, maxRounds: 12, why: 'question' }
     assert.doesNotMatch(reflectionDirective({ ...base, penalty: { level: 0 } }), /连续/)
     assert.match(reflectionDirective({ ...base, penalty: { level: 1 } }), /上一轮你把问题抛了回来/)
     assert.match(reflectionDirective({ ...base, penalty: { level: 2 } }), /连续两轮/)
     const hard = reflectionDirective({ ...base, penalty: { level: 3 } })
-    assert.match(hard, /禁止使用 `ask_user_question`/)
+    assert.match(hard, /禁止使用 `pdsh_issue`/)
     assert.match(hard, /禁止以任何疑问句收尾/)
   })
 })

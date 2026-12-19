@@ -3198,7 +3198,12 @@ window.__ModuleLoader__.load({
             setBusy(true); setErr('')
             apiPost('issue.answer', { id: issue.id, answer: answer, option: option || null, root: issue.root || undefined, session: sessionId })
               .then(function (r) {
-                if (r && r.ok) { drop(issue.id); load() }
+                if (r && r.ok) {
+                  drop(issue.id)
+                  // 点卡的同一时刻就唤醒投递器，把答复立刻注入，不等下一轮轮询。
+                  notifyContinueChanged()
+                  load()
+                }
                 else setErr(String((r && r.reason) || '回答失败'))
               })
               .catch(function (e) { setErr(String((e && e.message) || e)) })
@@ -3208,8 +3213,9 @@ window.__ModuleLoader__.load({
             pdshDismissIssues(sessionId, [issue.id])
             drop(issue.id)
           }
-          // 浮层定位：overlay 锚点是 position:absolute;height:0，弹层相对它
-          // bottom:100% 浮在输入框正上方；不透明背景 + 模糊，绝不透出底下文字。
+          // 定位：overlay 锚点在输入框卡片顶部（position:absolute;height:0）。
+          // top:0 让卡片盖在【输入框自身】上方（属于输入框区域），绝不浮到
+          // 输入框上面去压消息流；不透明实色背景，盖住输入框而不透底。
           var surface = 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #ffffff))'
           var buttons = (issue.options || []).map(function (opt) {
             return button(opt, function () { submit(opt, opt) }, { primary: true, disabled: busy, title: '点选即回答' })
@@ -3220,13 +3226,12 @@ window.__ModuleLoader__.load({
             {
               'aria-label': '待拍板 · ' + issue.id,
               style: {
-                position: 'absolute', bottom: 'calc(100% + 8px)', left: 0, right: 0,
+                position: 'absolute', top: 0, left: 0, right: 0,
                 zIndex: 1200, maxWidth: '100%', boxSizing: 'border-box',
                 borderRadius: 10, padding: '10px 12px',
                 background: surface,
-                backdropFilter: 'blur(14px)', WebkitBackdropFilter: 'blur(14px)',
                 color: C.text, fontSize: 13,
-                boxShadow: 'var(--dsw-elevation-prominent, 0 10px 30px rgba(0,0,0,.3))',
+                boxShadow: 'var(--dsw-elevation-prominent, 0 6px 20px rgba(0,0,0,.28))',
                 border: '1px solid var(--dsw-alias-border-l1, #e4e7ec)',
               },
             },

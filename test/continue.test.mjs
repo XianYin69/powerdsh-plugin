@@ -15,6 +15,7 @@ import {
   continuationDirective,
   detectPromise,
   detectQuestion,
+  maxTokensContinueDirective,
   nextQuestionStreak,
   questionPenalty,
   proposalConsent,
@@ -599,6 +600,29 @@ describe('continue queue on disk (关页面/重启不丢)', () => {
     const fs = await import('node:fs/promises')
     await fs.rm(continueQueuePath(), { force: true })
     assert.deepEqual(await readContinueQueue(), {})
+  })
+})
+
+describe('maxTokensContinueDirective (max-tokens 截断补完指令)', () => {
+  test('names the budget and tells it to continue from the break, not restate', () => {
+    const text = maxTokensContinueDirective({ round: 1, maxAttempts: 3 })
+    assert.match(text, /输出 token 上限/)
+    assert.match(text, /第 1\/3 次补完/)
+    assert.match(text, /从断开处接着写/)
+    assert.match(text, /不要复述开头/)
+    assert.match(text, /一条都不能省/)
+  })
+
+  test('infinite mode says the total-time cap instead of a count', () => {
+    const text = maxTokensContinueDirective({ round: 2, maxAttempts: 0 })
+    assert.match(text, /第 2 次补完，无限模式受总时长约束/)
+    assert.doesNotMatch(text, /\/0 次/)
+  })
+
+  test('does not borrow the reflection wording', () => {
+    const text = maxTokensContinueDirective({ round: 1, maxAttempts: 2 })
+    assert.doesNotMatch(text, /反思续推/)
+    assert.doesNotMatch(text, /不要复述过程/)
   })
 })
 

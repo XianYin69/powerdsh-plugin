@@ -116,6 +116,43 @@ export function createRetryController({ readConfig = readRetryConfig, now = Date
     return st
   }
 
+  /**
+   * 非请求类「补完」的共享预算：max-tokens 截断后要自动续写，但它不是
+   * request-error，没有 waterfall 可返回 {kind:'retry'}。这里复用同一份
+   * attempts / startedAt / maxTotalMs / incidentGap 预算，只判定「这一轮
+   * 还给不给」，不 sleep、不返回 retry 信号；调用方据此排一条续推指令。
+   * 与 handle 共用 stateFor，所以请求重试和截断补完不会各自放大预算。
+   */
+  async function takeBudget(agentId = 'default', { consume = true } = {}) {
+    const cfg = await readConfig()
+    if (!cfg.enabled) return { allow: false, reason: 'disabled', round: 0 }
+    const st = stateFor(String(agentId))
+    const at = now()
+    if (st.startedAt === null || at - st.lastAt > (cfg.incidentGapMs || 0)) {
+      st.attempts = 0
+      st.startedAt = at
+    }
+    if (cfg.maxTotalMs > 0 && at - st.startedAt > cfg.maxTotalMs) {
+      debug.overBudget += 1
+      return { allow: false, reason: 'over-budget', round: st.attempts }
+    }
+    if (cfg.maxAttempts > 0 && st.attempts >= cfg.maxAttempts) {
+      debug.exhausted += 1
+      return { allow: false, reason: 'exhausted', round: st.attempts }
+    }
+    const round = st.attempts + 1
+    if (consume) {
+      st.attempts = round
+      st.lastAt = at
+      debug.takeovers += 1
+      debug.attempts = round
+      debug.lastAt = nowIso()
+      debug.lastCode = 'MAX_TOKENS'
+      debug.lastDelayMs = 0
+    }
+    return { allow: true, round, maxAttempts: cfg.maxAttempts, reason: 'ok' }
+  }
+
   async function handle(payload, next) {
     const cfg = await readConfig()
     // waterfall 下游（内置 llm-retry 等）可能直接抛错。裸 await 会让异常穿过
@@ -173,6 +210,7 @@ export function createRetryController({ readConfig = readRetryConfig, now = Date
   return {
     debug,
     handle,
+    takeBudget,
     reset() {
       states.clear()
     },

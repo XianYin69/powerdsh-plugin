@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.5.2 — max-tokens 截断自动补完
+
+- **自动重试对「输出 token 上限截断」从不生效**：根因是 `pdsh_retry` 只挂 `agent/request-error`（请求报错），而「回答被截断」是模型正常返回、`turn/end.reason.kind === 'max-tokens'`（DSH `dsh-agent-loop` 确认），两者不对口，配置开得再对也不触发。
+- **补完机制**：`host/retry.js` 的 `createRetryController` 新增 `takeBudget(agentId)`——复用同一份 `maxAttempts` / `maxTotalMs` / `incidentGap` 预算（与请求重试共享状态，不各自放大），只判定「这一轮还给不给」、不 sleep、不返回 retry 信号。`handleTurnEnd` 见 `max-tokens` 就调它，允许则排一条免确认 `kind:'max-tokens-continue'` 续推（`maxTokensContinueDirective`：从断开处接着写、不复述、逐条核对必做内容、自检后收尾），并压掉本轮普通/反思续推避免两条指令打架。`maxAttempts=0` 无限模式仍受 `maxTotalMs` 封顶。
+- **测试**：`test/retry.test.mjs` +3（次数/总时长/enabled 约束、与请求重试共享预算）；`test/continue.test.mjs` +3（补完指令文案）；全量 946/947（1 skip）、accept 130/130。
+
 ## 0.5.1 — 提示词不被截断 + Agent 手艺心法 + 反思不写空话 + 决策卡即时送回
 
 - **提示词被砍一半（「提示词的问题」实锤）**：用户全局 `prompt.md` 实测 1860 tokens，`customPromptTokens` / `PROMPT_CAP_TOKENS` 只有 800，按行截断把后半段（含「必须内容不许省」这类规则）整段丢掉，模型拿到的是残缺提示词。预算 800 → 3000，`test/prompt.test.mjs` 加断言防止再缩回去。

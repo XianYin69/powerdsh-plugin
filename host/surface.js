@@ -4771,6 +4771,22 @@ export function continuationDirective(task, root, rounds, maxRounds, pressure) {
 }
 
 /**
+ * max-tokens 截断后的「续写补完」指令：这不是 request error，重试器没有
+ * waterfall 可返回 retry，所以在 turn/end 里排一条免确认续推，让模型从上一段
+ * 断开处接着写完。只补完、不复述、不重复整段目标。
+ */
+export function maxTokensContinueDirective({ round, maxAttempts } = {}) {
+  const budget = maxAttempts > 0 ? `（第 ${round}/${maxAttempts} 次补完）` : `（第 ${round} 次补完，无限模式受总时长约束）`
+  return [
+    `[PowerDSH 自动补完 ${budget}] 上一轮因「输出 token 上限」被截断，不是你写完了——从断开处接着写，直到把这件事真正收尾。`,
+    '1. 先接着上一轮的末尾继续，不要复述开头、不要把整段目标再说一遍；',
+    '2. 只补完还没写完的部分，逐条核对必须内容一条都不能省，省掉的地方显式说明；',
+    '3. 补完且自检通过后调 `pdsh_task_done {summary, nodes}` 收尾（有活动任务时），不要反问要不要蒸馏；',
+    '4. 若仍然写不完，说明卡在哪、还剩什么，不要空转。',
+  ].join('\n')
+}
+
+/**
  * The directive that ends a task instead of continuing it.
  *
  * Shared by the "finish now" decision card and the per-session switch, so both
@@ -6067,6 +6083,26 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     } else if (recovery.exhausted) {
       repeatDebug.exhausted += 1
       repeatRecoveryRounds.delete(sessionId)
+    }
+    // max-tokens 截断：模型正常返回但撞到输出上限，不是 request error，
+    // pdsh_retry 的 request-error 重试覆盖不到。用同一份重试预算（次数/总时长）
+    // 排一条免确认「续写补完」，并压掉本轮普通/反思续推，避免两条指令打架。
+    const turnKind = String(payload?.reason?.kind ?? '')
+    if (turnKind === 'max-tokens' && !repeatTurn) {
+      const budget = await retryController.takeBudget(sessionId)
+      if (budget.allow) {
+        enqueueContinue(sessionId, {
+          text: maxTokensContinueDirective({ round: budget.round, maxAttempts: budget.maxAttempts }),
+          taskId: (await loadState(root))?.activeTask?.id ?? '__session__',
+          round: budget.round - 1,
+          ...stampContinue({}),
+          kind: 'max-tokens-continue',
+          needConsent: false,
+        })
+        autoDebug.queued += 1
+        autoDebug.lastReason = `max-tokens-continue-${budget.round}`
+        repeatTurn = true // 压掉本轮普通/反思续推，补完指令独占
+      }
     }
     // 新任务自动开始：真实用户指令（非自动续推）且当前没有活动任务时，
     // 直接用这条指令当 goal 开一个任务并切进 worktree，然后照常续推让它进行下去。

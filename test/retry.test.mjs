@@ -95,4 +95,40 @@ describe('controller', () => {
     assert.deepEqual(await controller.handle({ failure: { status: 500 } }, async () => ({ kind: 'error' })), { kind: 'error' })
     assert.equal(controller.snapshot().takeovers, 0)
   })
+
+  test('takeBudget shares the count budget and stops at maxAttempts', async () => {
+    const { controller } = build({ cfg: { maxAttempts: 2, incidentGapMs: 10_000, initialDelayMs: 0 }, next: async () => ({ kind: 'error' }) })
+    const a = await controller.takeBudget('s1')
+    assert.equal(a.allow, true)
+    assert.equal(a.round, 1)
+    assert.equal(a.maxAttempts, 2)
+    const b = await controller.takeBudget('s1')
+    assert.equal(b.allow, true)
+    assert.equal(b.round, 2)
+    const c = await controller.takeBudget('s1')
+    assert.equal(c.allow, false)
+    assert.equal(c.reason, 'exhausted')
+    assert.equal(controller.snapshot().lastCode, 'MAX_TOKENS')
+  })
+
+  test('takeBudget respects the total-time budget and enabled switch', async () => {
+    // takeBudget 不 sleep，用一个每次调用自增 60ms 的时钟模拟时间流逝。
+    let clock = 0
+    const timed = createRetryController({
+      readConfig: async () => normalizeRetry({ maxAttempts: 0, maxTotalMs: 100, incidentGapMs: 10_000 }),
+      now: () => { clock += 60; return clock },
+    })
+    assert.equal((await timed.takeBudget('s2')).allow, true)
+    assert.equal((await timed.takeBudget('s2')).allow, true)
+    assert.equal((await timed.takeBudget('s2')).reason, 'over-budget')
+    const off = build({ cfg: { enabled: false } })
+    assert.equal((await off.controller.takeBudget('s3')).reason, 'disabled')
+  })
+
+  test('a request retry and a trunc continuation draw from the same budget', async () => {
+    const { controller } = build({ cfg: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0, jitterRatio: 0, incidentGapMs: 10_000 }, next: async () => ({ kind: 'error' }) })
+    await controller.handle({ agent: { id: 's4' }, failure: { status: 500 } }, async () => ({ kind: 'error' })) // 1
+    assert.equal((await controller.takeBudget('s4')).round, 2) // 2
+    assert.equal((await controller.takeBudget('s4')).reason, 'exhausted') // 用尽
+  })
 })

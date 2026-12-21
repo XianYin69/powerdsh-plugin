@@ -26,7 +26,7 @@ after(cleanupAll)
  * child, and the child records what the plugin registers on it.
  */
 function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 }, platformCompaction = true, llm, rejectTools = [], web } = {}) {
-  const recorded = { listeners: {}, agentListeners: {}, tools: [], definitions: [], guards: [], commands: [], routes: [], sections: [], effects: 0, compaction: [], cancels: [], restrictions: [] }
+  const recorded = { listeners: {}, listenerOpts: {}, agentListeners: {}, tools: [], definitions: [], guards: [], commands: [], routes: [], sections: [], effects: 0, compaction: [], cancels: [], restrictions: [] }
   const agent = {
     session,
     // 宿主真实的 Agent 有 cancel(cause, options)；熔断就靠它中止这一轮生成。
@@ -126,8 +126,9 @@ function fakeHost({ root, session, pressure = { tokens: 1000, window: 100000 }, 
       const dispose = fn()
       return typeof dispose === 'function' ? dispose : () => {}
     },
-    on(event, handler) {
+    on(event, handler, opts) {
       recorded.listeners[event] = handler
+      recorded.listenerOpts[event] = opts
       return () => {}
     },
     inject(_names, fn) {
@@ -435,6 +436,25 @@ describe('wire()', () => {
     assert.match(guardDecision('write_file', mode), /不在模式「dev」的白名单里/)
     assert.equal(guardDecision('write_file', null), undefined, '没有模式就没有限制')
     assert.equal(guardDecision('write_file', { name: 'x', tools: [] }), undefined, '空白名单 = 不限制')
+  })
+
+  test('agent/request-error 重试监听必须 prepend 到瀑布上游', () => {
+    const { recorded, ctx } = fakeHost()
+    wire(ctx, {})
+    assert.equal(recorded.listenerOpts['agent/request-error']?.prepend, true, '抢占上游才能先 await next() 再决定是否接管，否则内置短路后永远收不到失败')
+  })
+
+  test('guard 在 root 尚未解析时仍拦截已替代的原生工具', () => {
+    const { recorded, ctx } = fakeHost()
+    wire(ctx, {})
+    const guard = recorded.guards[0]
+    assert.equal(typeof guard, 'function', 'guard 已注册')
+    // root 不在 agentRoots 里（会话刚建、rememberAgent 异步未回填）——旧写法
+    // 在这里 `if (!root) return undefined` 会漏放所有原生工具。
+    const exec = { name: 'read', agent: { session: { id: 'ses-not-yet-remembered' } } }
+    assert.match(guard(exec), /已被 PowerDSH 禁用/, '禁用检查与项目无关，root 为空也要拦')
+    const okExec = { name: 'pdsh_file', agent: { session: { id: 'ses-not-yet-remembered' } } }
+    assert.equal(guard(okExec), undefined, 'pdsh 工具不受影响')
   })
 
   test('注入层 restrict：agent/created 时把 pdsh 已替代的 DSH 工具从 schema 摘掉', () => {

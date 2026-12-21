@@ -46,6 +46,10 @@ export const DEFAULT_CONFIG = {
   // 新一轮真实用户指令与上一轮零分词重合（换话题）且无活动任务时，
   // 自动用它当 goal 开任务并接着推进；不用手动 pdsh_task_start。关掉退回旧行为。
   autoTaskOnContinue: true,
+  // 自动收尾：任务已开、这一轮干净结束且模型明确说「做完了/无待办」时，
+  // 不再空转也不把任务永久挂着，而是排一条 close 指令让模型调 pdsh_task_done。
+  // 与 autoTaskOnContinue 成对：能自动开就能自动关。关掉退回旧行为（任务挂着等手动收尾）。
+  autoCloseTask: true,
   autoContinueMaxRounds: 8,
   autoContinueDelayMs: 2500,
   // 续推先问用户：自动续推排出来的指令先在队列里等用户点头（needConsent），

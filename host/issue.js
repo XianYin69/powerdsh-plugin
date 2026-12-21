@@ -34,6 +34,32 @@ async function nextIssueId(root, slug) {
   return i === 1 ? base : `${base}-${i}`
 }
 
+/**
+ * 把一个选项归一化成可显示的字符串。
+ *
+ * 模型偶尔会把 options 传成对象数组（如 [{label:'A'},{label:'B'}]），
+ * 旧写法 String(item) 会得到三个 "[object Object]"，卡片上一个字都看不清。
+ * 这里取常见文本字段；取不到就丢掉，绝不产出 "[object Object]"。
+ */
+export function optionText(item) {
+  if (item === null || item === undefined) return ''
+  if (typeof item === 'string') {
+    const text = item.trim()
+    // 字面量 "[object Object]" 也是坏值（模型/旧数据把对象 String() 过的结果）。
+    return text === '[object Object]' ? '' : text
+  }
+  if (typeof item === 'number' || typeof item === 'boolean') return String(item)
+  if (typeof item === 'object') {
+    const candidate = item.label ?? item.text ?? item.title ?? item.name
+      ?? item.value ?? item.option ?? item.description ?? ''
+    const text = typeof candidate === 'string'
+      ? candidate.trim()
+      : candidate === null || candidate === undefined ? '' : String(candidate)
+    return text === '[object Object]' ? '' : text
+  }
+  return ''
+}
+
 /** 新建一个问题（未回答状态）。 */
 export async function createIssue(root, { title, question, options = [], context = '' } = {}) {
   const dir = issuesDir(root)
@@ -43,7 +69,7 @@ export async function createIssue(root, { title, question, options = [], context
     id,
     title: String(title ?? '').trim(),
     question: String(question ?? '').trim(),
-    options: Array.isArray(options) ? options.map((item) => String(item)).filter(Boolean) : [],
+    options: Array.isArray(options) ? options.map(optionText).filter(Boolean) : [],
     context: String(context ?? ''),
     status: 'open',
     answer: null,

@@ -644,6 +644,24 @@ function pdshDismissIssues(sessionId, ids) {
 }
 
 /**
+ * 决策卡选项归一化（离线可测）：过滤掉历史数据里 "[object Object]" 这类
+ * 无法显示的字符串，去重，保证卡片上每一条都是可读文本。host 侧 createIssue
+ * 已把对象选项转成文本；这里再兜一层，是为了让旧数据（已落盘的坏选项）也能
+ * 显示——否则用户看到三个一模一样的 "[object Object]"，没法点。
+ */
+function pdshIssueOptions(list) {
+  if (!Array.isArray(list)) return []
+  var out = []
+  for (var i = 0; i < list.length; i += 1) {
+    var raw = list[i]
+    var text = typeof raw === 'string' ? raw.trim() : ''
+    if (!text || text === '[object Object]' || text === 'undefined' || text === 'null') continue
+    if (out.indexOf(text) < 0) out.push(text)
+  }
+  return out
+}
+
+/**
  * 提示音：纯函数部分（离线可测）。
  *
  * 内置音效不用音频文件，走 Web Audio 合成——每个 preset 是一串音符
@@ -1035,6 +1053,8 @@ window.__ModuleLoader__.load({
       'settings.qualityTaskOnlyHint': '没有活动任务（纯问答）就不跑，省下每轮十几秒；关掉则每轮都跑。',
       'settings.autoContinue': '自动续推对话',
       'settings.autoContinueHint': '一轮结束后按「续推概率」判定：自检没过、待办未清、异常收尾、把疑问抛回给你等证据足够（p≥0.5）才唤醒继续，否则不排空轮次。',
+      'settings.autoCloseTask': '做完自动收尾任务',
+      'settings.autoCloseTaskHint': '任务还开着、这一轮干净结束且模型明确说「没有待办了」时，自动让它调 pdsh_task_done 把任务关掉（蒸馏+提交），不再把任务永久挂着。同一任务只问一次。',
       'settings.continueScore': '续推判定',
       'settings.continueScoreLine': 'p={p} · {reasons}',
       'settings.continueScoreNone': '还没有判定（这一版跑起来后才有）',
@@ -1396,6 +1416,8 @@ window.__ModuleLoader__.load({
       'settings.continueScoreCalib': 'Calibration: worked {above} above threshold · {below} below (n={n})',
       'settings.continueScoreNoData': 'not enough samples',
       'settings.autoContinueHint': 'After a clean turn, if the task is still open, wake the agent with one compact directive (bounded by the round limit).',
+      'settings.autoCloseTask': 'Auto-close a finished task',
+      'settings.autoCloseTaskHint': 'When a task is still open and a clean turn explicitly declares nothing left to do, have the model call pdsh_task_done (distill + commit) instead of leaving the task dangling forever. Asked once per task.',
       'settings.maxRounds': 'Auto-continue rounds per task',
       'settings.projects': 'Authorized projects',
       'settings.ok': 'Authorized',
@@ -3365,6 +3387,10 @@ window.__ModuleLoader__.load({
           var errState = React.useState('')
           var err = errState[0]
           var setErr = errState[1]
+          // 自由输入答案：选项之外，用户还能自己写答案或用「其他」补充说明。
+          var draftState = React.useState('')
+          var draft = draftState[0]
+          var setDraft = draftState[1]
           var load = React.useCallback(function () {
             apiGet('state', { session: sessionId })
               .then(function (payload) { setData((payload && payload.issues) || []) })
@@ -3386,6 +3412,7 @@ window.__ModuleLoader__.load({
 
           function drop(id) {
             setData(function (prev) { return (prev || []).filter(function (x) { return x.id !== id }) })
+            setDraft('')
           }
           function submit(answer, option) {
             if (!answer || busy) return
@@ -3410,11 +3437,34 @@ window.__ModuleLoader__.load({
           // 定位：overlay 锚点在输入框卡片顶部（position:absolute;height:0）。
           // top:0 让卡片盖在【输入框自身】上方（属于输入框区域），绝不浮到
           // 输入框上面去压消息流；不透明实色背景，盖住输入框而不透底。
+          // 卡片刻意做高、选项垂直排列——用户反馈原来横排挤成一团、点不准。
           var surface = 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #ffffff))'
-          var buttons = (issue.options || []).map(function (opt) {
-            return button(opt, function () { submit(opt, opt) }, { primary: true, disabled: busy, title: '点选即回答' })
-          })
-          buttons.push(button('稍后', later, { disabled: busy }))
+          var options = pdshIssueOptions(issue.options)
+          var optCard = function (opt) {
+            return h(
+              'button',
+              {
+                type: 'button',
+                key: opt,
+                disabled: busy,
+                onClick: function () { submit(opt, opt) },
+                title: '点选即回答',
+                style: {
+                  display: 'block', width: '100%', textAlign: 'left',
+                  minHeight: 40, padding: '9px 14px', marginTop: 8,
+                  borderRadius: 9, border: '1px solid ' + C.line,
+                  background: C.bg, color: C.text,
+                  fontSize: 13, lineHeight: 1.5, cursor: busy ? 'default' : 'pointer',
+                  opacity: busy ? 0.55 : 1,
+                },
+              },
+              opt,
+            )
+          }
+          var submitDraft = function () {
+            var text = String(draft || '').trim()
+            if (text) submit(text, null)
+          }
           return h(
             'div',
             {
@@ -3422,19 +3472,37 @@ window.__ModuleLoader__.load({
               style: {
                 position: 'absolute', top: 0, left: 0, right: 0,
                 zIndex: 1200, maxWidth: '100%', boxSizing: 'border-box',
-                borderRadius: 10, padding: '10px 12px',
+                borderRadius: 12, padding: '16px 18px',
                 background: surface,
-                color: C.text, fontSize: 13,
-                boxShadow: 'var(--dsw-elevation-prominent, 0 6px 20px rgba(0,0,0,.28))',
+                color: C.text, fontSize: 14,
+                boxShadow: 'var(--dsw-elevation-prominent, 0 8px 24px rgba(0,0,0,.3))',
                 border: '1px solid var(--dsw-alias-border-l1, #e4e7ec)',
               },
             },
-            h('div', { style: { fontWeight: 700, fontSize: 14, marginBottom: 6, color: C.text } }, '需要你拍板'),
-            h('div', { style: { fontWeight: 600, marginBottom: 5, lineHeight: 1.4 } },
+            h('div', { style: { fontWeight: 700, fontSize: 15, marginBottom: 8, color: C.text } }, '需要你拍板'),
+            h('div', { style: { fontWeight: 600, marginBottom: 8, lineHeight: 1.5 } },
               issue.title || issue.question),
-            issue.context ? h('div', { style: { color: C.sub, fontSize: 12, lineHeight: 1.5, marginBottom: 5 } }, issue.context) : null,
-            err ? h('div', { style: { color: '#c0392b', fontSize: 12, marginBottom: 5 } }, err) : null,
-            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 4 } }, buttons),
+            issue.context ? h('div', { style: { color: C.sub, fontSize: 13, lineHeight: 1.6, marginBottom: 8, maxHeight: 120, overflowY: 'auto' } }, issue.context) : null,
+            err ? h('div', { style: { color: '#c0392b', fontSize: 13, marginBottom: 8 } }, err) : null,
+            options.map(optCard),
+            // 自由输入：输入框 + 发送按钮，满足「有用户输入答案的选项和之后输入框」。
+            h('div', { style: { display: 'flex', gap: 8, marginTop: 12 } },
+              h('input', {
+                type: 'text',
+                value: draft,
+                placeholder: '或直接输入你的答案…',
+                disabled: busy,
+                onChange: function (e) { setDraft(e.target.value) },
+                onKeyDown: function (e) { if (e.key === 'Enter') submitDraft() },
+                style: {
+                  flex: 1, minWidth: 0, height: 34, padding: '0 12px',
+                  borderRadius: 8, border: '1px solid ' + C.line,
+                  background: C.bg, color: C.text, fontSize: 13, outline: 'none',
+                },
+              }),
+              button('发送', submitDraft, { primary: true, disabled: busy || !String(draft || '').trim() }),
+            ),
+            h('div', { style: { marginTop: 10 } }, button('稍后', later, { disabled: busy })),
           )
         }
 
@@ -4305,6 +4373,9 @@ window.__ModuleLoader__.load({
                   row(t('settings.autoContinue'), toggle(config.autoContinue !== false, function (value) {
                     saveConfig({ autoContinue: value })
                   })),
+                  row(t('settings.autoCloseTask'), toggle(config.autoCloseTask !== false, function (value) {
+                    saveConfig({ autoCloseTask: value })
+                  }), t('settings.autoCloseTaskHint')),
                   row(
                     t('settings.cap'),
                     input(String(config.injectTokenCap || 2400), function (value) {

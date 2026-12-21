@@ -176,6 +176,7 @@ note: 重启后复查
 | `autoContinueMaxRounds` | `8` | 自动续推轮次上限 |
 | `autoContinueWithoutTask` | `true` | 兼容字段：以前用来「没开任务时也续推」，现在判定改由续推概率负责，面板不再显示这个开关（配置仍被接受，不影响判定） |
 | `autoTaskOnContinue` | `true` | 新话题自动开任务：真实用户指令与上一轮用户指令零分词重合（且当前无活动任务、已见过至少两轮）时，自动用这条指令当 goal 开任务并切进 worktree，随后照常续推让它进行下去。不需要手动 `pdsh_task_start`；关掉退回旧行为 |
+| `autoCloseTask` | `true` | 自动收尾：任务还开着、这一轮干净结束且模型明确说「没有待办了」时，自动让它调 `pdsh_task_done` 把任务关掉（蒸馏+提交），不再把任务永久挂着。与 `autoTaskOnContinue` 成对：能自动开就能自动关。同一任务只问一次；关掉退回旧行为（任务挂着等手动收尾） |
 | `continueQueueMaxAgeMs` | `86400000` | 排队等页面投递的续推指令最长留多久（毫秒）。超过 TTL（2 分钟）没人投递的指令不再静默丢弃，而是转成「续推待确认」等你点头；再超过这条上限才真的丢掉。队列落盘在 `<DSH_HOME>/powerdsh/continue-queue.json`，关页面、重启宿主都能接上 |
 | `reflectEnabled` | `true` | **反思**：一轮结束时判定这一轮是不是"没把用户的事办完"（结尾抛疑问 / 这一轮异常结束） |
 | `reflectForceContinue` | `true` | 判定没办完就**无视"等你回答"与轮次闸门**强制续推；决策卡（`ask_user_question`）除外 |

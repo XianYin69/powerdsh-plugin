@@ -6,10 +6,30 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { answerIssue, closeIssue, createIssue, getIssue, listIssues } from '../host/issue.js'
+import { answerIssue, closeIssue, createIssue, getIssue, listIssues, optionText } from '../host/issue.js'
 import { makeRepo } from './helpers.mjs'
 
 describe('pdsh_issue', () => {
+  test('optionText 把对象选项转成文本，绝不产出 [object Object]', async () => {
+    assert.equal(optionText({ label: 'A. 原生重写' }), 'A. 原生重写')
+    assert.equal(optionText({ text: 'B. 内嵌网页' }), 'B. 内嵌网页')
+    assert.equal(optionText({ title: 'C' }), 'C')
+    assert.equal(optionText({ name: 'D' }), 'D')
+    assert.equal(optionText({ value: 'E' }), 'E')
+    assert.equal(optionText({ foo: 'bar' }), '', '取不到文本字段就丢掉')
+    assert.equal(optionText('  F  '), 'F')
+    assert.equal(optionText(42), '42')
+  })
+
+  test('ask 的对象选项不写成 [object Object]', async () => {
+    const { root } = await makeRepo({ name: 'issue-obj-options' })
+    const made = await createIssue(root, {
+      title: '选方案',
+      question: '？',
+      options: [{ label: 'A. 原生重写' }, { label: 'B. 内嵌网页' }, { foo: 'bar' }, '[object Object]'],
+    })
+    assert.deepEqual(made.issue.options, ['A. 原生重写', 'B. 内嵌网页'])
+  })
   test('ask 落盘为 open，带标题/问题/选项', async () => {
     const { root } = await makeRepo({ name: 'issue-ask' })
     const made = await createIssue(root, { title: '选方案', question: '用 A 还是 B？', options: ['A', 'B'], context: '成本不同' })

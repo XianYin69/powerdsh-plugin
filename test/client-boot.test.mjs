@@ -780,6 +780,32 @@ describe('pdshContinueLabel (the dock must say "waiting for you")', () => {
   })
 })
 
+describe('pdshIssueOptions (decision-card options stay readable)', () => {
+  const { sandbox } = boot()
+  // vm 里造出来的数组原型不同，deepStrictEqual 会因原型不一致报错；转一层。
+  const list = (input) => Array.from(sandbox.pdshIssueOptions(input))
+
+  test('the helper is exported at module scope for this test', () => {
+    assert.equal(typeof sandbox.pdshIssueOptions, 'function')
+  })
+
+  test('drops [object Object] and junk, dedupes, keeps readable text', () => {
+    const out = list(['A. 原生重写', '[object Object]', '[object Object]', '', 'A. 原生重写', null, 'undefined'])
+    assert.deepEqual(out, ['A. 原生重写'])
+  })
+
+  test('a non-array input yields nothing, never throws', () => {
+    assert.deepEqual(list(null), [])
+    assert.deepEqual(list('A'), [])
+    assert.deepEqual(list({}), [])
+  })
+
+  test('history-written options without [object Object] all survive', () => {
+    const out = list(['对，可以了', '还有问题，我在对话里说明'])
+    assert.deepEqual(out, ['对，可以了', '还有问题，我在对话里说明'])
+  })
+})
+
 describe('pdsh answer cards (a fence in a reply becomes a card)', () => {
   const { sandbox } = boot()
   const model = sandbox.pdshFenceModel

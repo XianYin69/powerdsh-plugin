@@ -1,5 +1,15 @@
 # 更新日志
 
+## 未发布 — 任务自动收尾 + 决策卡可读性 + 网关切模型提示词缺失
+
+- **任务开了不收尾**：根因在 `continueDecision` —— 模型说「没有待办、做完了」（`isNoWorkTurn`）时直接 `return {queue:false}`，任务就永久挂在 `activeTask`（多个项目 `.pdsh/state.json` 都卡着）。新增 `autoCloseTask`（默认开）：干净收尾 + 明确说做完 + 有活动任务 + 该任务还没问过收尾 → 排一条免确认 `close` 指令（`autoCloseDirective`），让模型调 `pdsh_task_done`。同一任务只问一次（`closeAsked`），收尾成功即清标记；`autoCloseTask:false` 退回旧行为。设置页新增「做完自动收尾任务」开关（中英 locale 同步），README 配置表补 `autoCloseTask`。
+- **决策卡 `[object Object]` 无法显示**：铁证是 GamerAccess 的 issue json，options 落成了三个 `[object Object]` —— 模型把 options 传成对象数组，旧 `createIssue` 用 `String(item)` 转成字面量。host 侧新增 `optionText`：从 `{label,text,title,name,value,option,description}` 取文本，取不到就丢；字面量 `[object Object]` 也当坏值过滤。client 侧 `pdshIssueOptions` 再兜一层（过滤坏串、去重），让已落盘的旧卡也能显示。
+- **决策卡要能自由输入 + 卡片太小/拥挤**：卡片下方新增文本输入框（回车或「发送」提交自由答案，`option=null`）；选项从横排 `flex-wrap` 改成**整宽垂直卡片**（≥40px 高、左对齐、间距 8px），卡片整体加大（padding 16/18、字号 14/15），context 限高可滚动。`pdsh_issue` 工具描述与 options 参数说明补上「每项一句人话、不要传对象、用户可自由输入」。
+- **网关切模型提示词缺失**：根因是 DSH 循环请求把系统提示词放在 `messages[]` 首条 `system` 消息里，而 `GenerateOptions.system` 恒为 `undefined`；统一网关里 minimax / gemini 两个适配器只读 `options.system` 并显式跳过 system 消息，导致**整份系统提示词被静默丢弃**（请求 200、正文正常，只是模型不知道角色/工具/记忆）。在共享 `system-prompt-fold.ts` 加 `leadingSystemText`：显式 `options.system` 优先，缺失才从历史首条 system 回落；minimax / gemini 两个 builder 接线。实测修复前后从 `DROPS` 变 `KEEPS`。
+- **另修：切模型后注入段短暂为空**：`resolveRootSync`（记忆/自定义指令/规则/待办/桌面注入段唯一取根入口）在 agent 重建、`workingDirectory`/`workspaceRegistry` 拿不到该会话时返回 undefined，导致这些段全变空字符串。加 `agentRoots` 同步回落，覆盖这段窗口。
+- **测试**：powerdsh 全量 939 项（938 pass / 0 fail / 1 skip），accept 129/129；providers-hub 相关单测 51 pass（system-prompt-fold 24、gemini-payload 10、provider-system-fold-wiring 4、minimax-messages 73 中的新增 1 条等）。
+- **生效条件**：`host/*` 与 `client.js` 改动需宿主重启或 HMR 重载；providers-hub 的 `lib/*.js` 已 `npm run build` 重编译，需重启 DSH 才加载新代码。
+
 ## 0.5.0 — 提示音：需要你注意时响一声，可自定义
 
 ### 新增

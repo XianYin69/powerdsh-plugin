@@ -219,6 +219,7 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `orchestrate` | `true` | Inject orchestration rules. |
 | `autoContinue` | `true` | Enable auto-continuation (probability-based). |
 | `autoContinueMaxRounds` | `8` | Max automatic continuation rounds. |
+| `autoCloseTask` | `true` | Auto-close a finished task: when a task is still open and a clean turn explicitly declares nothing left to do, have the model call `pdsh_task_done` (distill + commit) instead of leaving the task dangling. Pairs with `autoTaskOnContinue`. Asked once per task; turn off to restore the old behavior. |
 | `continueConsent` | `true` | Ask for consent before delivering a queued continuation. |
 | `continueQueueMaxAgeMs` | `86400000` | Max age of a queued continuation (24 h). |
 | `continueDedupeMs` | `60000` | Dedupe window for the same `taskId`. |

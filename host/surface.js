@@ -1727,6 +1727,8 @@ export function createTools(ctx) {
           autoRounds.delete(sessionId)
           autoDecision.delete(sessionId)
           autonomousPending.delete(sessionId)
+          // 这条任务已经收尾，收尾指令不能再被重排（否则模型每轮重复收尾）。
+          if (result.task && closeAsked.get(sessionId) === result.task) closeAsked.delete(sessionId)
           if (result.ok) void recordNotify(sessionId, 'task-done').catch(() => {})
         }
         try {
@@ -3932,7 +3934,7 @@ export function createTools(ctx) {
     {
       name: 'pdsh_issue',
       description:
-        '提问通道（替代 ask_user_question 的交互）：把问题与选项落盘，由右侧对话面板渲染成可点选的卡，用户回答后回写。action=ask 提问题（给 title/question/options[]/context，返回 id，模型应停下等用户在面板回答）；action=list 列问题（可 status=open|answered|closed）；action=get 取详情；action=answer 代写回答（一般由面板经 API 完成，模型读回时可用）；action=close 关闭已回答的问题。落 .pdsh/issues/，可被任务收尾蒸馏。',
+        '提问通道（替代 ask_user_question 的交互）：把问题与选项落盘，由右侧对话面板渲染成可点选的卡，用户回答后回写。action=ask 提问题（给 title/question/options[]/context，返回 id，模型应停下等用户在面板回答）；action=list 列问题（可 status=open|answered|closed）；action=get 取详情；action=answer 代写回答（一般由面板经 API 完成，模型读回时可用）；action=close 关闭已回答的问题。落 .pdsh/issues/，可被任务收尾蒸馏。options 每项写一句人话（不要传对象；传了也只会取 label/text/title/name/value 之一）。用户可以点选项，也可以自己在卡下方的输入框里写答案。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -3940,7 +3942,7 @@ export function createTools(ctx) {
           action: { type: 'string', description: 'ask | list | get | answer | close' },
           title: { type: 'string', description: 'action=ask：一句话标题。' },
           question: { type: 'string', description: 'action=ask：完整问题。' },
-          options: { type: 'array', items: { type: 'string' }, description: 'action=ask：可选项。' },
+          options: { type: 'array', items: { type: 'string' }, description: 'action=ask：可选项，每项一句人话（不要传对象）。用户也可以不选、直接在卡下方的输入框写答案。' },
           context: { type: 'string', description: 'action=ask：背景说明。' },
           id: { type: 'string', description: 'get/answer/close 用。' },
           answer: { type: 'string', description: 'action=answer：回答内容。' },
@@ -4758,6 +4760,23 @@ export function closeDirective({ task } = {}) {
 }
 
 /**
+ * 自动收尾的指令：任务已经做完了，把任务关掉。
+ *
+ * 与 `closeDirective` 的区别只在措辞：那条是「用户确认可以收尾」，这条是
+ * 「你自己刚说做完了，那就把它关掉」——用户报的「任务开了不收尾」正是
+ * no-work 轮次直接 return、任务永久悬挂导致的。收尾动作仍走同一条
+ * `pdsh_task_done`，不引入第二套收尾机制。
+ */
+export function autoCloseDirective({ task } = {}) {
+  return [
+    `[PowerDSH 自动收尾] 任务 ${task?.id ?? ''} 的目标已完成（你上一轮已声明没有待办），现在把它关掉。`,
+    `目标：${task?.goal || '（未填写）'}`,
+    '请立刻调用 `pdsh_task_done {summary, nodes}`：summary 一句话说明这次做到了什么，nodes 给 1-4 条中文记忆节点（标题/摘要/标签/正文）。',
+    '不要再扩展工作、不要再读文件，也不要反问要不要蒸馏——蒸馏是收尾的固定步骤。',
+  ].join('\n')
+}
+
+/**
  * Did the assistant end its turn by asking the user something?
  *
  * Auto-continue must PAUSE here, not queue another "keep going": the question is
@@ -5003,7 +5022,7 @@ export function continueBudget({ previous, taskId, wasAutonomous, maxRounds } = 
  *
  * @returns `{queue: false, why}` for any refusal, `{queue: true, rounds, maxRounds, why}` when a directive should be queued.
  */
-export function continueDecision({ activeTask, config, reason, rounds, askedUser, reflect, lastAssistant, continueMode, decisionCard } = {}) {
+export function continueDecision({ activeTask, config, reason, rounds, askedUser, reflect, lastAssistant, continueMode, decisionCard, closeAskedForTask } = {}) {
   // The session's continuation switch is off: the open task must take the
   // finish route (distill + pdsh_task_done), not wait for a round that will
   // never come. This outranks reflection — a forced continuation would push
@@ -5016,10 +5035,16 @@ export function continueDecision({ activeTask, config, reason, rounds, askedUser
   // 打开，等用户亲手回答；没有入队的指令，也就没有 TTL 会把它收尾或丢弃。
   // （continueMode=close 是用户亲手关的，压在它上面。）
   if (decisionCard === true) return { queue: false, why: 'awaiting-user', decisionCard: true }
-  // 事办完、没有可做的活：普通自动续推也不许再排——否则「无待办事项，结束」
-  // 之后还会 1/8 → 2/8 → 3/8 空转。反思路径的 no-work 在 reflectOnTurn 里已经
-  // 判过（不强制）；这里兜住非反思的普通续推。
-  if (isNoWorkTurn(lastAssistant, reason)) return { queue: false, why: 'no-work' }
+  // 事办完、没有可做的活：不再排续推——否则「无待办事项，结束」之后还会
+  // 1/8 → 2/8 → 3/8 空转。但任务还开着就不该永久悬挂（用户报的「任务开了
+  // 不收尾」）：干净收尾 + 明确说做完了 + 有活动任务 + 这次任务还没问过收尾，
+  // 就走收尾路线（close），让模型调 pdsh_task_done 把任务关掉。每任务只问一次
+  // （closeAskedForTask），避免收尾指令那一轮又被判成 no-work 无限重排。
+  if (isNoWorkTurn(lastAssistant, reason)) {
+    const canClose = Boolean(activeTask) && config?.autoCloseTask !== false && closeAskedForTask !== true
+    if (canClose) return { queue: true, why: 'auto-close', rounds: 0, round: 0, maxRounds: 0, kind: 'close' }
+    return { queue: false, why: 'no-work' }
+  }
   // Reflection takes the decision away from the gates: the turn ended with a
   // question or an error, so "waiting for the human" and "the round budget is
   // spent" are not reasons to stop — the fuse below is the only stop.
@@ -5560,6 +5585,7 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
     lastAssistant,
     decisionCard,
     continueMode: continueModeOf(sessionId),
+    closeAskedForTask: closeAsked.get(sessionId) === taskId,
   })
   // 排了续推就记下当时的概率，等下一轮用「有没有真的动手」校准它。
   if (decision.queue && reflect?.score) pendingScores.set(sessionId, reflect.score.p)
@@ -5629,7 +5655,9 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
           autoDebug.lastReason = 'task-closed'
           return
         }
-        const directive = decision.forced
+        const directive = decision.kind === 'close'
+          ? autoCloseDirective({ task: fresh.activeTask })
+          : decision.forced
           ? [reflectionDirective({ 
               task: fresh.activeTask,
               root,
@@ -5658,7 +5686,9 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
         // Consent by default: the directive waits in the queue for the user
         // to say yes. With continueConsent off the old behaviour returns — the
         // page delivers it right away.
-        const needConsent = proposalConsent({ config, kind: 'continue' })
+        // 自动收尾不走「等点头」：这一轮是模型自己明确说做完了（no-work），
+        // 收尾只是把已经结束的任务关掉（蒸馏+提交），不需要再问用户一次。
+        const needConsent = decision.kind === 'close' ? false : proposalConsent({ config, kind: 'continue' })
         const dedupeMs = Number(config?.continueDedupeMs ?? 60000)
         const queued = enqueueContinue(
           sessionId,
@@ -5667,7 +5697,7 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
             taskId,
             round: budget.round,
             ...stampContinue({}),
-            kind: 'continue',
+            kind: decision.kind === 'close' ? 'close' : 'continue',
             needConsent,
           },
           { dedupeMs },
@@ -5677,8 +5707,11 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
           autoDebug.lastReason = `deduped-${Math.round(dedupeMs / 1000)}s`
           return
         }
+        // 自动收尾每任务只问一次：这一轮是收尾指令，下一轮如果模型仍说做完了，
+        // closeAsked 记着已问过 → 不再重排，避免收尾指令空转成新循环。
+        if (decision.kind === 'close') closeAsked.set(sessionId, taskId)
         autoDebug.queued += 1
-        autoDebug.lastReason = `round-${budget.round} queued`
+        autoDebug.lastReason = decision.kind === 'close' ? 'auto-close queued' : `round-${budget.round} queued`
         lastSkipped.delete(sessionId)
         lastForced.delete(sessionId)
         // 续推要用户点头也是一种「需要你注意」：弹确认按钮时响一声。
@@ -6369,11 +6402,29 @@ function resolveRootSync(context) {
     const session = context?.agent?.session
     const live = hostCtx
     if (!session || !live) return undefined
+    // 切模型/重建 agent 时 `workingDirectory.get()` 与 workspaceRegistry 都可能
+    // 短暂拿不到该会话（同一段窗口曾让 guard 漏放原生工具，见 12-19 的结论）。
+    // 这里的回落是**必要**的：本函数是全部注入段（记忆/自定义指令/规则/待办/
+    // 桌面）唯一的取根入口，一旦返回 undefined，那些段全都变成空字符串——
+    // 用户看到的就是「切模型后提示词缺失」。agentRoots 由 rememberAgent 异步
+    // 回填，正好覆盖这段窗口。
+    const sid = session.id ?? session.header?.id
+    const remembered = sid ? agentRoots.get(sid) : undefined
     let cwd
     try {
       cwd = live.workingDirectory?.get?.(session)
     } catch {
       cwd = undefined
+    }
+    if (!cwd) {
+      let members = []
+      try {
+        const workspaces = live.workspaceRegistry?.list?.() ?? []
+        members = workspaces.filter((w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(session.id))
+      } catch {
+        members = []
+      }
+      return members[0]?.path ?? remembered
     }
     let workspaces = []
     try {
@@ -6384,7 +6435,6 @@ function resolveRootSync(context) {
     // Same rule as resolveSessionRoot: the directory the session runs in wins
     // over a stale membership left behind by an earlier workspace.
     const members = workspaces.filter((w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(session.id))
-    if (!cwd) return members[0]?.path
     const cleanPath = (w) => String(w?.path ?? '').replace(/[\\/]+$/, '')
     const under = (w) => {
       const p = cleanPath(w)
@@ -6395,7 +6445,7 @@ function resolveRootSync(context) {
     const member = byLength.find((w) => members.includes(w))
     if (member?.path) return member.path
     if (byLength[0]?.path) return byLength[0].path
-    return members[0]?.path ?? cwd
+    return members[0]?.path ?? remembered ?? cwd
   } catch {
     return undefined
   }

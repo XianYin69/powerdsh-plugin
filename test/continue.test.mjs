@@ -8,6 +8,7 @@ import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  autoCloseDirective,
   continueBudget,
   continueDecision,
   continueQueueVerdict,
@@ -413,6 +414,57 @@ describe('detectPromise (给了建议却没动手)', () => {
     const errNoWork = reflectOnTurn({ lastAssistant: '没有未完成事项。', reason: 'error', config: DEFAULT_CONFIG })
     assert.equal(errNoWork.unfulfilled, true, 'error 不能靠文案脱身')
     assert.equal(errNoWork.why, 'turn-error')
+  })
+
+  test('任务做完了就自动收尾，不把任务永久挂着（用户报的「任务开了不收尾」）', () => {
+    const done = '无待办事项，全部改完，测试通过，结束。'
+    const decision = continueDecision({
+      activeTask: task,
+      config: DEFAULT_CONFIG,
+      reason: 'completed',
+      rounds: 1,
+      lastAssistant: done,
+    })
+    assert.equal(decision.queue, true, '有任务 + 说做完了 => 走收尾，而不是停下')
+    assert.equal(decision.kind, 'close')
+    assert.equal(decision.why, 'auto-close')
+    // 同一任务只问一次收尾：问过就不再重排，避免收尾指令空转成新循环
+    const again = continueDecision({
+      activeTask: task,
+      config: DEFAULT_CONFIG,
+      reason: 'completed',
+      rounds: 1,
+      lastAssistant: done,
+      closeAskedForTask: true,
+    })
+    assert.deepEqual(again, { queue: false, why: 'no-work' })
+    // 关掉开关退回旧行为（任务挂着等手动收尾）
+    const off = continueDecision({
+      activeTask: task,
+      config: { ...DEFAULT_CONFIG, autoCloseTask: false },
+      reason: 'completed',
+      rounds: 1,
+      lastAssistant: done,
+    })
+    assert.deepEqual(off, { queue: false, why: 'no-work' })
+    // 没有活动任务就没有可收的，仍然不排
+    const none = continueDecision({
+      activeTask: null,
+      config: DEFAULT_CONFIG,
+      reason: 'completed',
+      rounds: 1,
+      lastAssistant: done,
+    })
+    assert.deepEqual(none, { queue: false, why: 'no-work' })
+  })
+
+  test('autoCloseDirective 指向 pdsh_task_done 且要求给节点', () => {
+    const text = autoCloseDirective({ task })
+    assert.match(text, /PowerDSH 自动收尾/)
+    assert.match(text, /task-007/)
+    assert.match(text, /pdsh_task_done/)
+    assert.match(text, /nodes/)
+    assert.match(text, /不要反问要不要蒸馏/)
   })
 
   test('the label is human, and the directive carries it', () => {

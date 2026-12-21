@@ -489,6 +489,15 @@ describe('reflectionDirective (反思续推说什么)', () => {
     assert.doesNotMatch(text, /\n\s*\n\s*\n/)
   })
 
+  test('demands real work, not a polished empty conclusion', () => {
+    const text = reflectionDirective({ root, round: 1, maxRounds: 12, why: 'promise' })
+    assert.match(text, /逐条核对该做的事项/)
+    assert.match(text, /一条都不能省/)
+    assert.match(text, /可复核的实证/)
+    assert.match(text, /金玉其外败絮其中/)
+    assert.doesNotMatch(text, /不要复述过程/)
+  })
+
   test('survives no task, no reason and unknown pressure', () => {
     const text = reflectionDirective({ root, round: 1, maxRounds: 12 })
     assert.match(text, /没有开任务/)

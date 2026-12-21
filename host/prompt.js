@@ -14,7 +14,7 @@ import path from 'node:path'
 
 import { dshHome, estimateTokens, exists, isGlobalScope, pdshDir, writeText } from './core.js'
 
-export const PROMPT_CAP_TOKENS = 800
+export const PROMPT_CAP_TOKENS = 3000
 export const MODE_CAP_TOKENS = 600
 export const MAX_PROMPT_CHARS = 120000
 /** 任何模式下都允许的工具：问用户、以及 PowerDSH 自己的编排工具。 */

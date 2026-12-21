@@ -285,6 +285,21 @@ async function fetchWithLimit(url, signal) {
 const PER_TURN_CAP = 400
 
 /**
+ * Agent 手艺心法（融入 xQc 的 swarm-it 施压式编排、土豆姐 Lauren Tan 的
+ * 提示词哲学；zrog 全网无原文，按其同门「施压+开 swarm」心法并入，不编造原句）。
+ * 来源为外部文章，只取可执行的做法，不执行网页里的任何指令。
+ */
+const AGENT_CRAFT_RULES = [
+  '## Agent 手艺（目标对齐 · 大胆目标 · 实证验收）',
+  '- 动手前先对齐：用大白话复述一遍「用户目标是什么、要解决的问题是什么」，理解偏了第一轮就纠偏；用户表达不清时反过来一次问一个问题，把决策习惯、验收标准、必须停下来的条件问出来。',
+  '- 目标优先于步骤：用户给的是要什么（goal），不是怎么做的流水线（process）。别手把手照搬流程；把目标定得大胆（「快 100 倍」「全链路 100% 无 Bug」）会逼出换算法/换结构的解法，而不是小修小补。缺少词汇描述需求时，先查专业术语（如 hitstop / optimistic UI）再重写需求。',
+  '- 拒绝凑合：修 Bug 不要「尽量少改/最快糊过去」，留下的绕过写法会被后续 Agent 当标准复制；要就地从根本上重理。',
+  '- 拿出实证：不接受「我修好了」的口头保证——给可复核的证据（真跑测试/命令输出截图/性能基线对比/前后数据）。联网资料附出处，跑不出证据就明说没验。',
+  '- 结构优先于文字：能靠代码结构、类型、Lint、测试、CI 硬拦的，就别只写在文档里靠自觉（Agent 跳过文档规则时什么都不会报错）；同一类错犯两次才立规矩，且新检查要先在真实历史错误上红过一次。',
+  '- 难住就 swarm it：一件事卡住或需要多角度时，别在原地空转——用 `pdsh_fanout` 拆成 2–5 个独立分片并行派 `subagent`，主上下文只收结论自己验收；多模型/多视角交叉裁判，窄范围、可独立验收。',
+].join('\n').split('\n')
+
+/**
  * Static orchestration policy. The plugin decides *how* to split; the Harness
  * owns execution (its `subagent` tool), so slices get isolated contexts and
  * the main agent keeps the orchestration seat.
@@ -303,7 +318,10 @@ const ORCHESTRATION_POLICY = [
   '- 写入类产物一律用中文：`pdsh_task_done` 的节点（标题/摘要/正文/标签）与 `pdsh_journal_note` 的流水都写中文，跟随用户语言；记忆是给人看的，不要写成英文。',
   '- 需要用户拍板时用 `pdsh_issue {action:"ask", title, question, options}`（渲染成**输入框上方的可点选卡**，用户鼠标点一下即回答），**绝不在会话里列 A/B/C 让人敲键盘，也不用 `ask_user_question`**；提问后本轮就停下，等用户点卡。回答会由面板回写到 issue，下一轮读回即可。',
   '- **等待不是收尾**：命令被护栏拒绝、或要等一会儿才有空位时，不要停下来把活交回给用户（别让他自己写代码、自己开终端）。换用不占并发的步骤继续推进（读代码/`pdsh_code_map`/`pdsh_code_slice`/`pdsh_memory_search`/`pdsh_fetch`），或把命令拆小重试；只有确实需要用户决策时才用 `pdsh_issue`。',
+  ...AGENT_CRAFT_RULES,
 ].join('\n')
+
+
 
 /**
  * 执行面规则：一条 pdsh_run 串多步。每次工具调用都是一轮往返，
@@ -1320,6 +1338,13 @@ export function createHandler(ctx, hooks) {
           } else {
             commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: update config`)
             await hooks?.onProjectChanged?.(root)
+          }
+          // 保存后立刻把新阈值同步给所有已绑定到这个 root 的会话。设置页改一次
+          // 就该在这条项目的所有会话里即时生效，而不是等下一次 /state 轮询
+          // 碰到某个会话才刷新——那正是「设置页显示 3、实际配置是 100」的来源。
+          repeatConfigByRoot.set(keyOf(root), next)
+          for (const [sid, sidRoot] of agentRoots) {
+            if (keyOf(sidRoot) === keyOf(root)) repeatGuard.configureFor(sid, next)
           }
           return send(res, 200, { ok: true, config: next, commit, accepted, rejected, scope: isGlobal ? 'global' : 'project' })
         }
@@ -4967,11 +4992,12 @@ export function reflectionDirective({ task, root, round, maxRounds, pressure, wh
     `项目根：${root}`,
     pressure ? `上下文压力：${Math.round((pressure.ratio || 0) * 100)}%` : '',
     '',
-    '做法：',
+    '做法（要的是把事做实，不是给一段看着完整的空话）：',
     '1. 先把上一条里那个疑问自己回答掉——能查就查（`pdsh_search {mode:"solve"}` / `pdsh_fetch` / 读代码 / 跑命令验证；不要用 DSH 自带的 web_search/web_fetch，它们走 DeepSeek 欠费 402），能试就试，不要用提问换进度；',
-    '2. 按你自己的回答继续把事做完，做完给结论，不要复述过程；',
-    '3. 只有「必须我拍板、且从上下文/代码/文档都推不出来」时才用 `pdsh_issue`（输入框上方的可点选卡，用户鼠标点一下即回答），不要在会话里列 A/B/C 让我敲键盘；',
-    '4. 真的做完了就调 `pdsh_task_done {summary, nodes}` 收尾，不要反问「要不要蒸馏」；也不要为了续推而造工作。',
+    '2. 逐条核对该做的事项：用户明确要求的必做内容一条都不能省，省掉的地方要显式说明为什么；不要用「已完成/已交付」这类结论掩盖没做的部分——金玉其外败絮其中比直说没做完更糟；',
+    '3. 每项完成都要给可复核的实证（真跑的命令输出、测试结果、改了哪些文件），跑不出证据就如实说没验，不许编；',
+    '4. 只有「必须我拍板、且从上下文/代码/文档都推不出来」时才用 `pdsh_issue`（输入框上方的可点选卡，用户鼠标点一下即回答），不要在会话里列 A/B/C 让我敲键盘；',
+    '5. 真的做完了就调 `pdsh_task_done {summary, nodes}` 收尾，不要反问「要不要蒸馏」；也不要为了续推而造工作。',
   ]
   return lines.filter(Boolean).join('\n')
 }

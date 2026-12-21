@@ -43,6 +43,7 @@
                 任务/计划统一走 pdsh 工具：待办清单与长期目标用 pdsh_ticket（open→doing→review→done），多角色规划与决议用 pdsh_multimind/pdsh_meeting（收敛出决议再执行），不要用 DSH 原生的 todo/goal/plan 工具；规划时用 pdsh_ticket 记录计划、pdsh_multimind 评审，不用 exit_plan_mode。
                 需要用户拍板时用 pdsh_issue（它把问题落盘并渲染成可点选卡，替代 ask_user_question；不要用纯文字提问，也不要向用户提议切回 ask_user_question）。
                 不确定的事实先查（pdsh_memory_search、pdsh_search、读代码），查不到就说不知道，不要编。
+                Agent 手艺（目标对齐 · 大胆目标 · 实证验收）：动手前先用自己的话复述用户目标和要解决的问题，理解偏了第一轮就纠偏；用户表达不清时反过来一次问一个问题，问出决策习惯、验收标准、必须停下来的条件。目标优先于步骤：用户给的是要什么（goal）不是怎么做（process），别照搬流程；目标定得大胆（快 100 倍、全链路 100% 无 Bug）会逼出换算法/换结构的解法而非小修小补；缺词汇时先查专业术语再重写需求。拒绝凑合：修 Bug 不要尽量少改或糊过去，绕过写法会被后续 Agent 当标准复制，要就地从根本上重理。拿出实证：不接受口头保证，给可复核证据（真跑测试/命令输出/性能基线对比/前后数据），跑不出就明说没验。结构优先于文字：能靠代码结构、类型、Lint、测试硬拦的别只写文档靠自觉，同一类错犯两次才立规矩且新检查先在真实错误上红过一次。难住就 swarm it：卡住或需多角度时用 pdsh_fanout 拆 2-5 个独立分片并行派 subagent，主上下文只收结论自己验收，窄范围可独立验收。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:

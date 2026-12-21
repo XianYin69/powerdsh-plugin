@@ -3578,6 +3578,9 @@ window.__ModuleLoader__.load({
                   } catch (error) {
                     return release()
                   }
+                  // 决策卡答复（issue-answer）是用户主动提交的，不必等 150ms
+                  // 让输入框动画走完——点卡即送回，避免「答复还要排队」的观感。
+                  var settle = next.kind === 'issue-answer' ? 0 : 150
                   setTimeout(function () {
                     if (disposed) return release()
                     try {
@@ -3588,7 +3591,7 @@ window.__ModuleLoader__.load({
                     apiPost('continue.ack', { session: sessionId })
                       .catch(function () {})
                       .then(release)
-                  }, 150)
+                  }, settle)
                 })
                 .catch(release)
             }
@@ -4192,7 +4195,7 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 2) saveConfig({ repeatThinkingMinRepeats: Math.floor(parsed) })
                   }, { width: 80 })),
-                  row(t('settings.repeatRecoveryMax'), numberInput(config.repeatRecoveryMaxRounds ?? 3, function (value) {
+                  row(t('settings.repeatRecoveryMax'), numberInput(config.repeatRecoveryMaxRounds ?? status.repeat?.recoveryMax ?? 3, function (value) {
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ repeatRecoveryMaxRounds: Math.floor(parsed) })
                   }, { width: 80 })),

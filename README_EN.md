@@ -159,7 +159,7 @@ Memory is not a log. **Node count is a cost, not an achievement** — these mech
 
 - **Rules**: `.pdsh/rules/*.md` (project), `~/.dsh/powerdsh/rules/*.md` (global), plus mode-level directories; merged in a fixed order and truncated by `rulesTokens` (default 900). Rules that do not fit are named explicitly in the injected footer and reported by `pdsh_doctor` — an over-budget rule silently stops applying.
 - **Workflows**: `.pdsh/workflows/<name>.md`; only a short index is injected, bodies are fetched with `pdsh_workflow`. The same workflow is registered as a `/workflow` slash command.
-- **Custom prompts**: project `.pdsh/prompt.md` + global `~/.dsh/powerdsh/prompt.md` merge into an injected section (budget `customPromptTokens`, default 800). `pdsh_prompt` manages all of this.
+- **Custom prompts**: project `.pdsh/prompt.md` + global `~/.dsh/powerdsh/prompt.md` merge into an injected section (budget `customPromptTokens`, default 3000). `pdsh_prompt` manages all of this.
 - **Modes**: `.pdsh/modes/<name>.md` with frontmatter (`temperature` / `topP` / `maxTokens` / `reasoningEffort` / `tools`); mode parameters override project parameters and are actually applied through the host's `agent/request` waterfall.
 
 ### Meeting room, tickets, and memory
@@ -237,7 +237,7 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `codingMode` | `true` | Offline code-map/slice token savings and ledger. |
 | `codeMapMaxChars` / `codeSliceMaxChars` | `6000` / `4000` | Return caps for map and slice. |
 | `computerMode` / `computerBudget` | `true` / `40` | Desktop guardrails and screenshot budget. |
-| `customPrompt` / `customPromptTokens` | `true` / `800` | Custom prompt injection and per-level budget. |
+| `customPrompt` / `customPromptTokens` | `true` / `3000` | Custom prompt injection and per-level budget. |
 | `mode` / `modePromptTokens` | `""` / `600` | Active mode name and role-definition budget. |
 | `modelTemperature` / `modelTopP` / `modelMaxTokens` / `modelReasoningEffort` | `""` / `""` / `0` / `""` | Session model parameters; empty or 0 means no override. |
 | `journalTurns` / `journalTurnMaxChars` | `true` / `4000` | Record turns to the journal and the per-turn cap. |

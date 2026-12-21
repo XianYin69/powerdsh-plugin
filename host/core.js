@@ -157,7 +157,9 @@ export const DEFAULT_CONFIG = {
   // 用户自定义提示词（.pdsh/prompt.md 与 ~/.dsh/powerdsh/prompt.md）注入开关。
   customPrompt: true,
   // 自定义指令每级允许的 token 预算（超了按行截断并标注）。
-  customPromptTokens: 800,
+  // 800 太小：用户写的「必须内容不许省」这类规则落在后半段会被整段砍掉，
+  // 模型拿到的提示词是残缺的——这正是「金玉其外败絮其中」的提示词根因。
+  customPromptTokens: 3000,
   // 当前模式（.pdsh/modes/<name>.md）；空 = 没有模式。
   mode: '',
   // 模式角色定义的 token 预算。

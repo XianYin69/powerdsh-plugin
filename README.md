@@ -205,7 +205,7 @@ note: 重启后复查
 | `soundPreset` | `chime` | 内置音效：`chime` / `bell` / `click` / `pop` / `custom`（用浏览器里上传的自定义音频）/ `none`。合成音走 Web Audio，不打包音频文件 |
 | `soundVolume` | `0.5` | 提示音音量 `0..1`（0 静音）。内置合成音与自定义音频都按它播放 |
 | `customPrompt` | `true` | 用户自定义提示词注入开关：项目 `.pdsh/prompt.md` + 全局 `~/.dsh/powerdsh/prompt.md` 合并成 `powerdsh:custom` 段；没有文件时空字符串 |
-| `customPromptTokens` | `800` | 自定义指令每级的 token 预算；超了按行截断并标注 |
+| `customPromptTokens` | `3000` | 自定义指令每级的 token 预算；超了按行截断并标注 |
 | `mode` | `（空）` | 当前模式名，对应 `.pdsh/modes/<name>.md`（frontmatter 的角色定义 + 参数 + 工具白名单） |
 | `modePromptTokens` | `600` | 模式角色定义的 token 预算 |
 | `modelTemperature` | `（空）` | 会话 temperature（0..2）；空 = 不覆盖。模式里的同名参数优先 |
@@ -335,7 +335,7 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 
 用户自己的指令与「模式」直接写进系统提示，模型参数真正下发生效（全部本地文件，不联网）：
 
-- **自定义指令（两级）**：项目 `.pdsh/prompt.md` + 全局 `~/.dsh/powerdsh/prompt.md`，合并注入 `powerdsh:custom` 段；每级预算 `customPromptTokens`（默认 800 tokens），超了按行截断并标注。没有文件时这一段是空字符串。
+- **自定义指令（两级）**：项目 `.pdsh/prompt.md` + 全局 `~/.dsh/powerdsh/prompt.md`，合并注入 `powerdsh:custom` 段；每级预算 `customPromptTokens`（默认 3000 tokens），超了按行截断并标注。没有文件时这一段是空字符串。
 - **模式（modes）**：`.pdsh/modes/<name>.md`，frontmatter 支持 `name / description / temperature / topP / maxTokens / reasoningEffort / tools`，正文是角色定义；项目配置 `mode` 指向当前模式，模式里的参数**优先于**项目参数（Kilo Code 的 custom modes 就是这个形状）。
 - **模型参数**：`modelTemperature` / `modelTopP` / `modelMaxTokens` / `modelReasoningEffort`（空串或 0 = 不覆盖）。它们通过宿主的 `agent/request` 瀑布并入请求 config——是真正下发，不是在提示里假装。
 - **工具限制**：模式写了 `tools` 就是白名单，走 `ctx.tools.guard` 强制；`pdsh_*` 与 `ask_user_question` 永远放行；宿主没有 guard 时退化为提示层约束，注入段里写明同一份清单。

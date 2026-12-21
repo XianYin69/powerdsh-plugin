@@ -13,6 +13,7 @@ import {
   globalPromptPath,
   listModes,
   modeToolAllowed,
+  PROMPT_CAP_TOKENS,
   parseMode,
   projectPromptPath,
   readCustomPrompts,
@@ -36,6 +37,15 @@ test('capText: under budget is verbatim, over budget truncates by line and says 
   assert.equal(long.truncated, true)
   assert.match(long.note, /已按行截断/)
   assert.equal(capText('   ', 100).text, '')
+})
+
+test('default prompt cap fits a real global prompt instead of truncating half of it', () => {
+  // 用户实测全局 prompt.md 约 1860 tokens；旧预算 800 会把后半段（含
+  // 「必须内容不许省」这类规则）整段砍掉，模型拿到的是残缺提示词。
+  assert.ok(PROMPT_CAP_TOKENS >= 1800, `cap ${PROMPT_CAP_TOKENS} too small`)
+  const lines = Array.from({ length: 60 }, (_, i) => '全局工作准则第 ' + i + ' 条：必须内容不许省，做完要自检。')
+  const capped = capText(lines.join('\n'), PROMPT_CAP_TOKENS)
+  assert.equal(capped.truncated, false, 'a 1800-token-scale prompt should fit under the new cap')
 })
 
 test('parseMode reads frontmatter (params + tools) and keeps the role body', () => {

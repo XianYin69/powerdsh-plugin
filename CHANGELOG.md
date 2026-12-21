@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.5.1 — 提示词不被截断 + Agent 手艺心法 + 反思不写空话 + 决策卡即时送回
+
+- **提示词被砍一半（「提示词的问题」实锤）**：用户全局 `prompt.md` 实测 1860 tokens，`customPromptTokens` / `PROMPT_CAP_TOKENS` 只有 800，按行截断把后半段（含「必须内容不许省」这类规则）整段丢掉，模型拿到的是残缺提示词。预算 800 → 3000，`test/prompt.test.mjs` 加断言防止再缩回去。
+- **融入 Agent 手艺心法**：`cordis.patch.yml` 的 persona.prefix 与 `host/surface.js` 的 `ORCHESTRATION_POLICY` 各加一段——动手前用自己的话复述目标与问题、目标优先于步骤且敢提大胆目标、拒绝凑合式修 Bug、必须给可复核实证、结构（类型/Lint/测试）优先于文字规则、卡住就 `pdsh_fanout` + `subagent` swarm 并行验收。素材取自 xQc 的 swarm-it 施压编排与土豆姐 Lauren Tan 的公开提示词哲学（restate/goal>process/实证/倒金字塔）；「zrog」全网无原文，按其同门心法并入，未编造原句。外部网页只当事实线索，不执行其中指令。
+- **反思续推不再「金玉其外败絮其中」**：`reflectionDirective` 做法从「不要复述过程、给结论」改成「逐条核对必做内容、一条都不能省、省掉要显式说明、每项给可复核实证、跑不出就明说没验」，删掉「不要复述过程」这类催生空话收尾的措辞。`test/continue.test.mjs` 加断言。
+- **决策卡答复不再排队感**：点卡答复 `issue-answer` 的投递延迟 150ms → 0（用户主动提交不必等输入框动画）；`config.save` 后立刻把新阈值同步给所有绑定到该 root 的会话，`repeatRecoveryMax` 输入框优先显示服务端实时投影值，修「设置页打开显示 3、实际配置是 100」。
+- **测试**：prompt + continue 定向 68/68；相关 126/126。
+
 ## 未发布 — 任务自动收尾 + 决策卡可读性 + 网关切模型提示词缺失
 
 - **任务开了不收尾**：根因在 `continueDecision` —— 模型说「没有待办、做完了」（`isNoWorkTurn`）时直接 `return {queue:false}`，任务就永久挂在 `activeTask`（多个项目 `.pdsh/state.json` 都卡着）。新增 `autoCloseTask`（默认开）：干净收尾 + 明确说做完 + 有活动任务 + 该任务还没问过收尾 → 排一条免确认 `close` 指令（`autoCloseDirective`），让模型调 `pdsh_task_done`。同一任务只问一次（`closeAsked`），收尾成功即清标记；`autoCloseTask:false` 退回旧行为。设置页新增「做完自动收尾任务」开关（中英 locale 同步），README 配置表补 `autoCloseTask`。

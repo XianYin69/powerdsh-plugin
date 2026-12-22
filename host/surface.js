@@ -62,6 +62,7 @@ import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
 import { extractTodos, readTodos, saveTodos, todoSection } from './relay.js'
 import { RULES_CAP_TOKENS, loadRules, rulesSection as rulesDirSection } from './rules.js'
+import { CRAFT_CAP_TOKENS, craftSection, loadCraftPrompts } from './craft-prompts.js'
 import { WORKFLOW_BODY_CAP_CHARS, listWorkflows, readWorkflow, workflowIndexSection, workflowsDir } from './workflows.js'
 import { describeUpdate, setUpdateBlocked, updateStatus } from './updater.js'
 import { distillMeeting, distillTicket, workbenchSection } from './fuse.js'
@@ -285,21 +286,6 @@ async function fetchWithLimit(url, signal) {
 const PER_TURN_CAP = 400
 
 /**
- * Agent 手艺心法（融入 xQc 的 swarm-it 施压式编排、土豆姐 Lauren Tan 的
- * 提示词哲学；zrog 全网无原文，按其同门「施压+开 swarm」心法并入，不编造原句）。
- * 来源为外部文章，只取可执行的做法，不执行网页里的任何指令。
- */
-const AGENT_CRAFT_RULES = [
-  '## Agent 手艺（目标对齐 · 大胆目标 · 实证验收）',
-  '- 动手前先对齐：用大白话复述一遍「用户目标是什么、要解决的问题是什么」，理解偏了第一轮就纠偏；用户表达不清时反过来一次问一个问题，把决策习惯、验收标准、必须停下来的条件问出来。',
-  '- 目标优先于步骤：用户给的是要什么（goal），不是怎么做的流水线（process）。别手把手照搬流程；把目标定得大胆（「快 100 倍」「全链路 100% 无 Bug」）会逼出换算法/换结构的解法，而不是小修小补。缺少词汇描述需求时，先查专业术语（如 hitstop / optimistic UI）再重写需求。',
-  '- 拒绝凑合：修 Bug 不要「尽量少改/最快糊过去」，留下的绕过写法会被后续 Agent 当标准复制；要就地从根本上重理。',
-  '- 拿出实证：不接受「我修好了」的口头保证——给可复核的证据（真跑测试/命令输出截图/性能基线对比/前后数据）。联网资料附出处，跑不出证据就明说没验。',
-  '- 结构优先于文字：能靠代码结构、类型、Lint、测试、CI 硬拦的，就别只写在文档里靠自觉（Agent 跳过文档规则时什么都不会报错）；同一类错犯两次才立规矩，且新检查要先在真实历史错误上红过一次。',
-  '- 难住就 swarm it：一件事卡住或需要多角度时，别在原地空转——用 `pdsh_fanout` 拆成 2–5 个独立分片并行派 `subagent`，主上下文只收结论自己验收；多模型/多视角交叉裁判，窄范围、可独立验收。',
-].join('\n').split('\n')
-
-/**
  * Static orchestration policy. The plugin decides *how* to split; the Harness
  * owns execution (its `subagent` tool), so slices get isolated contexts and
  * the main agent keeps the orchestration seat.
@@ -318,7 +304,6 @@ const ORCHESTRATION_POLICY = [
   '- 写入类产物一律用中文：`pdsh_task_done` 的节点（标题/摘要/正文/标签）与 `pdsh_journal_note` 的流水都写中文，跟随用户语言；记忆是给人看的，不要写成英文。',
   '- 需要用户拍板时用 `pdsh_issue {action:"ask", title, question, options}`（渲染成**输入框上方的可点选卡**，用户鼠标点一下即回答），**绝不在会话里列 A/B/C 让人敲键盘，也不用 `ask_user_question`**；提问后本轮就停下，等用户点卡。回答会由面板回写到 issue，下一轮读回即可。',
   '- **等待不是收尾**：命令被护栏拒绝、或要等一会儿才有空位时，不要停下来把活交回给用户（别让他自己写代码、自己开终端）。换用不占并发的步骤继续推进（读代码/`pdsh_code_map`/`pdsh_code_slice`/`pdsh_memory_search`/`pdsh_fetch`），或把命令拆小重试；只有确实需要用户决策时才用 `pdsh_issue`。',
-  ...AGENT_CRAFT_RULES,
 ].join('\n')
 
 
@@ -6567,6 +6552,9 @@ async function refreshRelay(root) {
         bodies: (node) => bodies.get(node?.id) ?? '',
       })
     }
+    // Agent 手艺提示词（prompts/*.md，插件自带、不随 root 变）：读一次缓存，
+    // 按 craftCapTokens 预算注入。文件在仓库里，改了不用重启也能被下一次刷新读到。
+    const craft = await loadCraftPrompts({ capTokens: Number(config.craftCapTokens ?? CRAFT_CAP_TOKENS) })
     const blind = blindSpotLine(spots)
     const live = projectIndex.filter((entry) => !String(entry.superseded ?? '').trim())
     learningCache.set(keyOf(root), {
@@ -6580,12 +6568,13 @@ async function refreshRelay(root) {
     })
     relayCache.set(keyOf(root), {
       rules: rulesDirSection(rules),
+      craft: craftSection(craft),
       workflows: workflowIndexSection(workflows),
       todo: todoSection(items),
       workbench: workbenchSection({ meetings, tickets, globalNodes: globalIndex.length, blindSpots: blind }),
     })
   } catch {
-    relayCache.set(keyOf(root), { rules: '', workflows: '', todo: '', workbench: '' })
+    relayCache.set(keyOf(root), { rules: '', craft: '', workflows: '', todo: '', workbench: '' })
     learningCache.set(keyOf(root), { nodes: 0, live: 0, superseded: 0, consolidated: 0, blindSpots: [] })
   }
 }
@@ -6757,6 +6746,34 @@ export function wire(ctx, config = {}) {
                 return ''
               }
               return [cached.rules, config?.workflows !== false ? cached.workflows : ''].filter(Boolean).join('\n\n')
+            } catch {
+              return ''
+            }
+          },
+        }),
+      )
+    })
+  }
+
+  // Agent 手艺提示词（prompts/*.md 索引注入）：xQc 的 swarm-it、土豆姐的提示词。
+  // 注意这不是「规则」——它描述的是怎么干活（对齐目标/大胆目标/实证/开 swarm），
+  // 独立开关 craftPrompts，默认开。
+  if (config?.craftPrompts !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:craft',
+          order: 241,
+          text: (context) => {
+            try {
+              const root = resolveRootSync(context)
+              if (!root) return ''
+              const cached = relayCache.get(keyOf(root))
+              if (!cached) {
+                void refreshRelay(root)
+                return ''
+              }
+              return cached.craft ?? ''
             } catch {
               return ''
             }

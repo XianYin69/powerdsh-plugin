@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.5.3 — Agent 手艺提示词做成文件、注入段索引
+
+- **心法从「硬编码摘要」改成「md 文件 + 索引注入」**：新建 `prompts/xqc-swarm-it.md`（照抄 xQc 的辱骂式施压原文 + SWARM IT 心法）与 `prompts/poteto-prompts.md`（土豆姐的公开提示词原文：restate / 反向采访 / /bro 说人话 / learn new words / goal>process / 实证验收 / 规则写进结构 / 先深后并行）。之前是压成 6 条 bullet 塞进 `ORCHESTRATION_POLICY`——那正是土豆姐批评的「往文档塞规则、跳过不报错」。
+- **仿照 rules 机制**：新增 `host/craft-prompts.js`（读 `prompts/*.md` → 按 `craftCapTokens` 预算合并 → 标注每个文件整段/部分/没进注入），`host/surface.js` 新增 `powerdsh:craft` 注入段，返回 `craftSection()` 并在标题里索引来源文件；`refreshRelay` 里加载并缓存。配置新增 `craftPrompts`（默认开）、`craftCapTokens`（默认 2000）。
+- **发布带上文件**：`package.json` 的 `files` 加 `prompts`。
+- **测试**：`test/craft-prompts.test.mjs` 6 例（读到两个文件、注入段索引来源、保留原文辱骂段、预算截断标注、缺目录不崩）；wiring 段列表加 `powerdsh:craft`。全量 952/953（1 skip）、accept 130/130。
+
 ## 0.5.2 — max-tokens 截断自动补完
 
 - **自动重试对「输出 token 上限截断」从不生效**：根因是 `pdsh_retry` 只挂 `agent/request-error`（请求报错），而「回答被截断」是模型正常返回、`turn/end.reason.kind === 'max-tokens'`（DSH `dsh-agent-loop` 确认），两者不对口，配置开得再对也不触发。

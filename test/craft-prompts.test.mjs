@@ -45,6 +45,20 @@ describe('craft-prompts (索引片段注入)', () => {
     assert.equal(craftSection(null), '')
   })
 
+  test('groups 逐人开关：只留启用的分组，全关返回空串', async () => {
+    const entries = await loadCraftIndex()
+    const onlyXqc = craftSection(entries, { groups: ['xqc'] })
+    assert.match(onlyXqc, /### xQc（xqcstack）/)
+    assert.doesNotMatch(onlyXqc, /### 土豆姐/)
+    const onlyPoteto = craftSection(entries, { groups: ['poteto'] })
+    assert.match(onlyPoteto, /### 土豆姐（poteto \/ pstack）/)
+    assert.doesNotMatch(onlyPoteto, /### xQc/)
+    assert.equal(craftSection(entries, { groups: [] }), '')
+    const both = craftSection(entries, { groups: ['xqc', 'poteto'] })
+    assert.match(both, /### xQc（xqcstack）/)
+    assert.match(both, /### 土豆姐（poteto \/ pstack）/)
+  })
+
   test('loadCraftPrompts 给索引文本并如实报告截断', async () => {
     const r = await loadCraftPrompts({ capTokens: CRAFT_CAP_TOKENS })
     assert.equal(typeof r.text, 'string')

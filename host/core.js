@@ -94,6 +94,9 @@ export const DEFAULT_CONFIG = {
   rulesTokens: 900,
   // Agent 手艺提示词（prompts/*.md：xQc swarm-it、土豆姐提示词）注入（默认开）。
   craftPrompts: true,
+  // 逐人开关（设置页「附加功能」）：开=注入那个人的索引片段，关=不注入。
+  craftXqc: true,
+  craftPoteto: true,
   // 手艺提示词的索引片段 token 预算（67 条 name+description 约 2000；原文在 prompts/，按需读）。
   craftCapTokens: 2400,
   // 工作流索引注入（.pdsh/workflows/*.md 的名字 + 一行说明；正文按需 pdsh_workflow 取）。

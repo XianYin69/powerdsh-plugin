@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.5.6 — 设置页「附加功能」：手艺提示词逐人开关
+
+- **设置页新增「附加功能」分组**：顶部引用《百万英镑》经典台词「这得加不少钱，先生。」（The Million Pound Note, 1954）——附加功能，得加不少钱。
+- **手艺提示词注入做成逐人开关**：`craftXqc` / `craftPoteto`（默认开）分别控制 xQc（xqcstack）与土豆姐（poteto / pstack）两组索引片段的注入；开=注入、关=不注入，全关时 `powerdsh:craft` 注入段为空串。改动走 config.save，下一次 refreshRelay 生效，不用重启。`craftPrompts` 仍是总闸，另附索引预算 `craftCapTokens` 输入框。
+- **注入回到 host 动态段**：0.5.5 把索引静态写进了 `cordis.patch.yml` 的 persona 前缀，开关管不到它；本版把静态块删掉，恢复 `powerdsh:craft`（order 241）动态注入段，由项目配置驱动。`craftSection()` / `loadCraftPrompts()` 新增 `groups` 过滤参数。
+- **测试**：`craft-prompts.test.mjs` 增加逐人开关断言（只留启用的分组/全关空串）；`wiring.test.mjs` 注入段清单补回 `powerdsh:craft`。
+
 ## 0.5.5 — 手艺提示词：全量原文 + persona 只注索引
 
 - **原文全量落地**：`prompts/xqc/` 7 个 skill（xqcstack 全套）、`prompts/poteto/` 60 个 skill（pstack 全套），共 67 份 SKILL.md 原文，一个字没删。新增 `prompts/<group>/` 目录结构，删掉之前合并的两份 md。

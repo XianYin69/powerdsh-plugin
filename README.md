@@ -190,7 +190,8 @@ note: 重启后复查
 | `qualityOnlyWhenTask` | `true` | 只在**有活动任务**时才跑自检（纯问答不跑，省下每轮十几秒）；设 `false` 回到每轮都跑 |
 | `relayRules` | `true` | 注入规则（`.pdsh/rules/*.md` 目录 + 老的单文件 `.pdsh/rules.md` + 模式级 `rules-<mode>/`），超预算按行截断；缺文件不占预算 |
 | `rulesTokens` | `900` | 规则合并后的 token 预算 |
-| `craftPrompts` | `true` | Agent 手艺提示词：`prompts/xqc/` + `prompts/poteto/` 共 67 份 SKILL.md 保留完整原文，persona 只注索引片段（name + 一句 description），正文按需 `pdsh_file` 读 |
+| `craftPrompts` | `true` | Agent 手艺提示词总闸：`prompts/xqc/` + `prompts/poteto/` 共 67 份 SKILL.md 保留完整原文，注入段只给索引片段（name + 一句 description），正文按需 `pdsh_file` 读 |
+| `craftXqc` / `craftPoteto` | `true` / `true` | 逐人开关（设置页「附加功能」）：开=注入那个人的索引片段，关=不注入 |
 | `craftCapTokens` | `2400` | 索引片段的 token 预算（67 条全列约 2000；超出按预算截断并标注未列入的 skill） |
 | `workflows` | `true` | 注入工作流索引（`.pdsh/workflows/*.md` 的名字 + 一行说明）；正文按需 `pdsh_workflow` 取 |
 | `globalMemory` | `true` | 注入全局记忆 `~/.dsh/powerdsh/nodes`（跨项目经验，与项目记忆分开算预算） |

@@ -968,6 +968,15 @@ window.__ModuleLoader__.load({
       'settings.groupModel': '模型参数与思考',
       'settings.groupRetry': '请求重试',
       'settings.groupBackup': '备份与恢复',
+      'settings.groupExtras': '附加功能',
+      'settings.extrasQuote': '「这得加不少钱，先生。」',
+      'settings.extrasQuoteFrom': '——《百万英镑》（The Million Pound Note, 1954）',
+      'settings.craftXqc': '注入 xQc（xqcstack）手艺提示词',
+      'settings.craftXqcHint': 'prompts/xqc/*.md 的索引片段（swarm 分片心法等）。开=注入，关=不注入；改完下一轮生效，不用重启。',
+      'settings.craftPoteto': '注入土豆姐（poteto / pstack）提示词',
+      'settings.craftPotetoHint': 'prompts/poteto/*.md 的索引片段（restate / 实证验收 / 结构化修复等心法）。开=注入，关=不注入。',
+      'settings.craftBudget': '手艺提示词预算（tokens）',
+      'settings.craftBudgetHint': '索引片段的 token 上限；超出的 skill 不进索引（原文仍在 prompts/ 里，需要时 pdsh_file 读）。',
       'settings.groupDesktop': '桌面更新',
       'settings.rulesTokens': '规则预算（tokens）',
       'settings.rulesTokensHint': '.pdsh/rules/*.md 与模式级规则合并后的注入上限，超出按行截断。',
@@ -1326,6 +1335,15 @@ window.__ModuleLoader__.load({
       'settings.groupModel': 'Model parameters and thinking',
       'settings.groupRetry': 'Request retry',
       'settings.groupBackup': 'Backup and restore',
+      'settings.groupExtras': 'Extras',
+      'settings.extrasQuote': '"That would cost a good deal of money, sir."',
+      'settings.extrasQuoteFrom': '— The Million Pound Note (1954)',
+      'settings.craftXqc': 'Inject xQc (xqcstack) craft prompts',
+      'settings.craftXqcHint': 'Index snippets of prompts/xqc/*.md (swarm slicing and friends). On = injected, off = not.',
+      'settings.craftPoteto': 'Inject poteto (pstack) prompts',
+      'settings.craftPotetoHint': 'Index snippets of prompts/poteto/*.md (restate / prove it works / encode lessons in structure).',
+      'settings.craftBudget': 'Craft prompt budget (tokens)',
+      'settings.craftBudgetHint': 'Token cap of the index snippet; skills beyond it stay in prompts/ (read via pdsh_file when needed).',
       'settings.groupDesktop': 'Desktop update',
       'settings.rulesTokens': 'Rules budget (tokens)',
       'settings.rulesTokensHint': 'Injection cap for the merged .pdsh/rules/*.md and mode rules; overflow is cut by line.',
@@ -4482,6 +4500,23 @@ window.__ModuleLoader__.load({
                         )
                       }))
                     : row(t('settings.backupEmpty'), null, null),
+                  foldMark(t('settings.groupExtras'), null, false),
+                  h(
+                    'div',
+                    { style: { margin: '4px 0 10px', padding: '8px 12px', borderLeft: '2px solid ' + C.accent, background: C.layer, borderRadius: 4 } },
+                    h('div', { style: { fontSize: 12, fontStyle: 'italic', color: C.text } }, t('settings.extrasQuote')),
+                    h('div', { style: { fontSize: 11, color: C.sub, marginTop: 2 } }, t('settings.extrasQuoteFrom')),
+                  ),
+                  row(t('settings.craftXqc'), toggle(config.craftXqc !== false, function (value) {
+                    saveConfig({ craftXqc: value })
+                  }), t('settings.craftXqcHint')),
+                  row(t('settings.craftPoteto'), toggle(config.craftPoteto !== false, function (value) {
+                    saveConfig({ craftPoteto: value })
+                  }), t('settings.craftPotetoHint')),
+                  row(t('settings.craftBudget'), input(String(config.craftCapTokens || 2400), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 200) saveConfig({ craftCapTokens: Math.floor(parsed) })
+                  }, { width: 90 }), t('settings.craftBudgetHint')),
                   ]),
                 )
               : null,

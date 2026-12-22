@@ -62,6 +62,7 @@ import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
 import { extractTodos, readTodos, saveTodos, todoSection } from './relay.js'
 import { RULES_CAP_TOKENS, loadRules, rulesSection as rulesDirSection } from './rules.js'
+import { CRAFT_CAP_TOKENS, craftSection, loadCraftIndex } from './craft-prompts.js'
 import { WORKFLOW_BODY_CAP_CHARS, listWorkflows, readWorkflow, workflowIndexSection, workflowsDir } from './workflows.js'
 import { describeUpdate, setUpdateBlocked, updateStatus } from './updater.js'
 import { distillMeeting, distillTicket, workbenchSection } from './fuse.js'
@@ -4422,6 +4423,9 @@ const sectionBudget = (memoryText, config = {}, relay = null) => {
   if (relay?.rules) {
     list.push({ name: 'powerdsh:relay', order: 240, chars: relay.rules.length, tokens: sectionTokens(relay.rules) })
   }
+  if (config.craftPrompts !== false && relay?.craft) {
+    list.push({ name: 'powerdsh:craft', order: 241, chars: relay.craft.length, tokens: sectionTokens(relay.craft) })
+  }
   // 工作台与待办每轮最易变：单独计在 order 260（记忆段之后、最尾部），变化时不打断前面的缓存前缀。
   if (relay?.workbench || relay?.todo) {
     const dynamicText = [relay.workbench ?? '', relay.todo ?? ''].filter(Boolean).join('\n\n')
@@ -6551,6 +6555,13 @@ async function refreshRelay(root) {
         bodies: (node) => bodies.get(node?.id) ?? '',
       })
     }
+    // Agent 手艺提示词（prompts/*.md，插件自带、不随 root 变）：设置页「附加功能」
+    // 的 craftXqc / craftPoteto 逐人开关，全关或没命中就注入空段。文件在仓库里，
+    // 改了下一次 refreshRelay 就读到，不用重启。
+    const craftGroups = []
+    if (config.craftXqc !== false) craftGroups.push('xqc')
+    if (config.craftPoteto !== false) craftGroups.push('poteto')
+    const craftEntries = craftGroups.length ? await loadCraftIndex() : []
     const blind = blindSpotLine(spots)
     const live = projectIndex.filter((entry) => !String(entry.superseded ?? '').trim())
     learningCache.set(keyOf(root), {
@@ -6564,6 +6575,7 @@ async function refreshRelay(root) {
     })
     relayCache.set(keyOf(root), {
       rules: rulesDirSection(rules),
+      craft: craftSection(craftEntries, { capTokens: Number(config.craftCapTokens ?? CRAFT_CAP_TOKENS), groups: craftGroups }),
       workflows: workflowIndexSection(workflows),
       todo: todoSection(items),
       workbench: workbenchSection({ meetings, tickets, globalNodes: globalIndex.length, blindSpots: blind }),
@@ -6741,6 +6753,34 @@ export function wire(ctx, config = {}) {
                 return ''
               }
               return [cached.rules, config?.workflows !== false ? cached.workflows : ''].filter(Boolean).join('\n\n')
+            } catch {
+              return ''
+            }
+          },
+        }),
+      )
+    })
+  }
+
+  // Agent 手艺提示词（prompts/*.md 索引注入，order 241）：xQc 与土豆姐各一个开关
+  // （craftXqc / craftPoteto，设置页「附加功能」），craftPrompts 是总闸。开关改了
+  // 之后下一次 refreshRelay 重算缓存，注入段随之出现/消失，不用重启。
+  if (config?.craftPrompts !== false) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:craft',
+          order: 241,
+          text: (context) => {
+            try {
+              const root = resolveRootSync(context)
+              if (!root) return ''
+              const cached = relayCache.get(keyOf(root))
+              if (!cached) {
+                void refreshRelay(root)
+                return ''
+              }
+              return cached.craft ?? ''
             } catch {
               return ''
             }

@@ -94,8 +94,8 @@ export const DEFAULT_CONFIG = {
   rulesTokens: 900,
   // Agent 手艺提示词（prompts/*.md：xQc swarm-it、土豆姐提示词）注入（默认开）。
   craftPrompts: true,
-  // 手艺提示词的 token 预算（两个文件合计约 1883 tokens，默认 2000 可完整容纳）。
-  craftCapTokens: 2000,
+  // 手艺提示词的 token 预算（xqcstack swarm 两篇 + pstack 合计 6172 tokens，默认 7000 完整容纳原文）。
+  craftCapTokens: 7000,
   // 工作流索引注入（.pdsh/workflows/*.md 的名字 + 一行说明；正文按需 pdsh_workflow 取）。
   workflows: true,
   // 全局记忆（~/.dsh/powerdsh/nodes）注入开关：跨项目的经验，与项目记忆分开算预算。

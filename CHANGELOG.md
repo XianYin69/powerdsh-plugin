@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.5.4 — Agent 手艺提示词改用官方 GitHub 原文，并注入 persona
+
+- **不再自己整理提示词**：改用 GitHub 官方仓库原文。`prompts/xqc-swarm-it.md` = `lucifertrj/xqcstack` 的 `skills/swarm/SKILL.md` + `skills/swarm-everything-ultra-mode/SKILL.md`（原文照抄，MIT）；`prompts/poteto-prompts.md` = `cursor/plugins` 的 `pstack/skills/swarm/SKILL.md` + `skills/poteto-mode/SKILL.md`（原文照抄）。移除之前凭二手新闻整理的自编内容。
+- **必须注入 persona**：`cordis.patch.yml` 的 `persona.prefix` 末尾追加官方原文核心——xQc 的 swarm 四阶段（Carve it / Unleash it / Coordinate / Merge and report）、土豆姐 pstack 的 First message→restate / Encode Lessons in Structure / Prove It Works，并指向完整 md。
+- **预算调整**：官方原文合计 6172 tokens，`craftCapTokens` 2000→7000；单文件字符上限 8000→30000（pstack 的 poteto-mode 约 14KB）。`CRAFT_CAP_TOKENS` 7000，默认完整注入、不做删减。
+- **测试**：`test/craft-prompts.test.mjs` 断言改为官方原文措辞（the main guy / Prove It Works / Encode Lessons in Structure）；全量 952/953（1 skip）、accept 132/132。
+
 ## 0.5.3 — Agent 手艺提示词做成文件、注入段索引
 
 - **心法从「硬编码摘要」改成「md 文件 + 索引注入」**：新建 `prompts/xqc-swarm-it.md`（照抄 xQc 的辱骂式施压原文 + SWARM IT 心法）与 `prompts/poteto-prompts.md`（土豆姐的公开提示词原文：restate / 反向采访 / /bro 说人话 / learn new words / goal>process / 实证验收 / 规则写进结构 / 先深后并行）。之前是压成 6 条 bullet 塞进 `ORCHESTRATION_POLICY`——那正是土豆姐批评的「往文档塞规则、跳过不报错」。

@@ -7,9 +7,11 @@ import fs from 'node:fs/promises'
 
 import { estimateTokens } from './core.js'
 
-export const CRAFT_CAP_TOKENS = 2000
-/** 单个提示词文件最多读这么多字符：一个文件不该独占整段预算。 */
-export const CRAFT_FILE_CAP_CHARS = 8000
+// xqcstack 的 swarm 两篇 + pstack 的 swarm + poteto-mode 合计 6172 tokens。
+// 默认 7000：完整注入原文，不做删减（用户要求「完全把他们的提示词写入」）。
+export const CRAFT_CAP_TOKENS = 7000
+/** 单个提示词文件最多读这么多字符：pstack 的 poteto-mode 约 14KB，留足余量。 */
+export const CRAFT_FILE_CAP_CHARS = 30000
 
 const clean = (value) => String(value ?? '').trim()
 const craftDir = () => new URL('../prompts/', import.meta.url)

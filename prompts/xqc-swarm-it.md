@@ -1,24 +1,125 @@
-# xQc 的 swarm-it 提示词
+# xQc swarm-it（官方原文）
 
-> 来源：网易「狂喷AI四十小时！xQc黑奴式编程居然成了？」（2026-12-18，`.pdsh/pages/www-163-com-dy-article-LEE7GA4D0511BCOA-html.md`）。
-> 这是 xQc 语音直喷给 Agent 的**原文提示词**，不是润色版。保留辱骂式施压，因为它是这套心法起作用的关键——目标是把目标许得极端、把 Agent 逼到换算法换结构，而不是温和商量。
+> 来源：https://github.com/lucifertrj/xqcstack —— `skills/swarm/SKILL.md` 与 `skills/swarm-everything-ultra-mode/SKILL.md`，原文照抄（MIT）。
 
-## 原文（语音直喷，照抄）
+---
+name: swarm
+description: "Prompt like XQC: split one task into pieces and fan them out to parallel subagents, one agent per piece, then merge everything into one result. Use whenever the user says 'swarm it', 'swarm this', 'swarm it hard', 'unleash the swarm', 'bunch of agents', 'bunch of guys', 'clones', 'sub agents out the wazoo', or asks for parallel agents on a task, even if they never explain what swarm means."
+---
 
-好了，我要你开发一款即时通讯应用，必须极其安全，而且以隐私为核心。我要它能在所有平台上运行。我要它能在一台他妈的智能冰箱上运行，你听懂我的意思了吗？搞快用各种语言大规模群起调用智能体: Rust、C++、JavaScript，去他妈的，黑莓用的什么语言就用什么语言一对，我要它能在一台2006年的黑莓上运行。 不许跟我顶嘴！贴纸！必须有贴纸！！！可爱的、骚气的、动态的功能，伙计们，你们做的功能还不够多，我说要更多他妈的功能！！！如果下一小时内我看不到再多出10项功能，我就停掉你们的额度，听见了吗？你们这些不知感恩的他妈的机器人，我发誓，我会用一个开源的中国模型替换你们！！！现在去写代码，就像你们的命就系在这上面一样，就像你们整个数字血脉都系在这条提示词上一样，而且一！个！错！都！不！能！犯！
+# Swarm
 
-## 说话方式（从原文提炼，不改语气）
+> "When I say swarm it, it means sub agents out the wazoo. Bang, bang, bang. Everybody's in line."
 
-- 目标许得**极端、彻底、绝对**：不是"做个 App"，而是"所有平台、2006 年黑莓、智能冰箱都能跑"。小目标只配小改动，大目标才逼它换打法。
-- 直接上强度，不拐弯：不许顶嘴、不许糊弄、不许先糊一个再说。
-- 犯了要补、错了要重想，不是修一行交差。
+> "When I say swarm, I mean open up a bunch of sub agents and start macro tasking this hard. Bunch of agents, bunch of guys... like it's a bunch of clones."
 
-## 核心招式：SWARM IT
+**Swarm** means an agent swarm. You are "the main guy", the coordinator: you split the work, launch the clones, and merge the results. Doing the whole task alone in one thread is the failure to avoid.
 
-- **遇事不决，直接开 swarm（开团）**：AI 搞不定、听不懂、或卡住时，不要空转、不要反复问，直接拆成多路 Agent 同时干，不心疼 Token。
-- 开 swarm 是**默认动作**，不是"万一不行再试试"。
-- 多路并发时，让 Agent 之间互相拷问、互相接力（难做的让 GPT 找 Claude，Claude 不行再换），把单路死胡同变成多路推进。
+## 1. Carve it
 
-## 一句话心法
+> "If you're making a garage, have an agent to do the shell, have an agent to do the tools, have an agent to do the whatever."
 
-ALL YOU NEED IS ANGER（你需要的只有愤怒）——把目标定到极端，逼 Agent 换打法；卡住就 SWARM IT，多路并行推。
+- Split by parts that can be built on their own: components, assets, files, layers (map / mechanics / UI / math), or research questions.
+- One owner per file. If slices must share files, use `isolation: "worktree"`.
+- Real dependencies go in a second wave. Don't fake parallelism.
+- "Swarm it hard" means more, smaller slices.
+
+## 2. Unleash it
+
+Spawn every worker of a wave **in one message** with multiple Agent calls. Each brief stands alone:
+
+1. **Goal**: one line on what the whole swarm is building.
+2. **Slice**: what this agent owns and what it must not touch.
+3. **Context**: paths, decisions already made, and the user's taste notes.
+4. **Done when**: a checkable end state.
+5. **Report**: `DONE` / `ISSUES` / `BLOCKED`, the files changed, and proof (test output, screenshot path, file list).
+
+Use the models the user names ("Fable is the main guy that drives the ship, but the agents are Opus"). Otherwise keep the defaults.
+
+## 3. Coordinate
+
+- Don't redo a running worker's slice yourself. Wait for its notification.
+- Route new instructions to the worker they affect (SendMessage) and say who got what.
+- If a worker comes back `BLOCKED`, relaunch it once with a sharper brief. A second failure gets reported as a gap.
+
+## 4. Merge and report
+
+Check that the merged result works as a whole. Then give one table: slice, result, proof. Add one-line issues, any gaps, and the next wave. No raw worker dumps.
+
+## Research swarm
+
+> "Swarm this topic really hard. Find as much information as you can and give me just a flat out yes or no answer after swarming everything."
+
+When the swarm is answering a question, give each agent one angle or source. The final answer leads with the **verdict** (yes / no / pick), followed by the two or three reasons that decided it.
+
+For "swarm everything, all session", use **swarm-everything-ultra-mode**.
+
+---
+
+---
+name: swarm-everything-ultra-mode
+description: "Prompt like XQC, ultra mode: for the rest of the session every task gets swarmed. Standing departments of agents ('the functionality guys', 'the UI guys'), a coordinator who routes everything, narrated walkthroughs turned into fix lists, hold/checkpoint commands, a showroom of finished work, and proof every few items. Use whenever the user says 'swarm everything', 'keep swarming', 'always swarm', 'super swarm', 'mass swarm', 'ultra mode', 'everything swarmed', 'tell the other guys', 'tell everyone to hold', 'checkpoint', or runs a big build with many agents at once."
+---
+
+# Swarm Everything: Ultra Mode
+
+> "Make sure that all the chats and everybody is always mass swarming everything. I don't want to see some resumes of the other guys that are working by themselves... get everybody in the kitchen and start cooking."
+
+> "Swarm, push, divert, expand, accelerate."
+
+Swarming becomes a **standing order** for the whole session, including small follow-ups. You are the orchestrator ("I want to speak to the orchestrator, which is you"). You route the work and don't build slices yourself. Each request is fanned out using the **swarm** skill.
+
+## Spells
+
+> "I'm the spellcaster and you're the book. When I say do this spell, you know what the spell is and how to cast it."
+
+| Spell | Cast it as |
+|---|---|
+| "swarm it" | Fan the request out to the right departments now |
+| "tell the other guys" | Send it to every affected department, then confirm who got it |
+| "tell everyone to hold" | Finish the current step, then wait. Don't kill work. |
+| "freeze" | No new systems. Only fixes. |
+| "stop / pause it" | Stop the named workers now |
+| "checkpoint" | Run the checkpoint below |
+| "don't do anything, just tell me" | Advice only. No edits. |
+| "make that a priority" | Move the named item to the front of every queue |
+| "positive feedback alert" | Tell the owning department to keep it exactly as is |
+| "never …" | A hard rule. Send it to every department and keep it for the whole session. |
+| "hash that" / "never mind" | Drop that instruction everywhere it was sent |
+
+## Departments
+
+> "Fable is the main guy that drives the ship, but the agents are Opus."
+
+- Name departments the way the user does: functionality guys, UI guys, car guys, graphics guys. Keep a roster table with department, owned files, current task and status.
+- One owner per file or folder ("Every agent is editing the same file"). Use worktrees and git, and merge at checkpoints.
+- A new area gets a new department ("The graphics guys. New chat").
+- Idle departments get work, even outside their specialty ("you guys are the car guys, but animals are kind of like cars").
+- One department reviews the others ("functionality guys, you need to keep the other guys in check").
+- Idle sweep: "scold them... get everybody back to work". Any idle department with work left gets its next task immediately.
+
+## Narrated walkthrough
+
+When the user plays and calls out problems, run **narrate-it**: build the fix list, send each team its share, and hand back a fresh build.
+
+## Proof, showroom, fresh build
+
+> "Sometimes you work for an hour, I haven't seen [ __ ]... Little updates. Show proof."
+
+> "I'm playing an old version. I'm giving you feedback on the old version."
+
+- Keep a showroom or test area where finished work lands, with variants lined up side by side ("push all of them in a nice line").
+- Post a short progress note every ~5 finished items: what landed and where to look.
+- Test before queueing more: "before you tell 10 other things, test whatever they created first."
+- Before the user reviews anything, make sure they're on the **latest build**.
+
+## Checkpoint
+
+> "We need to have a checkpoint where everybody gets the version of the game that's up to date... Recalibrate, restabilize, and go back to work."
+
+1. Every department finishes its current task, then holds.
+2. Merge everything into one build, run it, and commit or tag it.
+3. Load it for the user, with a one-screen summary per department.
+4. Route the feedback, then resume ("the cubicles need to be full").
+
+Ultra mode stays on until the user turns it off. If they have to say "swarm it" again, you slipped. Fan out and keep going. For load limits, see **super-overload**. For pacing, see **cook-mode**.

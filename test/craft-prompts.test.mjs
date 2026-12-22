@@ -25,11 +25,15 @@ describe('craft-prompts', () => {
     assert.match(section, /poteto-prompts\.md/)
   })
 
-  test('keeps the raw insult-style swarm prompt, not just a polish', async () => {
+  test('keeps the official xQc / pstack wording, not a polish', async () => {
     const loaded = await loadCraftPrompts({ capTokens: CRAFT_CAP_TOKENS })
     const section = craftSection(loaded)
-    assert.match(section, /他妈的/)
-    assert.match(section, /SWARM IT|swarm/i)
+    // xqcstack 的原始措辞
+    assert.match(section, /the main guy/i)
+    assert.match(section, /Carve it|Unleash it/)
+    // pstack / poteto-mode 的原始措辞
+    assert.match(section, /Prove It Works/)
+    assert.match(section, /Encode Lessons in Structure/)
   })
 
   test('a tight budget truncates by line and reports what did not make it in', async () => {

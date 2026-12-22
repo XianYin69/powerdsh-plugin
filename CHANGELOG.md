@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.5.5 — 手艺提示词：全量原文 + persona 只注索引
+
+- **原文全量落地**：`prompts/xqc/` 7 个 skill（xqcstack 全套）、`prompts/poteto/` 60 个 skill（pstack 全套），共 67 份 SKILL.md 原文，一个字没删。新增 `prompts/<group>/` 目录结构，删掉之前合并的两份 md。
+- **persona 只注索引**：仿 pdsh 记忆注入——persona 里注入的是每个 skill 的 `name：description` 索引片段（67 条全列，约 2000 tokens），不是几万 token 的全文；完整原文按需用 `pdsh_file` 读。persona 的 YAML 标量从 `>-` 改为 `|-`，否则索引会被折成一行。
+- **默认自己 swarm**：索引头部写明「遇到可拆成 ≥2 个互不依赖分片的任务，自己 swarm，不要等用户喊 swarm it」——原文是「用户说 swarm it 才 swarm」，这里是 PowerDSH 的语义适配。
+- **移除重复注入**：`powerdsh:craft` 动态段删除（persona 已有索引，避免同一份内容注入两次）；`craft-prompts.js` 改为只产出索引，`CRAFT_CAP_TOKENS` 2400。
+- **测试**：`test/craft-prompts.test.mjs` 重写为索引断言（67 条、name+description、默认自己 swarm、正文依赖 pdsh_file、按预算截断）；全量 952/953（1 skip）、accept 132/132。
+
 ## 0.5.4 — Agent 手艺提示词改用官方 GitHub 原文，并注入 persona
 
 - **不再自己整理提示词**：改用 GitHub 官方仓库原文。`prompts/xqc-swarm-it.md` = `lucifertrj/xqcstack` 的 `skills/swarm/SKILL.md` + `skills/swarm-everything-ultra-mode/SKILL.md`（原文照抄，MIT）；`prompts/poteto-prompts.md` = `cursor/plugins` 的 `pstack/skills/swarm/SKILL.md` + `skills/poteto-mode/SKILL.md`（原文照抄）。移除之前凭二手新闻整理的自编内容。

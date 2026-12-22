@@ -1,125 +1,135 @@
 /**
- * Agent 手艺提示词：读插件自带的 prompts/*.md（xQc 的 swarm-it、土豆姐的提示词），
- * 仿照 rules.js 的机制——读 markdown、按 token 预算合并、标注每个文件的去向。
- * 注入段直接索引来源文件，不再把心法硬编码进注入常量。
+ * Agent 手艺提示词（仿 pdsh 记忆注入）：完整原文留在 prompts/xqc/*.md 与
+ * prompts/poteto/*.md，注入段只给**索引片段**（每个 skill 的 name + 一句
+ * description），正文按需用 pdsh_file 读——每次注入只花几百 token，不把
+ * 几万 token 的原文全塞进 persona。
+ *
+ * 语义适配（PowerDSH 与 xQc 原始提示词的差别）：原文是「用户说 swarm it 才
+ * swarm」；PowerDSH 里 **swarm 是默认动作**，遇到可拆的任务自己拆，不等用户喊。
  */
 import fs from 'node:fs/promises'
 
 import { estimateTokens } from './core.js'
 
-// xqcstack 的 swarm 两篇 + pstack 的 swarm + poteto-mode 合计 6172 tokens。
-// 默认 7000：完整注入原文，不做删减（用户要求「完全把他们的提示词写入」）。
-export const CRAFT_CAP_TOKENS = 7000
-/** 单个提示词文件最多读这么多字符：pstack 的 poteto-mode 约 14KB，留足余量。 */
-export const CRAFT_FILE_CAP_CHARS = 30000
+export const CRAFT_CAP_TOKENS = 2400
+/** 单条 description 进索引时最多这么多字符，超了截断。 */
+export const CRAFT_DESC_CHARS = 70
 
 const clean = (value) => String(value ?? '').trim()
-const craftDir = () => new URL('../prompts/', import.meta.url)
+const promptsRoot = () => new URL('../prompts/', import.meta.url)
 
-async function listMarkdown() {
-  try {
-    const entries = await fs.readdir(craftDir(), { withFileTypes: true })
-    return entries
-      .filter((entry) => entry.isFile() && /\.(md|markdown|txt)$/i.test(entry.name))
-      .map((entry) => entry.name)
-      .sort((a, b) => a.localeCompare(b, 'en'))
-  } catch {
-    return []
+const GROUPS = [
+  { dir: 'xqc', label: 'xQc（xqcstack）' },
+  { dir: 'poteto', label: '土豆姐（poteto / pstack）' },
+]
+
+/** 从 SKILL.md 的 frontmatter 取 name 与 description；没有 frontmatter 就跳过。 */
+function parseMeta(text) {
+  const raw = String(text ?? '')
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw)
+  if (!match) return null
+  const meta = {}
+  for (const line of match[1].split(/\r?\n/)) {
+    const at = line.indexOf(':')
+    if (at <= 0) continue
+    const key = line.slice(0, at).trim().toLowerCase()
+    let value = line.slice(at + 1).trim()
+    value = value.replace(/^["']|["']$/g, '').trim()
+    if (key === 'name' || key === 'description') meta[key] = value
   }
+  return meta.name ? meta : null
 }
 
-async function readCraftFile(file) {
-  try {
-    const raw = clean(await fs.readFile(file, 'utf8'))
-    if (!raw) return null
-    if (raw.length <= CRAFT_FILE_CAP_CHARS) return { text: raw, truncated: false }
-    return { text: raw.slice(0, CRAFT_FILE_CAP_CHARS), truncated: true }
-  } catch {
-    return null
+const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
+
+/**
+ * 扫描 prompts/<group>/*.md，读 frontmatter，产出索引条目。
+ * 返回 [{group, label, name, description, file}]
+ */
+export async function loadCraftIndex() {
+  const entries = []
+  for (const group of GROUPS) {
+    let names = []
+    try {
+      const dirents = await fs.readdir(new URL(`${group.dir}/`, promptsRoot()), { withFileTypes: true })
+      names = dirents.filter((d) => d.isFile() && /\.md$/i.test(d.name)).map((d) => d.name).sort((a, b) => a.localeCompare(b, 'en'))
+    } catch {
+      continue
+    }
+    for (const name of names) {
+      let text = ''
+      try {
+        text = await fs.readFile(new URL(`${group.dir}/${name}`, promptsRoot()), 'utf8')
+      } catch {
+        continue
+      }
+      const meta = parseMeta(text)
+      if (!meta) continue
+      entries.push({
+        group: group.dir,
+        label: group.label,
+        name: meta.name,
+        description: clip(meta.description ?? '', CRAFT_DESC_CHARS),
+        file: `prompts/${group.dir}/${name}`,
+      })
+    }
   }
+  return entries
 }
 
 /**
- * 读全部手艺提示词。按 token 预算截断（按行切），并如实报告每个文件是整段、
- * 进了前几行、还是一行都没进——没进去的规矩等于不存在，必须能被看见。
+ * 注入段：索引片段 + 默认主动 swarm 的适配规则。按 capTokens 截断（仿 rules：
+ * 只保留预算内的条目，并标注哪些 skill 没进索引——它们仍在 prompts/ 里，
+ * 需要时用 pdsh_file 读）。没有文件时返回空串。
  */
-export async function loadCraftPrompts({ capTokens = CRAFT_CAP_TOKENS } = {}) {
-  const files = []
-  const blocks = []
-  for (const name of await listMarkdown()) {
-    const read = await readCraftFile(new URL(name, craftDir()))
-    if (!read) continue
-    files.push({ label: name, file: name, chars: read.text.length, truncated: read.truncated })
-    const note = read.truncated ? `\n（${name} 超过 ${CRAFT_FILE_CAP_CHARS} 字符，已截断）` : ''
-    blocks.push({ heading: name, body: `${read.text}${note}` })
-  }
-
-  if (!blocks.length) return { ok: false, text: '', chars: 0, tokens: 0, truncated: false, files: [], budget: { capTokens, kept: [] } }
-
-  const merged = blocks.map((block) => `### ${block.heading}\n\n${block.body}`).join('\n\n')
-  const cap = Math.max(100, Number(capTokens) || CRAFT_CAP_TOKENS)
-  if (estimateTokens(merged) <= cap) {
-    return {
-      ok: true,
-      text: merged,
-      chars: merged.length,
-      tokens: estimateTokens(merged),
-      truncated: false,
-      files,
-      budget: { capTokens: cap, kept: blocks.map((block) => ({ label: block.heading, status: 'full', lines: 0 })) },
-    }
-  }
-
+export function craftSection(entries, { capTokens = CRAFT_CAP_TOKENS } = {}) {
+  const list = Array.isArray(entries) ? entries.filter((e) => e && e.name) : []
+  if (!list.length) return ''
+  const head = [
+    '## Agent 手艺提示词（索引；完整原文在 prompts/*.md，需要时用 pdsh_file 读）',
+    '',
+    '默认动作（不必等用户说）：遇到可拆成 ≥2 个互不依赖分片的任务，**自己 swarm**——拆片、并行派 subagent、主上下文只收结论验收；不要等用户喊 "swarm it"。',
+    '目标优先于步骤：用户给的是要什么，不是怎么做；目标定得大胆会逼出换结构/换算法的解法。做完给可复核证据，跑不出就明说没验。',
+    '',
+  ].join('\n')
+  const cap = Math.max(200, Number(capTokens) || CRAFT_CAP_TOKENS)
   const kept = []
-  for (const line of merged.split('\n')) {
-    const next = kept.concat(line).join('\n')
-    if (estimateTokens(next) > cap) break
-    kept.push(line)
+  const dropped = []
+  let text = head
+  for (const group of GROUPS) {
+    const rows = list.filter((e) => e.group === group.dir)
+    if (!rows.length) continue
+    const blockLines = [`### ${group.label}`]
+    for (const row of rows) {
+      const line = `- ${row.name}：${row.description}`
+      const next = `${text}\n${blockLines.join('\n')}\n${line}\n`
+      if (estimateTokens(next) > cap) {
+        dropped.push(row.name)
+        continue
+      }
+      blockLines.push(line)
+      kept.push(row.name)
+    }
+    if (blockLines.length > 1) text = `${text}\n${blockLines.join('\n')}\n`
   }
-  const text = clean(kept.join('\n'))
+  if (dropped.length) {
+    text += `\n（索引超出 ${cap} token 预算，${dropped.length} 个 skill 未列入：${dropped.slice(0, 12).join('、')}${dropped.length > 12 ? '…' : ''}；原文在 prompts/ 里，用 pdsh_file 读）`
+  }
+  return text.trim()
+}
+
+/** 兼容旧调用：只需索引文本。 */
+export async function loadCraftPrompts({ capTokens = CRAFT_CAP_TOKENS } = {}) {
+  const entries = await loadCraftIndex()
+  const cap = Math.max(200, Number(capTokens) || CRAFT_CAP_TOKENS)
+  const text = craftSection(entries, { capTokens: cap })
   return {
     ok: Boolean(text),
     text,
     chars: text.length,
     tokens: estimateTokens(text),
-    truncated: true,
-    files,
-    budget: { capTokens: cap, kept: keptLinesStatus(blocks, kept.length) },
+    truncated: text.includes('未列入'),
+    files: entries.map((e) => ({ label: e.name, file: e.file })),
+    budget: { capTokens: cap, kept: [] },
   }
-}
-
-function keptLinesStatus(blocks, keptCount) {
-  let cursor = 0
-  return blocks.map((block, index) => {
-    const bodyLines = block.body.split('\n')
-    const total = 2 + bodyLines.length
-    const available = Math.max(0, Math.min(total, keptCount - cursor))
-    cursor += total + (index < blocks.length - 1 ? 1 : 0)
-    if (available >= total) return { label: block.heading, status: 'full', lines: 0 }
-    if (available <= 2) return { label: block.heading, status: 'dropped', lines: bodyLines.filter((line) => line.trim()).length }
-    return { label: block.heading, status: 'partial', lines: bodyLines.length - (available - 2) }
-  })
-}
-
-/** 被预算挤掉的文件，供注入尾注与 doctor 使用。 */
-export function droppedCraft(loaded) {
-  const kept = loaded?.budget?.kept ?? []
-  return kept.filter((entry) => entry.status !== 'full')
-}
-
-/** 注入段：没有文件时返回空字符串，不占预算。 */
-export function craftSection(loaded, { truncatedNote = true } = {}) {
-  const text = clean(loaded?.text)
-  if (!text) return ''
-  const lost = droppedCraft(loaded)
-  let note = ''
-  if (loaded?.truncated && truncatedNote) {
-    const cap = loaded?.budget?.capTokens ?? CRAFT_CAP_TOKENS
-    note = `\n\n（手艺提示词超出 ${cap} token 预算，已截断；完整内容在 prompts/ 里）`
-    if (lost.length) {
-      const names = lost.map((entry) => `${entry.label}${entry.status === 'dropped' ? '（整段未注入）' : `（还有 ${entry.lines} 行未注入）`}`)
-      note += `\n未进入注入的提示词：${names.join('、')} —— 要它生效就精简或提高 craftCapTokens。`
-    }
-  }
-  return `## Agent 手艺提示词（prompts/*.md）\n\n${text}${note}`
 }

@@ -1,58 +1,54 @@
 /**
- * Agent 手艺提示词：读 prompts/*.md、按预算截断、注入段索引来源文件。
+ * Agent 手艺提示词：完整原文在 prompts/*.md，注入段只给索引片段（仿 pdsh 记忆注入）。
  */
-import { after, before, describe, test } from 'node:test'
+import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs/promises'
-import path from 'node:path'
 
-import { CRAFT_FILE_CAP_CHARS, CRAFT_CAP_TOKENS, craftSection, droppedCraft, loadCraftPrompts } from '../host/craft-prompts.js'
+import { CRAFT_CAP_TOKENS, CRAFT_DESC_CHARS, craftSection, loadCraftIndex, loadCraftPrompts } from '../host/craft-prompts.js'
 
-describe('craft-prompts', () => {
-  test('reads the bundled prompts and names their source files', async () => {
-    const loaded = await loadCraftPrompts({ capTokens: CRAFT_CAP_TOKENS })
-    assert.equal(loaded.ok, true)
-    const labels = loaded.files.map((file) => file.label)
-    assert.ok(labels.includes('xqc-swarm-it.md'), 'xQc 的 md 必须被读到')
-    assert.ok(labels.includes('poteto-prompts.md'), '土豆姐的 md 必须被读到')
+describe('craft-prompts (索引片段注入)', () => {
+  test('读取两个仓库的全部 skill 原文', async () => {
+    const entries = await loadCraftIndex()
+    assert.ok(entries.length >= 10, `条目太少：${entries.length}`)
+    const groups = new Set(entries.map((e) => e.group))
+    assert.ok(groups.has('xqc'), 'xQc 的 skill 要读到')
+    assert.ok(groups.has('poteto'), '土豆姐的 skill 要读到')
   })
 
-  test('the injected section indexes the source files, not a hardcoded summary', async () => {
-    const loaded = await loadCraftPrompts({ capTokens: CRAFT_CAP_TOKENS })
-    const section = craftSection(loaded)
-    assert.match(section, /prompts\/\*\.md/)
-    assert.match(section, /xqc-swarm-it\.md/)
-    assert.match(section, /poteto-prompts\.md/)
+  test('每条索引是 skill 名 + 一句 description', async () => {
+    const entries = await loadCraftIndex()
+    const swarm = entries.find((e) => e.name === 'swarm' && e.group === 'xqc')
+    assert.ok(swarm, 'xqc 的 swarm 要读到')
+    assert.ok(swarm.description.length > 0)
+    assert.ok(swarm.description.length <= CRAFT_DESC_CHARS, 'description 被截到上限以内')
   })
 
-  test('keeps the official xQc / pstack wording, not a polish', async () => {
-    const loaded = await loadCraftPrompts({ capTokens: CRAFT_CAP_TOKENS })
-    const section = craftSection(loaded)
-    // xqcstack 的原始措辞
-    assert.match(section, /the main guy/i)
-    assert.match(section, /Carve it|Unleash it/)
-    // pstack / poteto-mode 的原始措辞
-    assert.match(section, /Prove It Works/)
-    assert.match(section, /Encode Lessons in Structure/)
+  test('注入段是索引片段，不含全文，且带默认主动 swarm 的适配', async () => {
+    const entries = await loadCraftIndex()
+    const section = craftSection(entries)
+    assert.match(section, /索引/)
+    assert.match(section, /完整原文在 prompts\/\*\.md/)
+    assert.match(section, /自己 swarm/, '默认动作：不等用户喊，自己拆片')
+    assert.match(section, /- swarm：/)
+    // 索引里只给片段，不出现正文长段
+    assert.doesNotMatch(section, /Carve it/, '正文细节不进索引，需要时 pdsh_file 读')
   })
 
-  test('a tight budget truncates by line and reports what did not make it in', async () => {
-    const loaded = await loadCraftPrompts({ capTokens: 120 })
-    assert.equal(loaded.truncated, true)
-    const section = craftSection(loaded)
-    assert.match(section, /已截断/)
-    const lost = droppedCraft(loaded)
-    assert.ok(lost.length >= 1, '被挤掉的文件要说出来')
+  test('按预算截断，并标注未列入的 skill', async () => {
+    const entries = await loadCraftIndex()
+    const tight = craftSection(entries, { capTokens: 300 })
+    assert.match(tight, /未列入|超出/)
   })
 
-  test('missing prompts directory is empty, not a crash', async () => {
-    // 用一个不存在的目录模拟：loadCraftPrompts 只有固定目录，这里断言它不抛。
-    const loaded = await loadCraftPrompts({ capTokens: CRAFT_CAP_TOKENS })
-    assert.equal(typeof loaded.ok, 'boolean')
-    assert.equal(typeof loaded.text, 'string')
+  test('空条目时返回空串', () => {
+    assert.equal(craftSection([]), '')
+    assert.equal(craftSection(null), '')
   })
 
-  test('CRAFT_FILE_CAP_CHARS is a sane ceiling', () => {
-    assert.ok(CRAFT_FILE_CAP_CHARS >= 2000)
+  test('loadCraftPrompts 给索引文本并如实报告截断', async () => {
+    const r = await loadCraftPrompts({ capTokens: CRAFT_CAP_TOKENS })
+    assert.equal(typeof r.text, 'string')
+    assert.ok(r.files.length >= 10)
+    assert.equal(typeof r.truncated, 'boolean')
   })
 })

@@ -62,7 +62,6 @@ import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
 import { extractTodos, readTodos, saveTodos, todoSection } from './relay.js'
 import { RULES_CAP_TOKENS, loadRules, rulesSection as rulesDirSection } from './rules.js'
-import { CRAFT_CAP_TOKENS, craftSection, loadCraftPrompts } from './craft-prompts.js'
 import { WORKFLOW_BODY_CAP_CHARS, listWorkflows, readWorkflow, workflowIndexSection, workflowsDir } from './workflows.js'
 import { describeUpdate, setUpdateBlocked, updateStatus } from './updater.js'
 import { distillMeeting, distillTicket, workbenchSection } from './fuse.js'
@@ -6552,9 +6551,6 @@ async function refreshRelay(root) {
         bodies: (node) => bodies.get(node?.id) ?? '',
       })
     }
-    // Agent 手艺提示词（prompts/*.md，插件自带、不随 root 变）：读一次缓存，
-    // 按 craftCapTokens 预算注入。文件在仓库里，改了不用重启也能被下一次刷新读到。
-    const craft = await loadCraftPrompts({ capTokens: Number(config.craftCapTokens ?? CRAFT_CAP_TOKENS) })
     const blind = blindSpotLine(spots)
     const live = projectIndex.filter((entry) => !String(entry.superseded ?? '').trim())
     learningCache.set(keyOf(root), {
@@ -6568,7 +6564,6 @@ async function refreshRelay(root) {
     })
     relayCache.set(keyOf(root), {
       rules: rulesDirSection(rules),
-      craft: craftSection(craft),
       workflows: workflowIndexSection(workflows),
       todo: todoSection(items),
       workbench: workbenchSection({ meetings, tickets, globalNodes: globalIndex.length, blindSpots: blind }),
@@ -6746,34 +6741,6 @@ export function wire(ctx, config = {}) {
                 return ''
               }
               return [cached.rules, config?.workflows !== false ? cached.workflows : ''].filter(Boolean).join('\n\n')
-            } catch {
-              return ''
-            }
-          },
-        }),
-      )
-    })
-  }
-
-  // Agent 手艺提示词（prompts/*.md 索引注入）：xQc 的 swarm-it、土豆姐的提示词。
-  // 注意这不是「规则」——它描述的是怎么干活（对齐目标/大胆目标/实证/开 swarm），
-  // 独立开关 craftPrompts，默认开。
-  if (config?.craftPrompts !== false) {
-    ctx.inject(['systemPrompt'], (child) => {
-      child.effect(() =>
-        child.systemPrompt.section({
-          name: 'powerdsh:craft',
-          order: 241,
-          text: (context) => {
-            try {
-              const root = resolveRootSync(context)
-              if (!root) return ''
-              const cached = relayCache.get(keyOf(root))
-              if (!cached) {
-                void refreshRelay(root)
-                return ''
-              }
-              return cached.craft ?? ''
             } catch {
               return ''
             }

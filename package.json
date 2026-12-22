@@ -1,6 +1,6 @@
 {
   "name": "powerdsh",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "PowerDSH: project-scoped long-horizon workbench — git-snapshotted tasks, distilled markdown memory with a browsable index.",
   "license": "MIT",
   "repository": {

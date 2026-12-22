@@ -10,7 +10,8 @@
 # worth anything:
 #
 #   - fs + fs-search      → 读取/查找/编辑统一走 pdsh_file(read) / pdsh_find / pdsh_file(edit)；read_image、write 仍用 DSH（图片与整文件覆写无 pdsh 等价物）
-#   - todo + goal         → the continuation loop needs a plan to continue;
+#   - todo                → todo 存储面（PowerDSH relay 转述「当前待办」）；待办/目标
+#                           的模型操作面一律 pdsh_ticket，tool-goal 不挂（见下）
 #   - subagent + workflow → `pdsh_fanout` hands slices to real child agents;
 #   - ask-user            → pdsh treats a question as a pause, not a finish;
 #   - skill-filesystem    → `pdsh_skill`'s dsh target is only scanned if mounted;
@@ -75,8 +76,12 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: command-goal
             name: '@deepseek-ai/dsh-command-goal'
-          - id: tool-goal
-            name: '@deepseek-ai/dsh-tool-goal'
+          # 不挂 tool-goal：它的三个工具（get_goal/create_goal/update_goal）已被
+          # pdsh_ticket / pdsh_meeting 替代并列入 deny；且 tool-goal 会无条件注入
+          # 「create_goal…update_goal…」指引段（section 名 tool:goal）——该段挂在
+          # 预设的 scoped 层，宿主 global 层遮不掉（scoped 遮 global，反向不行），
+          # 正是「教模型用被禁工具」的直接来源。goals 服务由 dsh-goal（dsh-base
+          # 依赖）提供，摘掉本行不影响 /goal 命令与 goal-round-driver。
           - id: planning
             name: cordis:group
             group: true

@@ -55,7 +55,7 @@ Two things are deliberately separate:
 So the preset does not "unlock pdsh"; it supplies the **complement** that makes pdsh useful:
 
 - `tool-fs` + `tool-fs-search` — `pdsh_code_map` / `pdsh_code_slice` locate code, but something must edit it;
-- `tool-todo` + `tool-goal` — the continuation loop needs a plan to continue;
+- `tool-todo` — the continuation loop needs a plan to continue (`tool-goal` is deliberately NOT mounted: the goal tools are replaced by `pdsh_ticket`, and mounting it injects a "use create_goal" guidance section that teaches the model to call banned tools);
 - `delegation` (`subagent` / `subagent_fork` / `workflow`) — `pdsh_fanout` slices must be dispatchable to real child agents;
 - `tool-ask-user` — pdsh treats a question as a **pause**, not a finish; without it a text-only question would genuinely stall;
 - `skill-filesystem` — `pdsh_skill`'s `dsh` target (`~/.dsh/skills`) is only scanned when mounted;

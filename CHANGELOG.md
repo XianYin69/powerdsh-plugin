@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.5.7 — 预设摘掉 tool-goal：消除「教模型用被禁工具」的指引段
+
+- **根因**：预设挂载的 `dsh-tool-goal` 会无条件注入系统提示段 `tool:goal`（「create_goal may infer goal intent… use update_goal…」），而 get_goal / create_goal / update_goal 已被 pdsh_ticket 替代并列入 deny 清单——模型读到「去用这些工具」的指引却无工具可调，行为自然偏离设计（乱用被禁工具、不走 pdsh 工具链）。
+- **为何宿主遮不掉**：`systemPrompt.section()` 的层语义是 scoped 遮蔽 global（同名段预设层赢、反向不行）；`tool:goal` 挂在预设的 scoped 层，PowerDSH 宿主行是 global 层，同名遮蔽反向无效。唯一干净的位置是预设层：不挂。
+- **改动**：`cordis.patch.yml` 预设摘掉 `tool-goal` 行（保留 `command-goal`——/goal 是用户命令面，不注 systemPrompt 段）。goals 服务由 `dsh-goal`（dsh-base 依赖）提供，摘行不影响 /goal 命令与 goal-round-driver。deny 清单里 goal 工具名保留，防其他 preset 带回。
+- **测试**：`preset.test.mjs` 补集断言移除 tool-goal，新增「不挂 tool-goal + 保留 command-goal」负向断言；README 中英文同步。
+
 ## 0.5.6 — 设置页「附加功能」：手艺提示词逐人开关
 
 - **设置页新增「附加功能」分组**：顶部引用《百万英镑》经典台词「这得加不少钱，先生。」（The Million Pound Note, 1954）——附加功能，得加不少钱。

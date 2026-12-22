@@ -103,14 +103,13 @@ describe('预设的插件列表', () => {
     assert.ok(nestedIds(block).length >= 8, `组内条目太少：${nestedIds(block).length}`)
   })
 
-  test('装的是补集：编辑/检索、待办与目标、派发、提问、技能、交付物', () => {
+  test('装的是补集：编辑/检索、待办、派发、提问、技能、交付物', () => {
     const ids = pluginIds(presetBlock())
     for (const required of [
       'persona',
       'tool-fs',
       'tool-fs-search',
       'tool-todo',
-      'tool-goal',
       'planning',
       'compaction',
       'delegation',
@@ -121,6 +120,12 @@ describe('预设的插件列表', () => {
     ]) {
       assert.ok(ids.includes(required), `缺少 ${required}`)
     }
+  })
+
+  test('不挂 tool-goal：goal 工具已被替代，其指引段（tool:goal）是 scoped 层遮不掉的', () => {
+    const ids = pluginIds(presetBlock())
+    assert.ok(!ids.includes('tool-goal'), 'tool-goal 的 get_goal/create_goal/update_goal 已被 pdsh_ticket 替代；挂载会注入「用 create_goal」指引段，教模型用被禁工具')
+    assert.ok(ids.includes('command-goal'), '保留 command-goal：/goal 是用户命令面，不注 systemPrompt 段')
   })
 
   test('不装第二个执行面：执行走 pdsh_run，不挂 pwsh / bash', () => {

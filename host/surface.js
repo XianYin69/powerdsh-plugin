@@ -7183,7 +7183,8 @@ export function wire(ctx, config = {}) {
           // restrict 只认 global/祖先 scope 的工具名；agent 自己 scope 的工具
           // （read/glob/grep/todo/goal）不在 restrictableNames，整批传会抛错，
           // 导致一个都摘不掉。逐个尝试：能摘几个摘几个，agent-scope 的由 preset
-          // 关闭注册（read / fs-search）或执行层 guard 拦调用（todo/goal）。
+          // 不注册（read / fs-search / tool-goal，0.5.7 起摘掉）或执行层 guard
+          // 拦调用（todo_write）。goal 名字留在清单里防其他 preset 带回。
           const disposers = []
           for (const name of PDSH_REPLACED_HOST_TOOLS) {
             try {

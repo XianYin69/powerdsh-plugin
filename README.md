@@ -47,7 +47,7 @@
 所以预设不是「解锁 pdsh」，而是**给 pdsh 配齐它需要的东西**：
 
 - `tool-fs` + `tool-fs-search`：`pdsh_code_map` / `pdsh_code_slice` 负责定位，总得有东西能改；
-- `tool-todo` + `tool-goal`：续推循环得有份计划可接；
+- `tool-todo`：续推循环得有份计划可接（`tool-goal` 不挂：goal 工具已被 pdsh_ticket 替代，且它会注入「用 create_goal」的指引段，教模型用被禁工具）；
 - `delegation`（`subagent` / `subagent_fork` / `workflow`）：`pdsh_fanout` 拆出的片要能真派给子智能体；
 - `tool-ask-user`：pdsh 把提问当**暂停**而不是收尾，没有这个工具就只能纯文字问，那会真的卡住；
 - `skill-filesystem`：`pdsh_skill` 的 dsh 目标（`~/.dsh/skills`）只有挂了它才会被扫到；

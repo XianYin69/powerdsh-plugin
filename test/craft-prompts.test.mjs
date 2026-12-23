@@ -45,6 +45,23 @@ describe('craft-prompts (必读根节点 + 索引片段注入)', () => {
     assert.match(tight, /未列入|超出/)
   })
 
+  test('旧项目紧预算 2400 不能把 65 条索引全挤掉（必读全文不占索引预算）', async () => {
+    const entries = await loadCraftIndex()
+    const oldCap = craftSection(entries, { capTokens: 2400 })
+    assert.match(oldCap, /他妈的智能冰箱/, 'xQc 辱骂段常驻')
+    assert.match(oldCap, /Swap mumbo jumbo/, 'translator 常驻')
+    assert.match(oldCap, /Give 8 to 12 terms/, 'reframe 常驻')
+    assert.match(oldCap, /### xQc（xqcstack）/, 'xQc 索引段仍在')
+    assert.match(oldCap, /### 土豆姐（poteto \/ pstack）/, '土豆姐索引段仍在')
+    assert.match(oldCap, /- architect：/, '土豆姐的 skill 进了索引')
+    assert.doesNotMatch(oldCap, /未列入/, '默认预算下不截断任何索引')
+
+    const onlyXqc = craftSection(entries, { capTokens: 2400, groups: ['xqc'] })
+    assert.match(onlyXqc, /### xQc（xqcstack）/)
+    assert.doesNotMatch(onlyXqc, /### 土豆姐/, '逐人开关仍生效')
+    assert.equal(craftSection(entries, { groups: [] }), '')
+  })
+
   test('空条目时返回空串', () => {
     assert.equal(craftSection([]), '')
     assert.equal(craftSection(null), '')

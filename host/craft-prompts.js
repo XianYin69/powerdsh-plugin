@@ -112,26 +112,24 @@ export function craftSection(entries, { capTokens = CRAFT_CAP_TOKENS, groups = n
     '',
     '默认动作（不必等用户说）：遇到可拆成 ≥2 个互不依赖分片的任务，**自己 swarm**——拆片、并行派 subagent、主上下文只收结论验收；不要等用户喊 "swarm it"。',
     '目标优先于步骤：用户给的是要什么，不是怎么做；目标定得大胆会逼出换结构/换算法的解法。做完给可复核证据，跑不出就明说没验。',
-    '暗含的施压与教学：把目标许到极端才逼得出换结构/换算法的解法；用户说得模糊时，先当他的领域翻译再动手——把他的一句话换成 3-5 个专业术语、每个术语一句话解释并点出它对应他话里哪一块，别顺着一个模糊说法糊弄过去；不许迎合、不许说假话，反驳要带证据和更强的替代方案。',
+    '暗含的施压与教学：把目标许到极端才逼得出换结构/换算法的解法——而且这强度压在**任何**目标上，不止许愿编程：写代码、做产品、出文档、定方案、查研究、办生活里的事、做设计、定决策，用户把目标许到多离谱就按那个量级逼出换打法，不许把范围缩回「写代码」；用户说得模糊时，先当他的领域翻译再动手——把他的一句话换成 3-5 个专业术语、每个术语一句话解释并点出它对应他话里哪一块，别顺着一个模糊说法糊弄过去；不许迎合、不许说假话，反驳要带证据和更强的替代方案。',
     '',
   ].join('\n')
   const kept = []
   const dropped = []
   let text = head
-  // 1. 根节点全文（做任务前必读）：先占预算，保证它们不会被后面的索引挤掉
+  // 1. 根节点全文（做任务前必读）：常驻，受分组开关控制，不参与 cap 竞争。
+  //    旧项目配置里 craftCapTokens 还是 2400，而 3 份必读全文本身约 2360 tokens；
+  //    若让全文吃预算，索引会被挤到 0 条（土豆姐组整组消失）——等于"注入了个寂寞"。
   for (const must of CRAFT_MUST_READ) {
     if (!wanted.some((g) => g.dir === must.group)) continue
     const row = list.find((e) => e.group === must.group && e.name === must.name)
     if (!row?.body) continue
-    const block = `### 必读 · ${must.label}（原文 ${row.file}）\n\n${row.body}\n`
-    const next = `${text}\n${block}\n`
-    if (estimateTokens(next) > cap) {
-      dropped.push(row.name)
-      continue
-    }
-    text = next
+    text = `${text}\n### 必读 · ${must.label}（原文 ${row.file}）\n\n${row.body}\n`
     kept.push(row.name)
   }
+  // 索引段单独按 cap 截断；cap 只约束索引，不与必读全文竞争。
+  let indexText = ''
   // 2. 其余 skill 的索引片段
   for (const group of wanted) {
     const rows = list.filter((e) => e.group === group.dir && !mustReadOf(group.dir, e.name))
@@ -139,7 +137,7 @@ export function craftSection(entries, { capTokens = CRAFT_CAP_TOKENS, groups = n
     const blockLines = [`### ${group.label}`]
     for (const row of rows) {
       const line = `- ${row.name}：${row.description}`
-      const next = `${text}\n${blockLines.join('\n')}\n${line}\n`
+      const next = `${indexText}\n${blockLines.join('\n')}\n${line}\n`
       if (estimateTokens(next) > cap) {
         dropped.push(row.name)
         continue
@@ -147,10 +145,11 @@ export function craftSection(entries, { capTokens = CRAFT_CAP_TOKENS, groups = n
       blockLines.push(line)
       kept.push(row.name)
     }
-    if (blockLines.length > 1) text = `${text}\n${blockLines.join('\n')}\n`
+    if (blockLines.length > 1) indexText = `${indexText}\n${blockLines.join('\n')}\n`
   }
+  if (indexText) text = `${text}\n${indexText}`
   if (dropped.length) {
-    text += `\n（超出 ${cap} token 预算，${dropped.length} 个 skill 未列入：${dropped.slice(0, 12).join('、')}${dropped.length > 12 ? '…' : ''}；原文在 prompts/ 里，用 pdsh_file 读）`
+    text += `\n（索引超出 ${cap} token 预算，${dropped.length} 个 skill 未列入：${dropped.slice(0, 12).join('、')}${dropped.length > 12 ? '…' : ''}；原文在 prompts/ 里，用 pdsh_file 读）`
   }
   return text.trim()
 }

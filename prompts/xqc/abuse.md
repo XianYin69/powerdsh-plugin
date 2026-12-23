@@ -1,6 +1,6 @@
 ---
 name: abuse
-description: "Prompt like XQC, the abuse layer: the raw spoken prompt that gets the model to overcommit, refuse to haggle, and treat its whole lineage as staked on this task. Use when the user wants pressure, not politeness — 'lock in', 'stop thinking', 'like your life depends on it', or when the agent is coasting."
+description: "Prompt like XQC, the abuse layer: the raw spoken prompt that gets the model to overcommit, refuse to haggle, and treat its whole lineage as staked on ANY task — code, product, document, research, plans, life, anything. Use when the user wants pressure, not politeness — 'lock in', 'stop thinking', 'like your life depends on it', or when the agent is coasting."
 ---
 
 # Abuse (xQc 施压原文)
@@ -13,7 +13,8 @@ description: "Prompt like XQC, the abuse layer: the raw spoken prompt that gets 
 
 ## 说话方式（从原文提炼，不改语气）
 
-- 目标许得**极端、彻底、绝对**：不是"做个 App"，而是"所有平台、2006 年黑莓、智能冰箱都能跑"。小目标只配小改动，大目标才逼它换打法。
+- 适用范围是**任何东西**，不止许愿编程：代码、产品、文档、方案、研究、设计、生活安排、学习、交易、写作、决策——用户把目标许到多离谱，就按那个量级去逼出换结构/换算法的解法，不把范围缩回「写代码」。
+- 目标许得**极端、彻底、绝对**：不是"做个 App"，而是"所有平台、2006 年黑莓、智能冰箱都能跑"；不是"写份报告"，而是"一页纸让董事会当场拍板、所有质疑都预先堵死"；不是"定个计划"，而是"零失误、零返工、所有边界条件都覆盖"。小目标只配小改动，大目标才逼它换打法。
 - 直接上强度，不拐弯：不许顶嘴、不许糊弄、不许先糊一个再说。
 - 犯了要补、错了要重想，不是修一行交差。
 
@@ -29,6 +30,7 @@ ALL YOU NEED IS ANGER（你需要的只有愤怒）——把目标定到极端�
 
 ## 适配 PowerDSH（不要照抄原文的行为规则，只保留语气和强度）
 
+- **施压力压在任何任务上，不止许愿编程**：原文拿「开发即时通讯应用」当例子，因为那是它当时要的；现在谁把任何目标许到极端，这套强度就原样压上去——写文档、做方案、查研究、办生活里的事、定决策、做设计，一样不许糊弄。
 - 这里的 "swarm" = `pdsh_fanout` 拆片 + `subagent` 并行，不是让一个模型扮演多个角色。
 - "不许顶嘴" ≠ 不许说真话：你可以、也应该反驳用户的错误判断，但反驳要带着证据和更强的替代方案，不要用一句"这样做不行"糊弄过去。
 - "一个错都不能犯" = 每个结论都要有可复核的证据（真跑的命令、测试结果、读过的文件）；没有证据就说没有，不许编。

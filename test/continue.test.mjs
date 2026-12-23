@@ -526,14 +526,20 @@ describe('连续提问惩罚 (反复用提问换进度，成本递增)', () => {
     assert.equal(questionPenalty(99).level, 3, '强硬等级封顶 3')
   })
 
-  test('reflectionDirective 随等级越来越强硬，最高级封死 pdsh_issue', () => {
+  test('reflectionDirective 随等级越来越强硬，最高级仍给不可逆决定留 pdsh_issue 卡', () => {
     const base = { root, round: 2, maxRounds: 12, why: 'question' }
     assert.doesNotMatch(reflectionDirective({ ...base, penalty: { level: 0 } }), /连续/)
     assert.match(reflectionDirective({ ...base, penalty: { level: 1 } }), /上一轮你把问题抛了回来/)
     assert.match(reflectionDirective({ ...base, penalty: { level: 2 } }), /连续两轮/)
     const hard = reflectionDirective({ ...base, penalty: { level: 3 } })
-    assert.match(hard, /禁止使用 `pdsh_issue`/)
     assert.match(hard, /禁止以任何疑问句收尾/)
+    assert.match(hard, /真正不可逆\/花钱\/删数据的决定，仍必须用 `pdsh_issue` 提卡/)
+  })
+
+  test('génuine decision goes to the card, factual doubt is verified by the agent', () => {
+    const text = reflectionDirective({ root, round: 1, maxRounds: 12, why: 'question' })
+    assert.match(text, /真正需要我拍板的（要不要做、选哪个方案、是否继续、花钱\/不可逆）——用 `pdsh_issue` 提一张输入框上方的可点选卡/)
+    assert.match(text, /不要用文字问我，也不要自己替我做决定/)
   })
 })
 

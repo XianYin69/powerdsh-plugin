@@ -229,7 +229,7 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `qualityTimeoutMs` | `300000` | Timeout for the self-check command. |
 | `relayRules` / `rulesTokens` | `true` / `900` | Inject rules and the merged-rules token budget. |
 | `craftPrompts` / `craftXqc` / `craftPoteto` | `true` / `true` / `true` | Agent-craft prompts: all 67 SKILL.md files under `prompts/xqc/` + `prompts/poteto/` keep their full text; the injected section is only the index fragment (name + one-line description), full text read on demand via `pdsh_file`. Per-person toggles live in Settings → Extras: on = inject that person's index, off = don't. |
-| `craftCapTokens` | `2400` | Token budget of the craft index fragment. |
+| `craftCapTokens` | `4600` | Token budget of must-read full texts + index snippets (about 4132 in practice). |
 | `workflows` | `true` | Inject the workflow index. |
 | `globalMemory` / `globalMemoryTokens` | `true` / `800` | Global memory injection and budget. |
 | `writeDedupeThreshold` | `0.7` | Title similarity at which a new node rewrites an old one. |

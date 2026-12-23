@@ -1448,24 +1448,33 @@ export function makeDistill(ctx, exec, config) {
     if (!provider || !model) throw new Error('no provider/model in this session context')
     const maxNodes = Number(config?.distillMaxNodes ?? 4)
     const prompt = buildDistillPrompt({ task, summary, journal })
-    let text = ''
-    for await (const chunk of llm.stream({
-      provider,
-      model,
-      system: prompt.system,
-      messages: prompt.messages,
-      temperature: 0.2,
-      maxTokens: Math.max(400, Math.min(2000, maxNodes * 320)),
-      signal: exec?.signal,
-    })) {
-      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
-      if (chunk?.type === 'finish' && chunk.reason && chunk.reason.kind !== 'stop') {
-        throw new Error(`distill stopped: ${chunk.reason.kind}`)
+    const baseTokens = Math.max(400, Math.min(2000, maxNodes * 320))
+    // max-tokens 是输出预算不够（不是模型失败）：翻倍重试一次，把长节点用完。
+    // 上次 task-011 就死在这一步——蒸馏炸 max-tokens 后退回 fallback 节点，
+    // 收尾带告警卡住，任务永久悬挂。
+    for (const attempt of [baseTokens, baseTokens * 2]) {
+      let text = ''
+      let truncated = false
+      for await (const chunk of llm.stream({
+        provider,
+        model,
+        system: prompt.system,
+        messages: prompt.messages,
+        temperature: 0.2,
+        maxTokens: attempt,
+        signal: exec?.signal,
+      })) {
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+        if (chunk?.type === 'finish' && chunk.reason && chunk.reason.kind !== 'stop') {
+          if (chunk.reason.kind === 'max-tokens') truncated = true
+          else throw new Error(`distill stopped: ${chunk.reason.kind}`)
+        }
       }
+      const nodes = parseDistilledNodes(text, { max: maxNodes })
+      if (nodes.length) return nodes
+      if (!truncated) throw new Error('distill reply had no usable nodes')
     }
-    const nodes = parseDistilledNodes(text, { max: maxNodes })
-    if (!nodes.length) throw new Error('distill reply had no usable nodes')
-    return nodes
+    throw new Error('distill stopped: max-tokens')
   }
   // 验收记账：回不出节点 = 验收不过，算连败；成功即回落（路由在 runOnce 前已查过表）。
   return async (input) => {
@@ -1737,9 +1746,15 @@ export function createTools(ctx) {
           autoRounds.delete(sessionId)
           autoDecision.delete(sessionId)
           autonomousPending.delete(sessionId)
-          // 这条任务已经收尾，收尾指令不能再被重排（否则模型每轮重复收尾）。
-          if (result.task && closeAsked.get(sessionId) === result.task) closeAsked.delete(sessionId)
-          if (result.ok) void recordNotify(sessionId, 'task-done').catch(() => {})
+          // 收尾失败（创作闸拒绝 / 蒸馏 max-tokens / git 冲突）时也必须清掉
+          // closeAsked：标记是在「排收尾指令」时打的，不清就会永久不再排，
+          // 任务从此挂在 activeTask 上——正是「任务开了不收尾」的根因。
+          if (result.ok) {
+            if (result.task && closeAsked.get(sessionId) === result.task) closeAsked.delete(sessionId)
+            void recordNotify(sessionId, 'task-done').catch(() => {})
+          } else {
+            closeAsked.delete(sessionId)
+          }
         }
         try {
           await ctx.workingDirectory.set(exec.agent, root)

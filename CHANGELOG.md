@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.5.8 — 手艺提示词必读根节点 + 任务自动收尾失败自愈
+
+- **手艺提示词真正生效（用户拍板）**：此前每轮只注入 67 条英文 description 索引，施压原文已删、translator/reframe 正文留在文件里靠模型自觉读——既没有施压/迎合，也没教会专业词汇。本版新增 `prompts/xqc/abuse.md`（xQc 语音直喷辱骂原文，从 git 历史取回），并把 `abuse` / `translator` / `reframe` 三个根节点设为**做任务前必读**：`CRAFT_MUST_READ` 的正文常驻注入，其余 65 个仍只给索引片段；`craftCapTokens` 默认 2400→4600（实际约 4132 tokens，全量不截断）。逐人开关 `craftPrompts` / `craftXqc` / `craftPoteto` 完全不变，必读段也跟分组开关走。
+- **任务不收尾（自动收尾失败后永久挂死）**：`pdsh_task_done` 失败（创作闸拒绝 / 蒸馏 max-tokens / git 冲突）时，`closeAsked` 标记没清 → 之后 no-work 不再排收尾指令，任务永久挂在 `activeTask`。现在失败也清标记，允许再次收尾；`makeDistill` 遇 `max-tokens` 输出预算不够时自动翻倍重试一次。
+- **测试**：`craft-prompts.test.mjs` 钉住必读根节点全文 + 逐人开关；`surface.test.mjs` 钉住 max-tokens 翻倍重试。
+
+
 ## 0.5.7 — 预设摘掉 tool-goal：消除「教模型用被禁工具」的指引段
 
 - **根因**：预设挂载的 `dsh-tool-goal` 会无条件注入系统提示段 `tool:goal`（「create_goal may infer goal intent… use update_goal…」），而 get_goal / create_goal / update_goal 已被 pdsh_ticket 替代并列入 deny 清单——模型读到「去用这些工具」的指引却无工具可调，行为自然偏离设计（乱用被禁工具、不走 pdsh 工具链）。

@@ -529,6 +529,34 @@ describe('LLM distillation wiring (fake llm, no money spent)', () => {
     await assert.rejects(() => makeDistill(ctx, exec, {})({ task: { id: 't' } }), /distill stopped: error/)
   })
 
+  test('max-tokens truncation retries once with a doubled budget (task 收尾卡死根因)', async () => {
+    // 第一次输出被 max-tokens 截断 → 翻倍重试一次；第二次完整返回即成功。
+    const calls = []
+    const stream = async function* (request) {
+      calls.push(request.maxTokens)
+      if (calls.length === 1) {
+        // 截断：JSON 半截，解析不出节点
+        yield { type: 'text-delta', text: '[{\"title\":\"甲\",\"summ' }
+        yield { type: 'finish', reason: { kind: 'max-tokens' } }
+      } else {
+        yield { type: 'text-delta', text: '[{\"title\":\"甲\",\"summary\":\"乙\",\"tags\":[]}]' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    const nodes = await makeDistill({ llm: { stream } }, exec, { distillMaxNodes: 4 })({ task: { id: 't' } })
+    assert.equal(nodes.length, 1)
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1], calls[0] * 2)
+  })
+
+  test('max-tokens 两次都截断才报错', async () => {
+    const stream = async function* () {
+      yield { type: 'text-delta', text: '[{\"title\":\"甲\",\"summ' }
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+    }
+    await assert.rejects(() => makeDistill({ llm: { stream } }, exec, {})({ task: { id: 't' } }), /distill stopped: max-tokens/)
+  })
+
   test('missing pieces fail with a reason the caller can log', async () => {
     await assert.rejects(() => makeDistill({}, exec, {})({ task: { id: 't' } }), /llm service unavailable/)
     await assert.rejects(() => makeDistill({ llm: { stream: streamOf() } }, {}, {})({ task: { id: 't' } }), /no provider\/model/)

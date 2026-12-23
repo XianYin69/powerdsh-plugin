@@ -97,8 +97,8 @@ export const DEFAULT_CONFIG = {
   // 逐人开关（设置页「附加功能」）：开=注入那个人的索引片段，关=不注入。
   craftXqc: true,
   craftPoteto: true,
-  // 手艺提示词的索引片段 token 预算（67 条 name+description 约 2000；原文在 prompts/，按需读）。
-  craftCapTokens: 2400,
+  // 手艺提示词的 token 预算：3 个必读根节点全文 + 65 条索引片段约 4132 tokens。
+  craftCapTokens: 4600,
   // 工作流索引注入（.pdsh/workflows/*.md 的名字 + 一行说明；正文按需 pdsh_workflow 取）。
   workflows: true,
   // 全局记忆（~/.dsh/powerdsh/nodes）注入开关：跨项目的经验，与项目记忆分开算预算。

@@ -972,11 +972,11 @@ window.__ModuleLoader__.load({
       'settings.extrasQuote': '「这得加不少钱，先生。」',
       'settings.extrasQuoteFrom': '——《百万英镑》（The Million Pound Note, 1954）',
       'settings.craftXqc': '注入 xQc（xqcstack）手艺提示词',
-      'settings.craftXqcHint': 'prompts/xqc/*.md 的索引片段（swarm 分片心法等）。开=注入，关=不注入；改完下一轮生效，不用重启。',
+      'settings.craftXqcHint': 'xQc 组：施压辱骂段（abuse）+ translator 做任务前必读全文，其余只给索引片段。开=注入，关=不注入；改完下一轮生效，不用重启。',
       'settings.craftPoteto': '注入土豆姐（poteto / pstack）提示词',
-      'settings.craftPotetoHint': 'prompts/poteto/*.md 的索引片段（restate / 实证验收 / 结构化修复等心法）。开=注入，关=不注入。',
+      'settings.craftPotetoHint': '土豆姐组：reframe 做任务前必读全文，其余只给索引片段（restate / 实证验收 / 结构化修复等心法）。开=注入，关=不注入。',
       'settings.craftBudget': '手艺提示词预算（tokens）',
-      'settings.craftBudgetHint': '索引片段的 token 上限；超出的 skill 不进索引（原文仍在 prompts/ 里，需要时 pdsh_file 读）。',
+      'settings.craftBudgetHint': '必读全文 + 索引片段的 token 上限；超出的 skill 不进索引（原文仍在 prompts/ 里，需要时 pdsh_file 读）。',
       'settings.groupDesktop': '桌面更新',
       'settings.rulesTokens': '规则预算（tokens）',
       'settings.rulesTokensHint': '.pdsh/rules/*.md 与模式级规则合并后的注入上限，超出按行截断。',
@@ -1339,11 +1339,11 @@ window.__ModuleLoader__.load({
       'settings.extrasQuote': '"That would cost a good deal of money, sir."',
       'settings.extrasQuoteFrom': '— The Million Pound Note (1954)',
       'settings.craftXqc': 'Inject xQc (xqcstack) craft prompts',
-      'settings.craftXqcHint': 'Index snippets of prompts/xqc/*.md (swarm slicing and friends). On = injected, off = not.',
+      'settings.craftXqcHint': 'xQc group: abuse + translator full text as must-read before tasks, the rest as index snippets. On = injected, off = not.',
       'settings.craftPoteto': 'Inject poteto (pstack) prompts',
-      'settings.craftPotetoHint': 'Index snippets of prompts/poteto/*.md (restate / prove it works / encode lessons in structure).',
+      'settings.craftPotetoHint': 'poteto group: reframe full text as must-read before tasks, the rest as index snippets. On = injected, off = not.',
       'settings.craftBudget': 'Craft prompt budget (tokens)',
-      'settings.craftBudgetHint': 'Token cap of the index snippet; skills beyond it stay in prompts/ (read via pdsh_file when needed).',
+      'settings.craftBudgetHint': 'Token cap of must-read full texts + index snippets; skills beyond it stay in prompts/ (read via pdsh_file when needed).',
       'settings.groupDesktop': 'Desktop update',
       'settings.rulesTokens': 'Rules budget (tokens)',
       'settings.rulesTokensHint': 'Injection cap for the merged .pdsh/rules/*.md and mode rules; overflow is cut by line.',
@@ -4513,7 +4513,7 @@ window.__ModuleLoader__.load({
                   row(t('settings.craftPoteto'), toggle(config.craftPoteto !== false, function (value) {
                     saveConfig({ craftPoteto: value })
                   }), t('settings.craftPotetoHint')),
-                  row(t('settings.craftBudget'), input(String(config.craftCapTokens || 2400), function (value) {
+                  row(t('settings.craftBudget'), input(String(config.craftCapTokens || 4600), function (value) {
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 200) saveConfig({ craftCapTokens: Math.floor(parsed) })
                   }, { width: 90 }), t('settings.craftBudgetHint')),

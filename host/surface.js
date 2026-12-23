@@ -5850,6 +5850,41 @@ export function realUserText(markdown) {
   return (match?.[1] ?? '').trim()
 }
 
+/** 终端提示符/命令行：粘进来的 shell 输出不是任务目标。 */
+const SHELL_PROMPT_LINE = /^\s*(?:[╭╰]|(?:PS\s+)?[A-Za-z]:\\|[\w.-]+@[\w.-]+[\s:])|^\s*(?:❯|\$|#|>)\s*/
+const SHELL_COMMAND_LINE = /^\s*(?:❯|\$|#|>)?\s*(?:sudo\s+)?(?:npm|npx|pnpm|yarn|node|python3?|pip|git|curl|wget|ls|cd|cat|grep|rg|sed|awk|find|make|cargo|go|docker|systemctl|journalctl|ssh|scp|tar|unzip|chmod|chown)\b/
+const TASK_VERB = /(修|改|加|做|写|实现|重构|删|优化|跑|查|生成|创建|整理|发布|推送|设计|分析|迁移|补|拆|验证|测试|装|配置|部署|导出|导入|同步|清理|替换|接入|排查|定位)/
+const cjkCount = (text) => (String(text ?? '').match(/[\u4e00-\u9fff]/g) ?? []).length
+
+/**
+ * 从用户原文里提取任务目标：跳过终端提示符与命令行，取中文信息量最大的那一行。
+ * 粘进来的 shell 会话（`╭─…` / `╰─❯ npm search …`）不是指令，返回空串。
+ */
+export function taskGoalFromUserText(text) {
+  const raw = String(text ?? '')
+  if (!raw.trim()) return ''
+  const lines = raw.split('\n').map((line) => line.trim()).filter(Boolean)
+  const kept = lines
+    .filter((line) => !SHELL_PROMPT_LINE.test(line) && !SHELL_COMMAND_LINE.test(line))
+    .map((line) => line.replace(/^(?:❯|\$|#|>)\s*/, ''))
+  if (!kept.length) return ''
+  const best = kept.reduce((a, b) => (cjkCount(b) > cjkCount(a) ? b : a), kept[0])
+  return best.trim().slice(0, 200)
+}
+
+/** 这一轮用户消息是不是粘进来的 shell 会话（不是指令）。 */
+export function looksLikeShellPaste(text) {
+  const raw = String(text ?? '')
+  if (!raw.trim()) return false
+  return /^\s*[╭╰]/m.test(raw) || /╰─❯/.test(raw) || raw.split('\n').filter((line) => SHELL_PROMPT_LINE.test(line)).length >= 2
+}
+
+/** 目标里有没有可执行的动作；纯提问/抱怨（「怎么还是旧版本」）不算任务。 */
+export function isActionableTaskGoal(goal) {
+  const text = String(goal ?? '').trim()
+  return text.length >= 4 && TASK_VERB.test(text)
+}
+
 export function messageText(message) {
   const blocks = Array.isArray(message?.content) ? message.content : []
   const parts = []
@@ -6112,6 +6147,7 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     // 与旧语义的区别：不需要手动 pdsh_task_start，也不需要用户喊"继续"。
     try {
       const realUser = realUserText(recorded?.markdown)
+      const goal = taskGoalFromUserText(realUser)
       const previousUser = lastUserBySession.get(sessionId) ?? ''
       const seenTurns = (seenRealTurns.get(sessionId) ?? 0) + (realUser ? 1 : 0)
       seenRealTurns.set(sessionId, seenTurns)
@@ -6119,14 +6155,17 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
       if (
         config.autoTaskOnContinue !== false &&
         !state.activeTask &&
-        realUser &&
+        goal &&
+        // 粘进来的 shell 会话（终端提示符 + 命令输出）不是任务；纯提问/抱怨也不是。
+        !looksLikeShellPaste(realUser) &&
+        isActionableTaskGoal(goal) &&
         seenTurns >= 2 &&
         !payload?.reason?.kind?.match(/cancelled|aborted/i)
       ) {
         // 有上一轮真实指令时要求换话题，避免把同一件事的追问误判成新任务。
-        const fresh = !previousUser || isNewTopic(realUser, previousUser)
+        const fresh = !previousUser || isNewTopic(goal, previousUser)
         if (fresh) {
-          const started = await startTask(root, { goal: realUser, worktree: true })
+          const started = await startTask(root, { goal, worktree: true })
           if (started.ok) {
             try {
               await ctx.workingDirectory.set(agent, started.task.worktree)

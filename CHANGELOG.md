@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.5.12 — 不再把粘进来的终端会话当任务开
+
+- **根因**：`autoTaskOnContinue` 只看「真实用户消息 + 第 2 轮以上 + 换了话题」，于是把用户粘的终端会话（`╭─ethanyan@ThinkPad ~` / `╰─❯ npm search powerdsh … 怎么还是旧版本`）当成新任务，goal 直接把终端提示符当目标，还切了 worktree。
+- **修法**（`host/surface.js`）：
+  - `taskGoalFromUserText()`：跳过终端提示符行（`╭─`/`╰─`/`user@host`/`❯ $ # >`）、命令行（npm/git/curl/ls…），取中文信息量最大的那行当目标；
+  - `looksLikeShellPaste()`：整段是粘进来的 shell 会话 → 不开任务；
+  - `isActionableTaskGoal()`：目标里没有动作动词（纯提问/抱怨，如「怎么还是旧版本」）→ 不开任务；
+  - `startTask()` 拒绝空 goal。
+- **数据清理**：删掉脏任务 task-012（worktree 与分支）、清空 `state.activeTask` 和遗留 warnings。
+- **测试**：`new-topic.test.mjs` 钉住「shell 粘贴不误判成任务 / 纯提问不算任务 / 指令才算」。
+
 ## 0.5.11 — 反思续推：真正要拍板的决定必须落到 pdsh_issue 卡上
 
 - **决策卡不出现的根因**：反思续推第 1 条原话是「先把上一条里那个疑问自己回答掉」，模型照做 → 用文字问「要我就按 1 落最小版吗？」→ 没调 `pdsh_issue` → 输入框上方自然没有卡。这不是渲染坏了，是**根本没生成 issue**。

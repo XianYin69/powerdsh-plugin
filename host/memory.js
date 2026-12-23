@@ -617,6 +617,7 @@ export async function startTask(root, { goal, worktree = true }) {
   if (state.activeTask) {
     return { ok: false, reason: 'a task is already active', task: state.activeTask }
   }
+  if (!String(goal ?? '').trim()) return { ok: false, reason: 'a task needs a goal' }
   const memoryTip = await revParse(root, `refs/heads/${MEMORY_BRANCH}`)
   if (!memoryTip) return { ok: false, reason: `branch ${MEMORY_BRANCH} is missing; authorize the project first` }
   const seq = Number(state.taskSeq ?? 0) + 1

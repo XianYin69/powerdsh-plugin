@@ -228,8 +228,8 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `qualityCommand` | `""` | Optional project self-check command run at turn end. |
 | `qualityTimeoutMs` | `300000` | Timeout for the self-check command. |
 | `relayRules` / `rulesTokens` | `true` / `900` | Inject rules and the merged-rules token budget. |
-| `craftPrompts` / `craftXqc` / `craftPoteto` | `true` / `true` / `true` | Agent-craft prompts: all 67 SKILL.md files under `prompts/xqc/` + `prompts/poteto/` keep their full text. Three root nodes (`abuse`, `translator`, `reframe`) are injected as must-read full text before any task and do **not** compete for the index budget; the rest are index fragments (name + one-line description) read on demand via `pdsh_file`. Per-person toggles live in Settings → Extras: on = inject that person's must-read text + index, off = don't. The abuse pressure applies to **any** goal, not just coding. |
-| `craftCapTokens` | `4600` | Token budget for the index fragments (the three must-read full texts are always resident and do not count against it; 4600 fits all 65 entries, about 4483 tokens). |
+| `craftPrompts` / `craftXqc` / `craftPoteto` | `true` / `true` / `true` | Agent-craft prompts: all 67 SKILL.md files under `prompts/xqc/` + `prompts/poteto/` keep their full text. The injected section carries **only the index fragments** (name + one-line description); for every enabled group it ends with an explicit directive to read that group's full text with `pdsh_file` (the index name is the file name). Per-person toggles live in Settings → Extras: on = index + read directive, off = nothing. The abuse pressure applies to **any** goal, not just coding. |
+| `craftCapTokens` | `2400` | Token budget for the index fragments (all 65 entries fit in about 2332 tokens; full texts are read on demand via `pdsh_file`, never resident). |
 | `workflows` | `true` | Inject the workflow index. |
 | `globalMemory` / `globalMemoryTokens` | `true` / `800` | Global memory injection and budget. |
 | `writeDedupeThreshold` | `0.7` | Title similarity at which a new node rewrites an old one. |

@@ -4,9 +4,9 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { CRAFT_CAP_TOKENS, CRAFT_DESC_CHARS, CRAFT_MUST_READ, craftSection, loadCraftIndex, loadCraftPrompts } from '../host/craft-prompts.js'
+import { CRAFT_CAP_TOKENS, CRAFT_DESC_CHARS, craftSection, loadCraftIndex, loadCraftPrompts } from '../host/craft-prompts.js'
 
-describe('craft-prompts (必读根节点 + 索引片段注入)', () => {
+describe('craft-prompts (索引注入 + pdsh_file 读取指引)', () => {
   test('读取两个仓库的全部 skill 原文', async () => {
     const entries = await loadCraftIndex()
     assert.ok(entries.length >= 10, `条目太少：${entries.length}`)
@@ -15,28 +15,27 @@ describe('craft-prompts (必读根节点 + 索引片段注入)', () => {
     assert.ok(groups.has('poteto'), '土豆姐的 skill 要读到')
   })
 
-  test('每条索引是 skill 名 + 一句 description，并带正文供必读节点使用', async () => {
+  test('每条索引是 skill 名 + 一句 description', async () => {
     const entries = await loadCraftIndex()
     const swarm = entries.find((e) => e.name === 'swarm' && e.group === 'xqc')
     assert.ok(swarm, 'xqc 的 swarm 要读到')
     assert.ok(swarm.description.length > 0)
     assert.ok(swarm.description.length <= CRAFT_DESC_CHARS, 'description 被截到上限以内')
-    const abuse = entries.find((e) => e.name === 'abuse' && e.group === 'xqc')
-    assert.ok(abuse?.body?.includes('他妈的智能冰箱'), '辱骂原文完整入库')
   })
 
-  test('必读根节点全文常驻：abuse 辱骂段 + translator + reframe', async () => {
+  test('只给索引：全文正文不常驻，但开关开的组要引导用 pdsh_file 读原文', async () => {
     const entries = await loadCraftIndex()
     const section = craftSection(entries)
-    assert.match(section, /做任务前必读/)
-    assert.match(section, /他妈的智能冰箱/, 'xQc 辱骂段常驻')
-    assert.match(section, /Swap mumbo jumbo/, 'translator 术语翻译正文常驻')
-    assert.match(section, /Give 8 to 12 terms/, 'reframe 专家词汇正文常驻')
+    assert.doesNotMatch(section, /他妈的智能冰箱/, 'abuse 全文不常驻')
+    assert.doesNotMatch(section, /Swap mumbo jumbo/, 'translator 全文不常驻')
+    assert.doesNotMatch(section, /Give 8 to 12 terms/, 'reframe 全文不常驻')
+    assert.match(section, /### xQc（xqcstack）/)
+    assert.match(section, /### 土豆姐（poteto \/ pstack）/)
+    assert.match(section, /prompts\/xqc\/<name>\.md/)
+    assert.match(section, /prompts\/poteto\/<name>\.md/)
+    assert.match(section, /只读了索引不算读过原文/)
     assert.match(section, /自己 swarm/, '默认动作：不等用户喊，自己拆片')
-    assert.match(section, /- swarm：/)
-    // 非必读节点只给片段，不出现正文长段
-    assert.doesNotMatch(section, /Carve it/, '正文细节不进索引，需要时 pdsh_file 读')
-    assert.equal(CRAFT_MUST_READ.length, 3)
+    assert.match(section, /不止许愿编程/, '施压范围是任何目标')
   })
 
   test('按预算截断，并标注未列入的 skill', async () => {
@@ -45,12 +44,9 @@ describe('craft-prompts (必读根节点 + 索引片段注入)', () => {
     assert.match(tight, /未列入|超出/)
   })
 
-  test('旧项目紧预算 2400 不能把 65 条索引全挤掉（必读全文不占索引预算）', async () => {
+  test('旧项目紧预算 2400 不能把 65 条索引全挤掉', async () => {
     const entries = await loadCraftIndex()
     const oldCap = craftSection(entries, { capTokens: 2400 })
-    assert.match(oldCap, /他妈的智能冰箱/, 'xQc 辱骂段常驻')
-    assert.match(oldCap, /Swap mumbo jumbo/, 'translator 常驻')
-    assert.match(oldCap, /Give 8 to 12 terms/, 'reframe 常驻')
     assert.match(oldCap, /### xQc（xqcstack）/, 'xQc 索引段仍在')
     assert.match(oldCap, /### 土豆姐（poteto \/ pstack）/, '土豆姐索引段仍在')
     assert.match(oldCap, /- architect：/, '土豆姐的 skill 进了索引')
@@ -67,21 +63,19 @@ describe('craft-prompts (必读根节点 + 索引片段注入)', () => {
     assert.equal(craftSection(null), '')
   })
 
-  test('groups 逐人开关：必读段和索引都跟着分组走，全关返回空串', async () => {
+  test('groups 逐人开关：索引段和读取指引都跟着分组走，全关返回空串', async () => {
     const entries = await loadCraftIndex()
     const onlyXqc = craftSection(entries, { groups: ['xqc'] })
     assert.match(onlyXqc, /### xQc（xqcstack）/)
-    assert.match(onlyXqc, /他妈的智能冰箱/, 'xQc 开 → abuse 常驻')
-    assert.match(onlyXqc, /Swap mumbo jumbo/, 'xQc 开 → translator 常驻')
-    assert.doesNotMatch(onlyXqc, /Give 8 to 12 terms/, 'poteto 关 → reframe 不注入')
+    assert.match(onlyXqc, /prompts\/xqc\/<name>\.md/, 'xQc 开 → 指引读 xqc 原文')
     assert.doesNotMatch(onlyXqc, /### 土豆姐/)
+    assert.doesNotMatch(onlyXqc, /prompts\/poteto/, 'poteto 关 → 不给 poteto 指引')
 
     const onlyPoteto = craftSection(entries, { groups: ['poteto'] })
     assert.match(onlyPoteto, /### 土豆姐（poteto \/ pstack）/)
-    assert.match(onlyPoteto, /Give 8 to 12 terms/, 'poteto 开 → reframe 常驻')
-    assert.doesNotMatch(onlyPoteto, /他妈的智能冰箱/, 'xQc 关 → abuse 不注入')
-    assert.doesNotMatch(onlyPoteto, /Swap mumbo jumbo/, 'xQc 关 → translator 不注入')
+    assert.match(onlyPoteto, /prompts\/poteto\/<name>\.md/, 'poteto 开 → 指引读 poteto 原文')
     assert.doesNotMatch(onlyPoteto, /### xQc/)
+    assert.doesNotMatch(onlyPoteto, /prompts\/xqc/, 'xQc 关 → 不给 xqc 指引')
 
     assert.equal(craftSection(entries, { groups: [] }), '')
     const both = craftSection(entries, { groups: ['xqc', 'poteto'] })

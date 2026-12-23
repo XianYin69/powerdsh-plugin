@@ -190,9 +190,9 @@ note: 重启后复查
 | `qualityOnlyWhenTask` | `true` | 只在**有活动任务**时才跑自检（纯问答不跑，省下每轮十几秒）；设 `false` 回到每轮都跑 |
 | `relayRules` | `true` | 注入规则（`.pdsh/rules/*.md` 目录 + 老的单文件 `.pdsh/rules.md` + 模式级 `rules-<mode>/`），超预算按行截断；缺文件不占预算 |
 | `rulesTokens` | `900` | 规则合并后的 token 预算 |
-| `craftPrompts` | `true` | Agent 手艺提示词总闸：`prompts/xqc/` + `prompts/poteto/` 共 68 份 SKILL.md 保留完整原文；3 个根节点（`abuse` 辱骂施压原文、`translator` 术语翻译、`reframe` 专家词汇）**做任务前必读**、正文常驻注入（不占索引预算），其余 65 个只给索引片段（name + 一句 description），正文按需 `pdsh_file` 读。施压强度压在**任何**目标上，不止许愿编程 |
-| `craftXqc` / `craftPoteto` | `true` / `true` | 逐人开关（设置页「附加功能」）：开=注入那个人的必读全文 + 索引片段，关=不注入 |
-| `craftCapTokens` | `4600` | 索引片段的 token 预算（3 份必读全文常驻、不占此预算；4600 下 65 条索引全进，约 4483 tokens；旧项目 2400 也能全进） |
+| `craftPrompts` | `true` | Agent 手艺提示词总闸：`prompts/xqc/` + `prompts/poteto/` 共 68 份 SKILL.md 保留完整原文；注入段**只给索引片段**（name + 一句 description）。开关开的组，注入段末尾明确指引模型用 `pdsh_file` 读该组完整原文（索引里的 name 就是文件名）。施压强度压在**任何**目标上，不止许愿编程 |
+| `craftXqc` / `craftPoteto` | `true` / `true` | 逐人开关（设置页「附加功能」）：开=注入那个人的索引 + 读取原文指引，关=不注入 |
+| `craftCapTokens` | `2400` | 索引片段的 token 预算（65 条索引约 2332 tokens，全进不截断；全文不常驻，由模型按指引 `pdsh_file` 读） |
 | `workflows` | `true` | 注入工作流索引（`.pdsh/workflows/*.md` 的名字 + 一行说明）；正文按需 `pdsh_workflow` 取 |
 | `globalMemory` | `true` | 注入全局记忆 `~/.dsh/powerdsh/nodes`（跨项目经验，与项目记忆分开算预算） |
 | `globalMemoryTokens` | `800` | 全局记忆的 token 预算 |

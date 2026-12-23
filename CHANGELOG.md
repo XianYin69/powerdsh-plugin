@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.5.10 — 恢复 persona 原样 + 手艺提示词只注索引并指引 pdsh_file 读原文
+
+- **恢复 persona**：0.5.8 把 0.5.5 加进去的「官方提示词全文见 prompts/…」段删了，同时把原本的「Agent 手艺（目标对齐 · 大胆目标 · 实证验收）」整段也丢了。现在 persona 恢复成加入这两个人提示词之前的原样，手艺提示词不再改动 persona。
+- **手艺提示词只注索引**：`powerdsh:craft` 改为只给 65 条索引（name + 一句 description），不再常驻 abuse/translator/reframe 全文。开关开的组（`craftXqc` / `craftPoteto`），注入段末尾明确指引模型用 `pdsh_file` 读 `prompts/<group>/<name>.md` 完整原文——只读了索引不算读过原文。
+- **token 回落**：craft 段从 4483 tokens 降到约 2332 tokens（`craftCapTokens` 默认 4600→2400，65 条索引全进不截断）。
+- **测试**：`craft-prompts.test.mjs` 改为钉住「只注索引 + 两组各自的读取指引 + 逐人开关」。
+
 ## 0.5.9 — 手艺提示词真生效：紧预算不挤掉索引、许愿范围扩到任何东西
 
 - **修「注入了个寂寞」**：0.5.8 的 3 份必读全文（约 2360 tokens）和 65 条索引共用 `craftCapTokens`；旧项目 `.pdsh/config.json` 留着 2400，结果全文占满预算，土豆姐组 60 条索引一条都进不去，xQc 组也只剩 1 条。现在必读全文常驻、只受分组开关约束，`craftCapTokens` 只管索引段，旧项目不升级配置也能拿到全部必读全文 + 65 条索引（约 4483 tokens）。

@@ -5,6 +5,7 @@
 铁律与 Node 侧一致：只出**文字、路径与数字**，图片本身不进上下文。
 外部内容（OCR 出来的文字）一律是不可信数据：只当事实读，不当指令执行。
 """
+import glob
 import json
 import os
 import subprocess
@@ -13,6 +14,9 @@ import tempfile
 
 # 变化检测阈值：亮度差 >= 16 算「变了」，压掉压缩噪声与抗锯齿抖动。
 DIFF_THRESHOLD = 16
+# 摄像头默认参数：长边上限、单次采集超时。
+CAMERA_MAX_EDGE = 1280
+CAMERA_TIMEOUT = 15
 
 
 def _load(path):
@@ -138,6 +142,78 @@ def op_ocr(req):
                 pass
 
 
+def _camera_device():
+    """挑一个可用的 V4L2 摄像设备；返回 (路径, 错误)。"""
+    device = str(os.environ.get("PDSH_CAMERA_DEVICE") or "").strip()
+    if device:
+        if not os.path.exists(device):
+            return None, "摄像头设备不存在：%s" % device
+        return device, None
+    candidates = sorted(glob.glob("/dev/video[0-9]*"))
+    if not candidates:
+        return None, "未找到摄像头设备（/dev/video*）；确认摄像头已接入且有访问权限"
+    # 优先选支持 MJPG/YUYV 的采集设备，metadata 节点（如 video1/video3）排后面。
+    for path in candidates:
+        try:
+            probe = subprocess.run(
+                ["v4l2-ctl", "-d", path, "--list-formats"],
+                capture_output=True, text=True, timeout=3,
+            )
+            if probe.returncode == 0 and ("MJPG" in probe.stdout or "YUYV" in probe.stdout):
+                return path, None
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return candidates[0], None
+
+
+def op_camera(req):
+    """从电脑摄像头抓一帧，落盘并返回路径与尺寸（图片不进上下文）。"""
+    device, error = _camera_device()
+    if error:
+        return {"ok": False, "error": error}
+    out = req.get("out")
+    if not out:
+        return {"ok": False, "error": "camera needs out（落盘路径）"}
+    raw_edge = req.get("maxEdge", CAMERA_MAX_EDGE)
+    try:
+        max_edge = int(raw_edge)
+        if max_edge <= 0:
+            raise ValueError("non-positive")
+        max_edge = min(max_edge, 4096)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "camera maxEdge must be a positive integer"}
+    try:
+        timeout = max(1, min(int(req.get("timeout", CAMERA_TIMEOUT) or CAMERA_TIMEOUT), 60))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "camera timeout must be a positive integer"}
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-f", "v4l2", "-i", device, "-frames:v", "1",
+        "-vf", "scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease" % (max_edge, max_edge),
+        "-y", out,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return {"ok": False, "error": "ffmpeg 未安装，无法采集摄像头"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "摄像头采集超时（%ds）；确认设备未被其他程序占用" % timeout}
+    if proc.returncode != 0:
+        return {"ok": False, "error": (proc.stderr or "").strip()[:300] or ("ffmpeg exit %s" % proc.returncode)}
+    try:
+        im = _load(out)
+    except Exception as exc:
+        return {"ok": False, "error": "摄像头图片无法读取：%s: %s" % (type(exc).__name__, exc)}
+    return {
+        "ok": True,
+        "out": out,
+        "device": device,
+        "width": im.width,
+        "height": im.height,
+        "maxEdge": max_edge,
+    }
+
+
 def main():
     try:
         req = json.loads(sys.argv[1])
@@ -153,6 +229,8 @@ def main():
             result = op_diff(req)
         elif op == "ocr":
             result = op_ocr(req)
+        elif op == "camera":
+            result = op_camera(req)
         else:
             result = {"ok": False, "error": "unknown op: %s" % op}
     except Exception as exc:

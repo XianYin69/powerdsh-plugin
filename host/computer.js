@@ -262,8 +262,8 @@ export function applyEvent(ledger, event = {}, now = Date.now()) {
   run.updatedAt = stamp
   run.kinds = { ...(run.kinds ?? {}), [kind]: count(run.kinds?.[kind], 0) + 1 }
   // 截图类事件计张数与 token：pdsh_desktop 的 screenshot 与 pdsh_vision 的
-  // vision-shot 都进同一本台账（视觉成本单独记账，但同一口径）。
-  if (kind === 'screenshot' || kind === 'vision-shot') {
+  // vision-shot / vision-camera 都进同一本台账（视觉成本单独记账，但同一口径）。
+  if (kind === 'screenshot' || kind === 'vision-shot' || kind === 'vision-camera') {
     run.shots += Math.max(1, count(event.screenshots, 1))
     run.tokens += count(event.tokens, 0) || screenshotTokens(event.screen)
   }

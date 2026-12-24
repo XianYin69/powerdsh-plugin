@@ -11,7 +11,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-import { cropBox, runVisionOp, visionPlan, visionTokens, VISION_DRIVER } from '../host/vision.js'
+import { cropBox, runVisionOp, visionCamera, visionPlan, visionTokens, VISION_DRIVER } from '../host/vision.js'
+import { applyEvent, emptyLedger } from '../host/computer.js'
 
 test('visionPlan: 阶梯从文本到像素，budget 是数字上限', () => {
   const plan = visionPlan({ budget: 8 })
@@ -172,4 +173,54 @@ test('vision.py: 未知 op / 坏 JSON 都是 ok:false 而不是抛', async (t) =
   const r = await runCommand('python3', ['-B', VISION_DRIVER, '{broken'], { timeoutMs: 10_000 })
   assert.equal(r.code, 0)
   assert.match(r.stdout, /bad request json/)
+})
+
+// ---------------------------------------------------------------------------
+// 摄像头（action=camera）：不依赖桌面，但依赖 ffmpeg + /dev/video*。
+// ---------------------------------------------------------------------------
+
+test('vision.py camera: maxEdge 非法与设备不存在都是 ok:false', async () => {
+  const bad = await runVisionOp({ op: 'camera', out: '/tmp/pdsh-cam-bad.png', maxEdge: 0 })
+  assert.equal(bad.ok, false)
+  assert.match(bad.error, /maxEdge/)
+
+  const old = process.env.PDSH_CAMERA_DEVICE
+  process.env.PDSH_CAMERA_DEVICE = '/dev/video-does-not-exist'
+  try {
+    const missing = await runVisionOp({ op: 'camera', out: '/tmp/pdsh-cam-bad.png' })
+    assert.equal(missing.ok, false)
+    assert.match(missing.error, /摄像头设备不存在/)
+  } finally {
+    if (old === undefined) delete process.env.PDSH_CAMERA_DEVICE
+    else process.env.PDSH_CAMERA_DEVICE = old
+  }
+})
+
+test('visionCamera: 真机抓帧落盘 + 尺寸/token 估算，并计入视觉台账', async (t) => {
+  const { runCommand } = await import('../host/exec.js')
+  const ffmpeg = await runCommand('ffmpeg', ['-version'], { timeoutMs: 5_000 })
+  const devices = await fs.readdir('/dev').catch(() => [])
+  const hasCamera = ffmpeg.code === 0 && devices.some((d) => /^video[0-9]+$/.test(d))
+  if (!hasCamera) return t.skip('无 ffmpeg 或 /dev/video*')
+
+  const r = await visionCamera({ maxEdge: 320 })
+  if (!r.ok && /占用|超时|未找到摄像头设备/.test(r.error || '')) return t.skip(`摄像头不可用：${r.error}`)
+  assert.equal(r.ok, true, r.error || '')
+  assert.equal(r.action, 'camera')
+  assert.match(r.path, /camera-.*\.png$/)
+  assert.ok(r.width > 0 && r.height > 0)
+  assert.ok(Math.max(r.width, r.height) <= 320, '按 maxEdge 降采样')
+  assert.equal(r.tokens, Math.ceil((r.width * r.height) / 750))
+  assert.equal(r.estimated, true)
+  const stat = await fs.stat(r.path)
+  assert.ok(stat.size > 0, '抓帧真的落盘了')
+  await fs.unlink(r.path).catch(() => {})
+
+  const ledger = applyEvent(emptyLedger({ budget: 10 }), {
+    kind: 'vision-camera',
+    screen: { width: r.width, height: r.height },
+    tokens: r.tokens,
+  })
+  assert.equal(ledger.run.shots, 1, '摄像头抓帧计入截图张数')
+  assert.equal(ledger.run.tokens, r.tokens, '按像素计入 token')
 })

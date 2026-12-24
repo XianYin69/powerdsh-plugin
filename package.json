@@ -1,6 +1,6 @@
 {
   "name": "powerdsh",
-  "version": "0.5.12",
+  "version": "0.5.22",
   "description": "PowerDSH: project-scoped long-horizon workbench — git-snapshotted tasks, distilled markdown memory with a browsable index.",
   "license": "MIT",
   "repository": {
@@ -51,7 +51,8 @@
     "CHANGELOG.md",
     "README_EN.md",
     "host/linux-desktop.py",
-    "host/linux-desktop-input.py"
+    "host/linux-desktop-input.py",
+    "host/vision.py"
   ],
   "dsh": {
     "bundle": {

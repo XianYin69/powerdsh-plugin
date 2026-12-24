@@ -1,5 +1,89 @@
 # 更新日志
 
+## 0.5.22 — pdsh_vision 支持电脑摄像头（camera）
+
+- **新动作 `pdsh_vision {action:"camera", maxEdge?}`**：从电脑摄像头抓一帧落本地文件（`/tmp/pdsh-vision-shots/camera-*.png`），返回路径、尺寸、设备、token 估算，**图片不进上下文**，沿用视觉层铁律；`maxEdge` 默认 1280 等比降采样。
+- **实现**：`host/vision.py` 新增 `op_camera`——`ffmpeg -f v4l2` 抓帧，自动从 `/dev/video*` 挑支持 MJPG/YUYV 的采集设备（跳过 metadata 节点），可用 `PDSH_CAMERA_DEVICE` 指定设备；`host/vision.js` 新增 `visionCamera` 与 `CAMERA_DEFAULT_MAX_EDGE`；`host/surface.js` 接 `action=camera`；`host/computer.js` 把 `vision-camera` 计入截图张数与像素 token；`package.json` 的 `files` 补上 `host/vision.py`（原来漏打包，导致 `pdsh_vision` 的 crop/diff/ocr 在安装包里也跑不起来）。
+- **测试**：`test/vision.test.mjs` +2（参数校验 + 真机抓帧落盘与台账计数）；全量 pass、accept PASS。
+
+## 0.5.21 — DSH 进程退出中断（interrupted）有限次自动重试
+
+- **「任务已停止 / DSH 进程在本轮完成前退出…未完成的工具调用结果未知」**：对应 `turn/end.reason.kind === 'interrupted'`（DSH 重启时由 `interruptedTurnClosers` 合成），既不是 `request-error` 也不是 `max-tokens`，`pdsh_retry` 原有的两条链路都覆盖不到。
+- **独立预算 + 成功后归零**：`host/retry.js` 的 `createRetryController` 新增 `takeInterruptedBudget` / `resetInterrupted`，与请求重试、截断补完分开计数，复用 `maxAttempts` / `maxTotalMs` / `enabled` 配置（`maxAttempts=0` 无限，受 `maxTotalMs` 封顶）。`handleTurnEnd` 见 `interrupted` 就排一条免确认 `kind:'interrupted-retry'` 续推（`interruptedRetryDirective`：先核对已落盘事实与改动、未完成的工具调用结果未知、不重做已完成的事），并压掉本轮普通/反思续推；任何非 `interrupted` 收尾都调用 `resetInterrupted`，重试活过一轮即归零。
+- **观测**：`/state` 的 `retry` 段新增 `interruptedTakeovers` / `interruptedAttempts` / `interruptedExhausted` / `interruptedOverBudget` / `interruptedReset` / `interruptedAgents`；`interrupted` 收尾的提示音归为 `error`。
+- **测试**：`test/retry.test.mjs` +2、`test/continue.test.mjs` +2、`test/wiring.test.mjs` +1（真实 `wire()` 下三次中断封顶、completed 归零、下一次崩溃重新计数）；全量 1009 pass（1 skip）、accept 137 PASS。
+
+## 0.5.20 — persona 补上「用户词不达意」的处理
+
+- **动因**：用户想解决「用户词不达意、无法准确描述问题」这个场景，从 xQc 用 AI 的提示词里找到答案。
+- **补的一条**：`cordis.patch.yml` 的 `persona.prefix` 明确：用户描述不准时不要嫌弃，也不要替他脑补成另一个任务——先按字面理解、复述理解到的意图，再一次只问一个最关键的问题，或用 `pdsh_issue` 给 2–3 个可点选选项收敛，确认后再动手。原有的「表达不清时一次只问一个最关键问题」并入这一条，避免重复。
+- **测试**：`test/preset.test.mjs` 断言新增「词不达意」措辞锁定；全量 pass、accept PASS。
+
+## 0.5.19 — persona 基本预设：字面直给沟通基线
+
+- 按用户要求，把沟通基线写进 `cordis.patch.yml` 的 `persona.prefix` 首段，作为 PowerDSH 智能体的**基本预设**，不是「附加功能」开关。
+- 初版直接写「严重的智力障碍/语言障碍/自闭症」，实测风险：这类属性声明是医疗标签，会在医疗、用药、心理话题上触发模型的保护性关怀（加免责、劝就医、降级具体信息）。本版改为**纯风格声明**：「按字面、最短、直给的方式说话，这是表达风格，不是对用户身体状况的判断」，并明确「不假设用户需要被照顾，不因表达简洁而降级信息，不主动加免责声明或劝就医」。
+- 沟通约束：最短最简单的字面句、一句话一件事、先结论后一步理由；不反话、不暗示、不铺垫、不寒暄、不客套；代码/命令/路径/报错原文照抄；一次只问一个最关键问题。
+- `test/preset.test.mjs` 断言锁住风格措辞、非附加功能声明、`|-` 多行结构，并禁止三项医疗标签回潮；全量 pass、accept PASS。
+
+## 0.5.18 — 记忆节点自动合并（关联小点 → 大点）
+
+- **内建记忆机制，不放「附加功能」**：设置页「记忆与注入 → 记忆自动合并」折叠分组（默认收起），含总开关、最少小点数、主题关联阈值、单次组数上限、是否用模型再蒸馏、立即合并按钮；zh/en 与 `locale/*.json` 同步。
+- **何时跑**：`pdsh_distill` / 反思蒸馏 / `pdsh_task_done` 存完记忆后自动跑一次自动合并（同一 root 并发去重、fail-open，不影响原始写入）；HTTP `memory.auto-consolidate {apply}` 可手动触发；`/pdsh/api?action=state` 的 `learning` 段新增 `autoConsolidated` 计数。
+- **怎么分组**：`host/auto-consolidate.js` 用标题/摘要/标签的 TF-IDF 关联度 + 至少 2 个共享稀有锚点词做凝聚聚类，不要求同 tag、也不要求标题字面相似。流程台账（工单 / 反思 / 中途蒸馏 / 压缩检查点 / 漫游采集）、`conflict`/`stale`/`superseded` 一律不并；未裁决矛盾跳过留给顺应。
+- **怎么蒸馏**：产出一条大点（旧小点标 `superseded` 保留追溯）。机械路径按「结论 / 证据 / 反例 / 出处」去重重排、只压缩不发明、逐行可溯源；`autoConsolidateUseModel=true` 才加一次模型语义重写，逐行回查过不了退回机械路径。
+- **检索效率**：默认 `search` / `pdsh_memory_search` / `memory.list` / 注入目录只回现行大点，`superseded=true` 才含旧小点（按 id 仍可 `pdsh_memory_get` 取全文）。现行节点数下降，注入与检索都更省 token。
+- **测试**：`test/auto-consolidate.test.mjs` 9 项；`test/consolidate.test.mjs` 同步默认检索口径；全量 1001 pass、accept 132 PASS。
+
+## 0.5.17 — 「网络漫游」归位到「附加功能」分组内部
+
+- **位置**：按用户要求，「网络漫游」放回「附加功能」分组里面，作为它的子项（带左侧缩进与细线，视觉上属于附加功能），不再是与「附加功能」平级的外层分组。
+- **不占地方**：两层默认都收起 —— 设置页上只看到「▸ 附加功能」；点开「附加功能」只看到「▸ 网络漫游（一行标题 + 状态摘要）」；再点开才看到那 6 行紧凑控件。
+- **测试**：`test/client-boot.test.mjs` 断言「网络漫游」Fold 的父级是「附加功能」Fold 的 `children`，且两者 `defaultOpen` 均为 `false`。
+
+## 0.5.16 — 网络漫游收进独立折叠分组；抓正文加单次字节上限（不再打穿预算）
+
+- **界面占位太大**：之前把「附加功能」改成默认展开，漫游的 10 行控件 + 每行两三行说明全铺在设置页里。
+  - 现在「网络漫游」是「附加功能」下的**独立 `Fold` 子分组**，**默认收起**，只占一行标题，标题旁直接显示摘要（关 / `开 · 今日写节点 N · 已看 N`）；展开后也从 10 行压到 6 行紧凑布局（开关 / 种子词 / 节奏 / 每日预算 / 深挖 / 状态按钮）。
+  - 「附加功能」分组恢复默认收起。
+  - 字节预算改按 **MB** 输入和显示（0.1 MB 步进），状态行按 KB/MB 格式化。
+- **字节预算被单次抓取打穿**：实测用户把 `roamBytesPerDay` 设成 8096，第一轮抓正文用了 323141 字节（`response.text()` 一次性读完才记账），导致「字节 323141（余 0）」。
+  - 新增 `fetchCappedText()`：用 `body.getReader()` 流式读取，读到 `min(roamMaxBytesPerPage=64KB, 当日剩余预算 − 本轮已花)` 立即 `reader.cancel()` 断流；没有 stream 的假 fetch 退回 `text()` 截断。非 200 直接不读正文。
+  - 剩余预算改为扣掉本轮已花字节再算（之前漏扣本轮搜索字节）。
+- **测试**：`test/roam.test.mjs` 新增 3 项 `fetchCappedText` 测试（超额断流、无 stream 截断、非 200 不读）；`test/client-boot.test.mjs` 更新为「网络漫游独立 Fold 默认收起 + 附加功能默认收起」。
+
+## 0.5.15 — 修复「网络漫游打不开、数字改不了」
+
+- **根因一（打不开/开关弹回）**：运行中的宿主进程仍是 0.5.12（`boot.commit=4443c0e`，只注册 39 个工具），`DEFAULT_CONFIG` 里没有 `roam*` 键，`config.save` 把它们放进 `rejected` 却仍返回 `ok: true`，客户端只看 `ok` 就当保存成功，reload 后值弹回原样。
+  - 修复：`client.js` 的 `saveConfig` 检查 `result.rejected` 非空即显示「部分设置未被服务端接受（插件版本未更新，请重启宿主）」，不再静默当成功；新增 `settings.saveRejected`（zh/en + locale）。
+- **根因二（数字改不了）**：漫游的数字项误用了普通受控 `input`（`value` 绑服务端 `config`），React 每个按键都触发 `onChange` → 发 `config.save` → 旧响应 `load()` 把输入框刷回旧值。仓库里本就有专为这个场景写的 `numberInput`（本地草稿 + 失焦/回车提交，`NumberInput` 组件）。
+  - 修复：漫游的 6 个数字项（`roamSeedsPerRound`、`roamIntervalMs`、`roamRequestsPerDay`、`roamBytesPerDay`、`roamFetchDepth`、`roamDeepBudgetPerDay`）全部改用 `numberInput`。
+- **可发现性**：「附加功能」分组改为默认展开（漫游在里面）；本 profile 已打开 HMR（`cordis.patch.yml` 的 `hmr` 条目 `disabled:false` + `config.root` 含插件目录），宿主侧模块与 `client.js` 已热替换生效，不需要手动重启宿主（若页面仍显示旧 UI，刷新一次页面即可）。
+
+## 0.5.14 — 网络漫游改成「自行漫游」：话题自己找，去掉查询词与域名黑白名单
+
+- **用户拍板**：不要用户填查询词、不要域名黑白名单，漫游自己找话题。
+- **话题来源**（`host/roam.js`）：
+  - `seedsFromIndex()` 从记忆索引的**标签**（优先）与**标题**派生种子，去重、丢太短/纯数字的词；
+  - `nextSeeds()` 把记忆种子 + 可选额外种子 + 冷启动兜底技术词（`ROAM_SEED_WORDS`）合成种子池，去掉搜过的；全搜过了按最久没搜的轮转，漫游不永久停摆；
+  - 搜过的种子记进 `.pdsh/roam.json` 的 `searched`（带时间，超上限丢最旧），下一轮自然换新种子。
+- **删掉的配置与代码**：`roamQueries`、`roamDomainAllow`、`roamDomainDeny`、`roamMaxHitsPerQuery`、`domainAllowed()`、`scoreHit()` 按种子词打分；`roamRound` 新增 `roamEnabled !== true` 的早退闸门（默认关时零请求，连记忆索引都不读）。
+- **新增/改名**：`roamSeeds`（可选额外种子，留空=全靠记忆派生+兜底词）、`roamSeedsPerRound`（每轮搜几个种子）、`roamMaxHitsPerSeed`；工具 `pdsh_roam` 参数改为 `seeds / seedsPerRound`；设置页「附加功能 → 网络漫游」删掉查询词框与域名黑白名单，改为额外种子词框 + 每轮种子数；`roamStatus` 报 `seedsPerRound` 与 `searched` 计数。
+- **常驻循环**：不再要求查询词，只要求 `roamEnabled === true`；话题为空时自动用兜底词。
+- **测试**：`test/roam.test.mjs` 27 项，新增种子派生/轮转/冷启动/开关早退；删掉域名黑白名单与查询词打分用例；`npm test` 988 pass、`npm run accept` 132 PASS。
+
+## 0.5.13 — 网络漫游（附加功能：自动采集并蒸馏到记忆）
+
+- **档位**：机械抽取为主（纯 HTTP 搜索 + 抓正文 + 机械写节点，不花模型钱），只有显式打开「深挖」才把过关的少数命中交给 Agent 深读一轮（新建会话，不打断当前对话，独立每日条数预算）。
+- **新增 `host/roam.js`**：`roamRound`（搜索 → 去重 → 域名黑白名单 → 相关性打分 → 抓正文 → 机械抽取 `upsertNode`）、`deliverDeepDive`（优先宿主 `schedule.create` 建新会话 + `after 5s` 投递；无 schedule 时退回 `sessionController.create` + `agent.followup` + `sessions.flush`）、`dispatchDeepDives`（取出即清空、投出去才扣预算、失败只记账不重排）、`roamStatus` 投影。
+- **三本预算**：每日请求数 / 每日抓取字节 / 每日深挖条数，跨日自动清零；到线即停（整轮或中途）。`seen` URL 去重、`roam.json` 坏文件收敛成空台账。
+- **配置（`DEFAULT_CONFIG`，默认全关）**：`roamEnabled`、`roamQueries`（换行/逗号分隔）、`roamIntervalMs`、`roamMaxHitsPerQuery`、`roamFetchDepth`、`roamRequestsPerDay`、`roamBytesPerDay`、`roamDeepEnabled`、`roamDeepBudgetPerDay`、`roamDomainAllow`、`roamDomainDeny`、`roamTimeoutMs`。
+- **工具 `pdsh_roam`**（第 40 个）：`status / run / deep / budget`。
+- **HTTP 动作**：`roam.run`、`roam.deep`；`/state` 增加 `roam` 状态投影。
+- **常驻循环**：只扫已授权且 `roamEnabled && roamQueries` 的项目根，timer `unref()` 且随插件销毁；没配查询词零请求。
+- **设置页「附加功能 → 网络漫游」**：开关、查询词（草稿 + 保存按钮，避免逐字符写盘）、间隔、请求/字节/抓取深度、深挖开关与预算、域名黑白名单、状态行、立即漫游 / 派深挖按钮；zh/en 文案同步。
+- **测试**：`test/roam.test.mjs` 26 项（开关/预算/域名/采集/去重/深挖/投递通道/状态/坏台账）；`wiring` 工具数 39→40、`accept-readme` 工具数 40、README 工具表加 `pdsh_roam`。
+
 ## 0.5.12 — 不再把粘进来的终端会话当任务开
 
 - **根因**：`autoTaskOnContinue` 只看「真实用户消息 + 第 2 轮以上 + 换了话题」，于是把用户粘的终端会话（`╭─ethanyan@ThinkPad ~` / `╰─❯ npm search powerdsh … 怎么还是旧版本`）当成新任务，goal 直接把终端提示符当目标，还切了 worktree。

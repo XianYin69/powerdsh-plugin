@@ -10,6 +10,7 @@
  * 记账（kind: vision-*），与 pdsh_desktop 的截图同一本 .pdsh/computer.json。
  */
 import { fileURLToPath } from 'node:url'
+import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -90,10 +91,13 @@ export function cropBox(input) {
  * 这里换成可执行的中文提示（.py 不动，包装在 JS 层）。
  */
 export function normalizeVisionError(request, parsed) {
-  if (!parsed || parsed.ok !== false || request?.op !== 'ocr') return parsed
+  if (!parsed || parsed.ok !== false) return parsed
   const error = String(parsed.error ?? '')
-  if (/FileNotFoundError/i.test(error) && /tesseract/i.test(error)) {
+  if (request?.op === 'ocr' && /FileNotFoundError/i.test(error) && /tesseract/i.test(error)) {
     return { ...parsed, error: 'tesseract 未安装，请安装后重试', missingTesseract: true }
+  }
+  if (request?.op === 'camera' && /ffmpeg 未安装/.test(error)) {
+    return { ...parsed, missingFfmpeg: true }
   }
   return parsed
 }
@@ -122,6 +126,35 @@ export async function runVisionOp(request, { timeoutMs = VISION_TIMEOUT, python,
  * 截图（视觉层）：复用 pdsh_desktop 的 linuxScreenshot，但落盘到 VISION_DIR，
  * 返回路径 + 尺寸 + token 估算。**不返回图片内容**。
  */
+/** 默认摄像头抓帧长边上限（与 vision.py 的 CAMERA_MAX_EDGE 一致）。 */
+export const CAMERA_DEFAULT_MAX_EDGE = 1280
+
+/**
+ * 摄像头抓帧（视觉层）：走 vision.py 的 camera op，落盘到 VISION_DIR，
+ * 返回路径 + 尺寸 + token 估算。**不返回图片内容**，沿用视觉层铁律。
+ */
+export async function visionCamera({ maxEdge = CAMERA_DEFAULT_MAX_EDGE, timeout, dir = VISION_DIR } = {}) {
+  const edge = Number(maxEdge)
+  if (!Number.isFinite(edge) || edge <= 0) return { ok: false, error: 'maxEdge 必须是正数' }
+  await fs.mkdir(dir, { recursive: true })
+  const out = path.join(dir, `camera-${Date.now()}-${Math.floor(Math.random() * 1000)}.png`)
+  const request = { op: 'camera', out, maxEdge: edge }
+  if (timeout !== undefined) request.timeout = timeout
+  const result = await runVisionOp(request, { timeoutMs: 30_000 })
+  if (!result.ok) return result
+  return {
+    ok: true,
+    action: 'camera',
+    path: result.out,
+    device: result.device,
+    width: result.width,
+    height: result.height,
+    maxEdge: result.maxEdge,
+    tokens: visionTokens({ width: result.width, height: result.height }),
+    estimated: true,
+  }
+}
+
 export async function visionShot({ mode = 'full', maxEdge = 0, dir = VISION_DIR } = {}) {
   const shot = await linuxScreenshot({ mode, maxEdge, dir })
   if (!shot.ok) return shot

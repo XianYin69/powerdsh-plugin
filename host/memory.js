@@ -343,12 +343,18 @@ function tokenize(text) {
 }
 
 /** BM25 over title + summary + tags (the index is intentionally small). */
-export async function search(root, query, limit = 10) {
+export async function search(root, query, limit = 10, options = {}) {
   const entries = await loadIndex(root)
   if (!entries.length) return []
+  // 自动合并后的默认口径：现行大点进主检索，被 superseded 的旧小点留给
+  // md 文件与索引追溯（正式工具 pdsh_memory_search 另走 superseded=true）。
+  const live = options.superseded === true
+    ? entries
+    : entries.filter((entry) => !String(entry.superseded ?? '').trim())
+  if (!live.length) return []
   const terms = [...new Set(tokenize(query))]
-  if (!terms.length) return entries.slice(0, limit).map((e) => ({ ...e, score: 0 }))
-  const docs = entries.map((e) => {
+  if (!terms.length) return live.slice(0, limit).map((e) => ({ ...e, score: 0 }))
+  const docs = live.map((e) => {
     const title = tokenize(e.title)
     const summary = tokenize(e.summary)
     const tags = tokenize((e.tags ?? []).join(' '))

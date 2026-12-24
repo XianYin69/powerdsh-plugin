@@ -39,6 +39,13 @@ export const DEAD_CODES = Object.freeze([
 ])
 const DEAD_TEXT = /invalid api key|incorrect api key|unauthori[sz]ed|subscription (?:has )?expired|insufficient (?:balance|quota balance)|欠费|余额不足|订阅过期|密钥(?:无效|失效)/i
 
+/**
+ * 聚合账号池的「此刻没有可用账号」：所有候选在尝试前就不可用，或上游给的是
+ * access_rejected 这类账号级拒绝。这跟「凭据本身失效」不同——账号池会恢复，
+ * 退避后重试有意义。命中它时即便带着 401/403 也不判死路。
+ */
+const RETRYABLE_POOL_TEXT = /没有可用账号|所有候选|账号(?:均|都)不可用|access_rejected|all (?:candidates|accounts) unavailable|no usable account/i
+
 export const retryPath = () => path.join(dshHome(), 'powerdsh', 'retry.json')
 
 const num = (value, fallback) => {
@@ -79,11 +86,15 @@ export async function writeRetryConfig(patch = {}) {
 /** 死路判定：状态码、错误码、错误文本三路中任一命中就算。 */
 export function isDeadFailure(failure) {
   const status = Number(failure?.status ?? failure?.statusCode ?? 0)
+  const text = String(failure?.message ?? failure?.reason ?? '')
+  // 账号池整体不可用：不是凭据失效，是候选账号此刻全被拒，会恢复，退避重试。
+  // 这条优先于状态码/错误码判定——上游聚合层会把 pool 空报成 401/403 + AUTH。
+  if (Boolean(text) && RETRYABLE_POOL_TEXT.test(text)) return false
   if (status === 401 || status === 403) return true
   const code = String(failure?.code ?? '').toUpperCase()
   if (code && DEAD_CODES.includes(code)) return true
-  const text = String(failure?.message ?? failure?.reason ?? '')
-  return Boolean(text) && DEAD_TEXT.test(text)
+  if (Boolean(text) && DEAD_TEXT.test(text)) return true
+  return false
 }
 
 /** 退避：指数 + 抖动，封顶 maxDelayMs；provider 给了 Retry-After 就听它的。 */
@@ -105,13 +116,29 @@ export function delayFor(attempt, cfg, failure = null, { random = Math.random } 
  */
 export function createRetryController({ readConfig = readRetryConfig, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), random = Math.random } = {}) {
   const states = new Map()
-  const debug = { takeovers: 0, attempts: 0, exhausted: 0, deadEnds: 0, overBudget: 0, downstreamThrows: 0, lastAt: '', lastCode: '', lastDelayMs: 0 }
+  // 「进程退出导致本轮中止」的独立预算：它不是 request-error（没有 failure
+  // 对象、内置重试的 waterfall 覆盖不到），走自己的计数，且重试成功后归零。
+  const interruptedStates = new Map()
+  const debug = {
+    takeovers: 0, attempts: 0, exhausted: 0, deadEnds: 0, overBudget: 0, downstreamThrows: 0, lastAt: '', lastCode: '', lastDelayMs: 0,
+    interruptedTakeovers: 0, interruptedAttempts: 0, interruptedExhausted: 0, interruptedOverBudget: 0, interruptedReset: 0,
+    interruptedLastAt: '', interruptedLastReason: '',
+  }
 
   const stateFor = (agentId) => {
     let st = states.get(agentId)
     if (!st) {
       st = { attempts: 0, startedAt: null, lastAt: 0 }
       states.set(agentId, st)
+    }
+    return st
+  }
+
+  const interruptedStateFor = (agentId) => {
+    let st = interruptedStates.get(agentId)
+    if (!st) {
+      st = { attempts: 0, startedAt: null, lastAt: 0 }
+      interruptedStates.set(agentId, st)
     }
     return st
   }
@@ -151,6 +178,47 @@ export function createRetryController({ readConfig = readRetryConfig, now = Date
       debug.lastDelayMs = 0
     }
     return { allow: true, round, maxAttempts: cfg.maxAttempts, reason: 'ok' }
+  }
+
+  /**
+   * 「进程退出导致本轮中止」的预算：与请求重试/截断补完**分开计数**。
+   *
+   * 判据：`turn/end reason.kind === 'interrupted'`（DSH 进程在本轮完成前退出，
+   * 重启后由 agent-loop 合成，未完成的工具调用结果未知）。这不是请求失败，
+   * 内置重试的 waterfall 覆盖不到，只能由插件排一条免确认续推自己重来。
+   * 连续被中断的次数封顶 `maxAttempts`（0 = 无限，受 maxTotalMs 封顶）；
+   * 一旦有一轮正常收尾（`resetInterrupted`）就归零——重试成功了，计数不再累加。
+   */
+  async function takeInterruptedBudget(agentId = 'default', { consume = true } = {}) {
+    const cfg = await readConfig()
+    if (!cfg.enabled) return { allow: false, reason: 'disabled', round: 0 }
+    const st = interruptedStateFor(String(agentId))
+    const at = now()
+    if (st.startedAt === null) st.startedAt = at
+    if (cfg.maxTotalMs > 0 && at - st.startedAt > cfg.maxTotalMs) {
+      debug.interruptedOverBudget += 1
+      return { allow: false, reason: 'over-budget', round: st.attempts }
+    }
+    if (cfg.maxAttempts > 0 && st.attempts >= cfg.maxAttempts) {
+      debug.interruptedExhausted += 1
+      return { allow: false, reason: 'exhausted', round: st.attempts }
+    }
+    const round = st.attempts + 1
+    if (consume) {
+      st.attempts = round
+      st.lastAt = at
+      debug.interruptedTakeovers += 1
+      debug.interruptedAttempts = round
+      debug.interruptedLastAt = nowIso()
+      debug.interruptedLastReason = 'INTERRUPTED'
+    }
+    return { allow: true, round, maxAttempts: cfg.maxAttempts, reason: 'ok' }
+  }
+
+  /** 重试成功（这一轮正常收尾，没有再被中断）→ 归零，下次事故重新计数。 */
+  function resetInterrupted(agentId = 'default') {
+    const had = interruptedStates.delete(String(agentId))
+    if (had) debug.interruptedReset += 1
   }
 
   async function handle(payload, next) {
@@ -211,11 +279,14 @@ export function createRetryController({ readConfig = readRetryConfig, now = Date
     debug,
     handle,
     takeBudget,
+    takeInterruptedBudget,
+    resetInterrupted,
     reset() {
       states.clear()
+      interruptedStates.clear()
     },
     snapshot() {
-      return { ...debug, agents: states.size }
+      return { ...debug, agents: states.size, interruptedAgents: interruptedStates.size }
     },
   }
 }

@@ -15,6 +15,7 @@ import {
   continuationDirective,
   detectPromise,
   detectQuestion,
+  interruptedRetryDirective,
   maxTokensContinueDirective,
   nextQuestionStreak,
   questionPenalty,
@@ -217,6 +218,15 @@ describe('proposalConsent (every auto-continue waits for the user)', () => {
     assert.equal(proposalConsent({ config: DEFAULT_CONFIG, kind: 'continue' }), true)
     // The user already picked the finish route by declining / turning it off.
     assert.equal(proposalConsent({ config: DEFAULT_CONFIG, kind: 'close' }), false)
+  })
+
+  test('an abnormal turn end retries without waiting for consent', () => {
+    assert.equal(proposalConsent({ config: DEFAULT_CONFIG, reason: 'error' }), false)
+    assert.equal(proposalConsent({ config: DEFAULT_CONFIG, reason: 'interrupted' }), false)
+    // Completed / human-cancelled turns still ask before continuing.
+    assert.equal(proposalConsent({ config: DEFAULT_CONFIG, reason: 'completed' }), true)
+    assert.equal(proposalConsent({ config: DEFAULT_CONFIG, reason: 'cancelled' }), true)
+    assert.equal(proposalConsent({ config: DEFAULT_CONFIG, reason: 'aborted' }), true)
   })
 
   test('the per-project switch restores the old fire-and-forget behaviour', () => {
@@ -629,6 +639,23 @@ describe('maxTokensContinueDirective (max-tokens 截断补完指令)', () => {
     const text = maxTokensContinueDirective({ round: 1, maxAttempts: 2 })
     assert.doesNotMatch(text, /反思续推/)
     assert.doesNotMatch(text, /不要复述过程/)
+  })
+})
+
+describe('interruptedRetryDirective (进程退出中断后的自动重试)', () => {
+  test('names the budget, warns tool results are unknown, and asks to verify first', () => {
+    const text = interruptedRetryDirective({ round: 1, maxAttempts: 3 })
+    assert.match(text, /第 1\/3 次重试/)
+    assert.match(text, /进程在本轮完成前退出/)
+    assert.match(text, /未完成的工具调用结果未知/)
+    assert.match(text, /核对已经落盘的事实与改动/)
+    assert.match(text, /不要把已做的事重做一遍/)
+  })
+
+  test('infinite mode says the total-time cap instead of a count', () => {
+    const text = interruptedRetryDirective({ round: 4, maxAttempts: 0 })
+    assert.match(text, /第 4 次重试，无限模式受总时长约束/)
+    assert.doesNotMatch(text, /\/0 次/)
   })
 })
 

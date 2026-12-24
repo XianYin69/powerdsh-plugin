@@ -1,5 +1,21 @@
 # 更新日志
 
+## 0.5.23 — 过程时间线 · 项目摘要 · 人在回路旁的自动回归闭环
+
+- **新增 7 个工具（工具数 40 → 47）**：`pdsh_timeline`、`pdsh_digest`、`pdsh_regression`、`pdsh_task_abort`、`pdsh_budget`、`pdsh_links`、`pdsh_runbook`（`pdsh_issue` / `pdsh_doctor` 沿用，不重复）。
+- **过程时间线 `pdsh_timeline`**：只追加 `.pdsh/timeline.jsonl`（全局作用域落 `<DSH_HOME>/powerdsh/timeline.jsonl`），补上 journal 收尾即删丢掉的「改了哪些文件、跑了什么命令、踩了什么错、何时拍板」。写盘前后脱敏（密钥 / Bearer / 密码 / 私钥 / 家目录路径），单文件上限 2000 行，按路径串行写链不丢事件；`action=append/read/digest/status`，`read` 支持按天/类型/任务/会话/游标 `cursor` 过滤，不进注入目录、不调模型。
+- **项目摘要 `pdsh_digest`**：把项目状态、成本与省流、省调用统计、工单、记忆与盲区、过程时间线合成一页简报；`build` 返回 JSON+markdown（默认不落盘）、`save` 落 `.pdsh/digests/<日期>.md`（同日覆盖）、`status` 看上次定时摘要；定时摘要由 `digestEnabled` / `digestIntervalMs` 控制（默认关）。
+- **人在回路旁的自动回归闭环 `pdsh_regression`**：**回归不是回滚**，是让大模型自己转起来、对已有结果不断修正直到满意。人定目标与满意判据（判据命令 + 最大轮次 + 连续绿轮数 + 无进展阈值），模型每轮自动跑判据 → 按失败尾巴修正 → 再跑判据，不逐轮要人确认；连续绿且无未修项即 `verified`。连续无进展 / 判据反复红同一处 / 超轮次即 `blocked` 并落一张 `pdsh_issue` 决策卡交人拍板，不无限转。**人在回路旁**：人始终定标准、看进度、随时 `stop` 叫停；状态机 `open → checking → revising → verified / blocked / stopped`，台账落 `.pdsh/regression.json`，不自动回滚、不删数据。`action=status/set/round/run/stop/issue`。
+- **任务中止 `pdsh_task_abort`**：补 `pdsh_task_done` 之外的生命周期出口，清孤立 worktree / 分支与中止当前活动任务（不蒸馏、不打 tag、不合并，记一条 `task-abort` 时间线）。`action=scan/abort/cleanup`，三档默认 dry-run，`apply:true` 才动手；有未提交改动或未并入 `PowerDSH` 的残留需 `force:true` 才丢弃，不碰用户当前分支。
+- **预算真闸门 `pdsh_budget`**：把离线记账升级成控制，本轮 token / 模型调用 / 估算金额三条线逐一比对，任一条到线即 `stop:true` 并产出可直接交给 `pdsh_issue` 的决策卡载荷；`action=status/check/grant/ledger`，台账落 `<DSH_HOME>/powerdsh/budget.json`，默认全关（0 = 不限），金额按本地单价估算不是账单。
+- **记忆双向链接 `pdsh_links`**（只读）：解析记忆正文里的 `[[节点id]]` / `[[节点id|显示名]]` 显式引用，生成正向/反向链接与图谱数据；`action=graph/backlinks/digest/render`。不存在的目标标 `broken` 不算边，自引用跳过，巩固元数据不塞进图谱。
+- **失败 → runbook 沉淀 `pdsh_runbook`**：同一失败指纹累计到阈值就自动沉淀一条排错条目，下次同类失败可直接给已验证解法；`action=capture/find/list/get/update/ingest/delete`，落 `.pdsh/runbooks/`，`ingest` 从过程时间线回补失败记录且按游标幂等。默认关（`runbookEnabled`）。
+- **配置键清单**（`DEFAULT_CONFIG`，全部进 `config.save` 白名单）：`timelineEnabled=true`、`digestEnabled=false`、`digestIntervalMs=86400000`、`digestWindowDays=7`、`regressionEnabled=false`、`regressionCommand=''`、`regressionMaxRounds=8`、`regressionNoProgressRounds=3`、`regressionSameSignatureRounds=3`、`regressionConsecutiveGreen=2`、`regressionTimeoutMs=120000`、`budgetMaxTokens=0`、`budgetMaxCalls=0`、`budgetMaxYuan=0`、`runbookEnabled=false`、`runbookMinHits=2`、`linksEnabled=true`。
+- **文档与验收**：`README.md` / `README_EN.md` / `CHANGELOG.md` 同步 7 个工具、配置键与「人在回路旁的自动回归闭环」一节，`scripts/accept-readme.mjs` 工具数断言 40 → 47、HTTP 动作数 58；`npm run accept` PASS。
+- **接线与实测（不是口头保证）**：`host/surface.js` 新增 7 个工具定义 + 15 个 HTTP 动作（`timeline.read/append/digest`、`digest.build/save/status`、`regression.status/set/round/stop`、`budget.status/grant`、`links.graph/backlinks`、`runbook.list/find`、`task.scan`），`/state` 新增 `regression` / `budget` / `digest` / `links` 四个投影，`pdsh_doctor` 新增 4 项检查（孤立 worktree、自动回归、预算闸门、定时摘要），`turn/end` 现在真的写时间线、真的过预算闸门、`regressionEnabled` 时用回归指令替代普通续推，定时摘要常驻循环只扫显式开了 `digestEnabled` 的项目。
+- **三个真实缺陷是这次接线才暴露的**：① `appendEvent` 是 async 函数但没有 `await`，工具层拿到 Promise 序列化成 `{}`、事件根本没落盘；② `TASK_ABORT_TOOL` 只有 name/description/parameters，直接展开注册进去执行体会是 `undefined`（`definition.execute is not a function`），`output` 与 `execute` 必须在 surface 侧补；③ `host/links.js` 的 id 正则只认 ASCII，而真实节点 id 是 `2026-12-24-基线结论` 这种含中文的 `slug` 产物——**所有中文 id 的链接被整条丢弃，图永远 0 条边**。改成 `\p{L}\p{N}` 后 `edgeCount` 立刻非 0。
+- **测试**：新增 `test/features-013.test.mjs` 17 项接线验收（工具面注册 + 每项能力的工具/HTTP 双路径真跑 + 脱敏 + 判据红到阈值 blocked + 预算到线出卡 + 反查反向链接 + runbook 阈值语义 + abort 保护活动任务），全量 **1115 pass / 0 fail / 1 skip**（1116 条），`npm run accept` **151 PASS / 0 FAIL**。
+
 ## 0.5.22 — pdsh_vision 支持电脑摄像头（camera）
 
 - **新动作 `pdsh_vision {action:"camera", maxEdge?}`**：从电脑摄像头抓一帧落本地文件（`/tmp/pdsh-vision-shots/camera-*.png`），返回路径、尺寸、设备、token 估算，**图片不进上下文**，沿用视觉层铁律；`maxEdge` 默认 1280 等比降采样。

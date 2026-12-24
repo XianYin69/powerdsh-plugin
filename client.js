@@ -683,6 +683,66 @@ function pdshSoundDefaultKinds() {
   }
 }
 
+/** 漫游分组标题旁的一行摘要：关着就写「关」，开着就写「开 · 今日节点 N」。 */
+function pdshRoamSummary(info) {
+  if (!info || info.enabled !== true) return '关'
+  return '开 · 今日写节点 ' + Number(info.nodesToday || 0) + ' · 已看 ' + Number(info.seen || 0)
+}
+
+/** 漫游状态行：只报事实（今日预算、节点、深挖、待处理），不塞大段台账。 */
+function pdshRoamLine(info) {
+  if (!info) return '—'
+  var rem = info.remaining || {}
+  var fmt = function (n) {
+    n = Number(n || 0)
+    if (n >= 1048576) return (Math.round(n / 104857.6) / 10) + ' MB'
+    return Math.round(n / 1024) + ' KB'
+  }
+  return [
+    '请求 ' + Number(info.requestsToday || 0) + '/' + Number(rem.requestsLeft || 0) + ' 余',
+    '正文 ' + fmt(info.bytesToday) + '（余 ' + fmt(rem.bytesLeft) + '）',
+    '写节点 ' + Number(info.nodesToday || 0),
+    '深挖 ' + Number(info.deepUsedToday || 0) + '/' + Number(info.deepBudget || 0),
+    '待派 ' + Number(info.pendingDeep || 0),
+    '已看 ' + Number(info.seen || 0),
+  ].join(' · ')
+}
+
+/** 自动回归与预算的只读状态摘要：Fold 标题旁与状态行共用，无数据时给 '-'。 */
+function pdshAutoStatusLine(info, t) {
+  var dash = '-'
+  var reg = (info && info.regression) || null
+  var bud = (info && info.budget) || null
+  var dig = (info && info.digest) || null
+  var regText = dash
+  if (reg) {
+    regText = [
+      t('settings.autoRegStatus') + ' ' + (reg.status || dash),
+      t('settings.autoRegRound') + ' ' + (reg.round === undefined ? dash : Number(reg.round)),
+      t('settings.autoRegGreen') + ' ' + (reg.consecutiveGreen === undefined ? dash : Number(reg.consecutiveGreen)),
+    ].join(' · ')
+  }
+  var budText = dash
+  if (bud) {
+    var used = bud.lastUsed || bud.used || {}
+    var rem = bud.remaining || {}
+    var fmt = function (v) {
+      return v === undefined || v === null ? dash : String(v)
+    }
+    budText = [
+      t('settings.autoBudgetUsed') + ' ' + fmt(used.tokens) + ' ' + t('settings.autoRemain') + ' ' + fmt(rem.tokens),
+      t('settings.autoBudgetCallsShort') + ' ' + fmt(used.calls) + ' ' + t('settings.autoRemain') + ' ' + fmt(rem.calls),
+      t('settings.autoBudgetYuanShort') + ' ' + fmt(used.yuan) + ' ' + t('settings.autoRemain') + ' ' + fmt(rem.yuan),
+    ].join(' · ')
+  }
+  var digText = dig && dig.generatedAt ? String(dig.generatedAt) : dash
+  return [
+    t('settings.autoRegSummary') + ' ' + regText,
+    t('settings.autoBudgetSummary') + ' ' + budText,
+    t('settings.autoDigestLast') + ' ' + digText,
+  ].join(' · ')
+}
+
 /** 事件 kind（带连字符）→ 字典键名（驼峰：键名不允许连字符）。 */
 function pdshSoundKey(kind) {
   return String(kind ?? '').replace(/-([a-z])/g, function (m, c) { return c.toUpperCase() })
@@ -918,6 +978,20 @@ window.__ModuleLoader__.load({
       'settings.computerBudgetHint': '一段桌面任务允许的截图张数；超出先问人。',
       'settings.groupProject': '项目与任务',
       'settings.groupMemory': '记忆与注入',
+      'settings.groupAutoConsolidate': '记忆自动合并（关联小点 → 大点）',
+      'settings.autoConsolidate': '自动合并关联小点',
+      'settings.autoConsolidateHint': '存完记忆后，把主题相近的小点再蒸馏成一条大点：检索只回大点、注入目录与取全文都更省。旧小点不删，标 superseded 仍可追溯。属于记忆机制本身，不是附加功能。',
+      'settings.autoConsolidateMinGroup': '至少几条小点才合并',
+      'settings.autoConsolidateMinGroupHint': '同批关联小点少于这个数说明还没堆积，先不合并。默认 3。',
+      'settings.autoConsolidateThreshold': '主题关联阈值',
+      'settings.autoConsolidateThresholdHint': '按标题/摘要/标签的主题相关度判定「关联」；越高越严格。默认 0.15。',
+      'settings.autoConsolidateMaxGroups': '每次最多合并几组',
+      'settings.autoConsolidateMaxGroupsHint': '单次自动合并的组数上限，避免一次压太多、写太久。默认 4。',
+      'settings.autoConsolidateModel': '用模型再蒸馏（花模型钱）',
+      'settings.autoConsolidateModelHint': '打开后对大点做一次语义重写（只许压缩，逐行回查，过不了退回机械路径）；默认关 = 纯机械合并，零模型调用。',
+      'settings.autoConsolidateNow': '立即合并一次',
+      'settings.autoConsolidateDone': '已把 {groups} 组关联小点合并成大点，压掉 {nodes} 个小点',
+      'settings.autoConsolidateNone': '本轮没有可合并的关联小点',
       'settings.groupRules': '规则、工作流与全局记忆',
       'settings.groupSound': '提示音',
       'settings.soundEnabled': '需要你注意时响一声',
@@ -977,6 +1051,83 @@ window.__ModuleLoader__.load({
       'settings.craftPotetoHint': '土豆姐组：只注入 60 个 skill 的索引；开=注入索引并指引模型用 pdsh_file 读完整原文，关=不注入。',
       'settings.craftBudget': '手艺提示词预算（tokens）',
       'settings.craftBudgetHint': '索引片段的 token 上限；超出的 skill 不进索引（原文仍在 prompts/ 里，用 pdsh_file 读）。',
+      'settings.roamEnabled': '网络漫游（自动采集并蒸馏到记忆）',
+      'settings.roamEnabledHint': '常驻循环：自己找话题（从记忆标签/标题派生种子，冷启动用兜底技术词）→ 搜 → 抓正文 → 机械抽取写记忆节点，不花模型钱。默认关；打开就自己跑，不用填查询词。',
+      'settings.roamSeeds': '额外种子词（可选）',
+      'settings.roamSeedsPlaceholder': '留空即可；想补充话题时每行一个词',
+      'settings.roamSeedsSave': '保存种子词',
+      'settings.roamSeedsHint': '留空 = 完全靠记忆派生 + 兜底技术词；填了会并进种子池一起轮转。',
+      'settings.roamSeedsPerRound': '每轮搜几个种子',
+      'settings.roamSeedsPerRoundHint': '每轮最多搜几个种子（默认 3）；搜过的种子下一轮自然换下一个。',
+      'settings.roamInterval': '漫游间隔（分钟）',
+      'settings.roamIntervalHint': '两轮之间的最短间隔，最小 1 分钟。',
+      'settings.roamRequestsPerDay': '每日请求预算',
+      'settings.roamRequestsPerDayHint': '每天最多发多少次搜索/抓取请求；到线就停。',
+      'settings.roamBytesPerDay': '每日字节预算',
+      'settings.roamBytesPerDayHint': '每天最多抓多少字节正文；到线就停。',
+      'settings.roamFetchDepth': '每轮抓几条正文',
+      'settings.roamFetchDepthHint': '每轮最多对前 N 条命中抓正文（抓正文是漫游里最贵的动作）。',
+      'settings.roamDeepEnabled': '深挖（交给 Agent 深读）',
+      'settings.roamDeepEnabledHint': '把过关的少数命中排给 Agent 深读一轮——只有这一项会花模型钱，且有独立的每日条数上限。默认关。',
+      'settings.roamDeepBudget': '每日深挖条数',
+      'settings.roamDeepBudgetHint': '每天最多投出几条深挖任务（独立于搜索/抓取预算）。',
+      'settings.roamStatus': '漫游状态',
+      'settings.roamStatusHint': '今日预算余量、写了几条节点、深挖用了几条、还有几条待派。',
+      'settings.roamRunNow': '立即漫游一轮',
+      'settings.roamDeepNow': '派深挖',
+      'settings.roamRan': '已跑一轮（结果看上方状态）',
+      'settings.roamSkipped': '跳过',
+      'settings.roamDeepSent': '已投出深挖任务：',
+      'settings.roamDeepFailed': '深挖投递失败',
+      'settings.saveRejected': '部分设置未被服务端接受（插件版本未更新，请重启宿主）',
+      'settings.groupRoam': '网络漫游',
+      'settings.roamPace': '节奏',
+      'settings.roamIntervalShort': '间隔(分)',
+      'settings.roamSeedsPerRoundShort': '每轮种子',
+      'settings.roamFetchDepthShort': '抓正文',
+      'settings.roamPaceHint': '每轮最多搜几个种子、对前几条命中抓正文（抓正文最耗流量）。',
+      'settings.roamBudget': '每日预算',
+      'settings.roamRequestsShort': '请求',
+      'settings.roamBytesShort': '字节',
+      'settings.roamBudgetHint': '每天最多发多少次请求、抓多少 MB 正文；到线自动停。',
+      'settings.roamDeep': '深挖',
+      'settings.roamDeepBudgetShort': '每日上限',
+      'settings.roamDeepCompactHint': '把过关的少数命中交给 Agent 深读一轮（新建会话）。只有这一步花模型钱。',
+      'settings.groupAuto': '自动回归与预算',
+      'settings.autoRegEnabled': '自动回归（人在回路旁）',
+      'settings.autoRegEnabledHint': '人设目标与满意判据，模型自己跑判据 → 修正 → 再跑，不逐轮要人确认；僵局时停下交卡拍板，不自动回滚、不删数据。默认关。',
+      'settings.autoRegCommand': '满意判据命令',
+      'settings.autoRegCommandHint': '例如 npm test；每轮自动执行，退出码 0 算绿。',
+      'settings.autoRegMaxRounds': '最大轮次',
+      'settings.autoRegConsecutiveGreen': '连续绿轮数',
+      'settings.autoRegNoProgressRounds': '无进展阈值',
+      'settings.autoRegNumbersHint': '连续这么多轮全绿且无未修项即收敛；连续这么多轮无进展或超过最大轮次即停下交卡。',
+      'settings.autoBudgetLimits': '预算真闸门',
+      'settings.autoBudgetTokens': '本轮 token 上限',
+      'settings.autoBudgetCalls': '模型调用上限',
+      'settings.autoBudgetCallsShort': '调用',
+      'settings.autoBudgetYuan': '估算金额上限（元）',
+      'settings.autoBudgetYuanShort': '元',
+      'settings.autoBudgetHint': '本轮 token / 模型调用 / 估算金额任一条到线即停，产出决策卡；0 = 该条不限（默认全关）。',
+      'settings.autoDigestEnabled': '定时摘要',
+      'settings.autoDigestEnabledHint': '按间隔在 host 常驻循环里把项目状态、成本、工单与记忆合成一页简报。默认关。',
+      'settings.autoDigestInterval': '摘要间隔（分钟）',
+      'settings.autoDigestHint': '两轮定时摘要的最短间隔，存毫秒；最小 1 分钟。',
+      'settings.autoRunbookEnabled': '失败 → runbook 沉淀',
+      'settings.autoRunbookEnabledHint': '同一失败指纹累计到阈值就自动沉淀一条排错条目，下次同类失败直接给已验证解法。默认关。',
+      'settings.autoStatus': '只读状态摘要',
+      'settings.autoStatusHint': '自动回归（状态/轮次/连续绿）、预算（本轮用量/剩余）、上次摘要时间；无数据时给 -。',
+      'settings.autoRegSummary': '自动回归',
+      'settings.autoRegStatus': '状态',
+      'settings.autoRegRound': '轮次',
+      'settings.autoRegGreen': '连续绿',
+      'settings.autoBudgetSummary': '预算',
+      'settings.autoBudgetUsed': 'token',
+      'settings.autoBudgetCalls': '模型调用上限',
+      'settings.autoBudgetYuan': '估算金额上限（元）',
+      'settings.autoDigestLast': '上次摘要',
+      'settings.autoRemain': '余',
+      'settings.roamSeedsPlaceholder': '留空即可，话题自动从记忆找',
       'settings.groupDesktop': '桌面更新',
       'settings.rulesTokens': '规则预算（tokens）',
       'settings.rulesTokensHint': '.pdsh/rules/*.md 与模式级规则合并后的注入上限，超出按行截断。',
@@ -1285,6 +1436,20 @@ window.__ModuleLoader__.load({
       'settings.computerBudgetHint': 'Shots allowed for one desktop run; over budget it asks first.',
       'settings.groupProject': 'Project and tasks',
       'settings.groupMemory': 'Memory and injection',
+      'settings.groupAutoConsolidate': 'Auto-consolidate memory (small points → big points)',
+      'settings.autoConsolidate': 'Auto-consolidate related small points',
+      'settings.autoConsolidateHint': 'After saving memory, re-distil related small points into one big point: search returns the big point, cutting injection and retrieval tokens. Old points stay traceable as superseded. Core memory mechanism, not an extra.',
+      'settings.autoConsolidateMinGroup': 'Minimum small points to merge',
+      'settings.autoConsolidateMinGroupHint': 'Skip topics with fewer related small points than this. Default 3.',
+      'settings.autoConsolidateThreshold': 'Topic relatedness threshold',
+      'settings.autoConsolidateThresholdHint': 'Relatedness scored over title/summary/tags; higher is stricter. Default 0.15.',
+      'settings.autoConsolidateMaxGroups': 'Max groups per run',
+      'settings.autoConsolidateMaxGroupsHint': 'Caps how many groups one auto-consolidation pass merges. Default 4.',
+      'settings.autoConsolidateModel': 'Re-distil with a model (costs tokens)',
+      'settings.autoConsolidateModelHint': 'When on, one semantic rewrite pass running a line-by-line source check; failures fall back to mechanical merge. Default off = zero model calls.',
+      'settings.autoConsolidateNow': 'Merge now',
+      'settings.autoConsolidateDone': 'Merged {groups} groups into big points, removing {nodes} small points',
+      'settings.autoConsolidateNone': 'No related small points to merge',
       'settings.groupRules': 'Rules, workflows and global memory',
       'settings.groupSound': 'Notification sound',
       'settings.soundEnabled': 'Chime when your attention is needed',
@@ -1344,6 +1509,83 @@ window.__ModuleLoader__.load({
       'settings.craftPotetoHint': 'poteto group: injects only the 60 skill index entries; on = index + a pdsh_file read-the-full-text directive, off = nothing.',
       'settings.craftBudget': 'Craft prompt budget (tokens)',
       'settings.craftBudgetHint': 'Token cap for the index fragments; skills beyond it stay in prompts/ (read via pdsh_file).',
+      'settings.roamEnabled': 'Web roam (auto-collect and distill into memory)',
+      'settings.roamEnabledHint': 'A resident loop that picks its own topics (seeds derived from memory tags/titles, with fallback tech words on a cold start) → search → fetch page text → mechanically extract memory nodes. No model cost. Off by default; once on it runs itself, no query set needed.',
+      'settings.roamSeeds': 'Extra seeds (optional)',
+      'settings.roamSeedsPlaceholder': 'Leave empty; one extra topic per line if you want',
+      'settings.roamSeedsSave': 'Save seeds',
+      'settings.roamSeedsHint': 'Empty = rely entirely on memory-derived seeds + fallback tech words; anything here joins the seed pool.',
+      'settings.roamSeedsPerRound': 'Seeds per round',
+      'settings.roamSeedsPerRoundHint': 'Max seeds searched per round (default 3); searched seeds rotate out next round.',
+      'settings.roamInterval': 'Roam interval (minutes)',
+      'settings.roamIntervalHint': 'Minimum gap between two rounds; at least 1 minute.',
+      'settings.roamRequestsPerDay': 'Daily request budget',
+      'settings.roamRequestsPerDayHint': 'Max search/fetch requests per day; stops at the line.',
+      'settings.roamBytesPerDay': 'Daily byte budget',
+      'settings.roamBytesPerDayHint': 'Max page bytes fetched per day; stops at the line.',
+      'settings.roamFetchDepth': 'Pages fetched per round',
+      'settings.roamFetchDepthHint': 'How many top hits get their page text fetched per round (the most expensive step).',
+      'settings.roamDeepEnabled': 'Deep dive (hand to an Agent)',
+      'settings.roamDeepEnabledHint': 'Queues a few qualifying hits for one Agent deep-read turn — the only part that costs model money, with its own daily count cap. Off by default.',
+      'settings.roamDeepBudget': 'Daily deep dives',
+      'settings.roamDeepBudgetHint': 'Max deep-dive tasks dispatched per day (independent of the search/fetch budget).',
+      'settings.roamStatus': 'Roam status',
+      'settings.roamStatusHint': 'Today’s budget left, nodes written, deep dives used, and how many are queued.',
+      'settings.roamRunNow': 'Roam one round now',
+      'settings.roamDeepNow': 'Dispatch deep dives',
+      'settings.roamRan': 'One round done (see status above)',
+      'settings.roamSkipped': 'Skipped',
+      'settings.roamDeepSent': 'Deep dives dispatched: ',
+      'settings.roamDeepFailed': 'Deep dive dispatch failed',
+      'settings.saveRejected': 'Some settings were rejected by the host (stale plugin version — restart the host)',
+      'settings.groupRoam': 'Web roam',
+      'settings.roamPace': 'Pace',
+      'settings.roamIntervalShort': 'Every (min)',
+      'settings.roamSeedsPerRoundShort': 'Seeds/round',
+      'settings.roamFetchDepthShort': 'Fetch',
+      'settings.roamPaceHint': 'Seeds searched per round and top hits fetched for page text (fetching costs bandwidth).',
+      'settings.roamBudget': 'Daily budget',
+      'settings.roamRequestsShort': 'Requests',
+      'settings.roamBytesShort': 'Bytes',
+      'settings.roamBudgetHint': 'Max requests and MB of page text per day; stops at the line.',
+      'settings.roamDeep': 'Deep dive',
+      'settings.roamDeepBudgetShort': 'Daily cap',
+      'settings.roamDeepCompactHint': 'Hands a few qualifying hits to an Agent for one deep-read turn (new session). Only this step spends model money.',
+      'settings.groupAuto': 'Auto regression & budget',
+      'settings.autoRegEnabled': 'Auto regression (human in the loop)',
+      'settings.autoRegEnabledHint': 'You set the goal and satisfaction criteria; the model runs the check → revises → re-runs without per-round confirmation. Stops with a decision card on a deadlock; never rolls back or deletes data. Off by default.',
+      'settings.autoRegCommand': 'Satisfaction criteria command',
+      'settings.autoRegCommandHint': 'e.g. `npm test`; run each round, exit code 0 counts as green.',
+      'settings.autoRegMaxRounds': 'Max rounds',
+      'settings.autoRegConsecutiveGreen': 'Consecutive green rounds',
+      'settings.autoRegNoProgressRounds': 'No-progress threshold',
+      'settings.autoRegNumbersHint': 'Converges after this many consecutive green rounds with no open fixes; stops with a decision card after this many rounds with no progress or past the max rounds.',
+      'settings.autoBudgetLimits': 'Hard budget gate',
+      'settings.autoBudgetTokens': 'Turn token cap',
+      'settings.autoBudgetCalls': 'Model call cap',
+      'settings.autoBudgetCallsShort': 'calls',
+      'settings.autoBudgetYuan': 'Estimated cost cap (CNY)',
+      'settings.autoBudgetYuanShort': 'CNY',
+      'settings.autoBudgetHint': 'Stops with a decision card when any of tokens / model calls / estimated cost hits its line; 0 = unlimited for that line (all off by default).',
+      'settings.autoDigestEnabled': 'Scheduled digest',
+      'settings.autoDigestEnabledHint': 'Runs on a resident host loop to summarize project state, cost, tickets and memory into one page. Off by default.',
+      'settings.autoDigestInterval': 'Digest interval (min)',
+      'settings.autoDigestHint': 'Minimum interval between scheduled digests, stored in ms; minimum 1 minute.',
+      'settings.autoRunbookEnabled': 'Failure → runbook capture',
+      'settings.autoRunbookEnabledHint': 'When the same failure signature repeats up to the threshold, capture a verified troubleshooting entry for the next occurrence. Off by default.',
+      'settings.autoStatus': 'Read-only status summary',
+      'settings.autoStatusHint': 'Regression (status/round/green), budget (this turn used/left), and last digest time; - when absent.',
+      'settings.autoRegSummary': 'Regression',
+      'settings.autoRegStatus': 'status',
+      'settings.autoRegRound': 'round',
+      'settings.autoRegGreen': 'green',
+      'settings.autoBudgetSummary': 'Budget',
+      'settings.autoBudgetUsed': 'tokens',
+      'settings.autoBudgetCalls': 'Model call cap',
+      'settings.autoBudgetYuan': 'Estimated cost cap (CNY)',
+      'settings.autoDigestLast': 'Last digest',
+      'settings.autoRemain': 'left',
+      'settings.roamSeedsPlaceholder': 'Leave empty — topics come from memory automatically',
       'settings.groupDesktop': 'Desktop update',
       'settings.rulesTokens': 'Rules budget (tokens)',
       'settings.rulesTokensHint': 'Injection cap for the merged .pdsh/rules/*.md and mode rules; overflow is cut by line.',
@@ -2801,6 +3043,7 @@ window.__ModuleLoader__.load({
                 return
               }
               apiGet('memory.list', Object.assign({}, wanted, { q: nextQuery || '', limit: PDSH_BOARD_LIMIT })).then(function (list) {
+                // 看板列现行大点；被自动合并取代的小点仍留在磁盘，可从正文「出处」追溯。
                 setNodes((list && list.nodes) || [])
               })
             })
@@ -3726,6 +3969,9 @@ window.__ModuleLoader__.load({
           var doctorBusyState = React.useState(false)
           var doctorBusy = doctorBusyState[0]
           var setDoctorBusy = doctorBusyState[1]
+          var autoConsolidateBusyState = React.useState(false)
+          var autoConsolidateBusy = autoConsolidateBusyState[0]
+          var setAutoConsolidateBusy = autoConsolidateBusyState[1]
 
           var backupsState = React.useState([])
           var backups = backupsState[0]
@@ -3756,6 +4002,12 @@ window.__ModuleLoader__.load({
               return next
             })
           }
+          // 漫游额外种子草稿：多行文本，逐字符保存会在每个按键写盘 + 刷
+          // config.save 的提交；所以只在用户点「保存」时写一次。留空 = 全靠
+          // 记忆派生 + 兜底词（话题自己找，不用填查询词）。
+          var roamSeedsDraftState = React.useState('')
+          var roamSeedsDraft = roamSeedsDraftState[0]
+          var setRoamSeedsDraft = roamSeedsDraftState[1]
           // pdsh_search 的 key 输入草稿：掩码回显来自 data.search.keys，明文只在本地草稿里。
           var searchKeyDraftState = React.useState({})
           var searchKeyDraft = searchKeyDraftState[0]
@@ -3779,6 +4031,8 @@ window.__ModuleLoader__.load({
             var params = pinnedRoot ? { root: pinnedRoot } : undefined
             apiGet('state', params).then(function (payload) {
               setData(payload)
+              var activeCfg = (payload && payload.status && payload.status.config) || {}
+              if (typeof activeCfg.roamSeeds === 'string') setRoamSeedsDraft(activeCfg.roamSeeds)
               var activeRoot = (payload && payload.status && payload.status.root) || pinnedRoot
               if (!activeRoot) return
               apiGet('backup.list', { root: activeRoot }).then(function (list) {
@@ -3843,6 +4097,26 @@ window.__ModuleLoader__.load({
                 setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
               })
           }
+          function runAutoConsolidateNow() {
+            if (!root || autoConsolidateBusy) return
+            setAutoConsolidateBusy(true)
+            apiPost('memory.auto-consolidate', { root: root, apply: true })
+              .then(function (result) {
+                setAutoConsolidateBusy(false)
+                if (result && result.ok === true) {
+                  var n = result.merged ? result.merged.length : 0
+                  var saved = result.mergedNodes || 0
+                  setNotice(n ? t('settings.autoConsolidateDone').replace('{groups}', String(n)).replace('{nodes}', String(saved)) : t('settings.autoConsolidateNone'))
+                  load()
+                  return
+                }
+                setNotice(t('settings.saveFailed') + ': ' + failureText(result))
+              })
+              .catch(function (error) {
+                setAutoConsolidateBusy(false)
+                setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+              })
+          }
           function saveConfig(patch) {
             if (!root) {
               setNotice(t('settings.noRoot'))
@@ -3851,6 +4125,14 @@ window.__ModuleLoader__.load({
             apiPost('config.save', Object.assign({ root: root }, patch))
               .then(function (result) {
                 if (result && result.ok === true) {
+                  // 服务端把不认识的键放进 rejected 也照样返回 ok:true（HTTP 层永远 200）。
+                  // 不检查 rejected 的话，旧版插件进程收到新配置键时会「静默丢弃」，
+                  // 界面 reload 后值弹回原样——用户看到的就是「开关打不开、数字改不了」。
+                  if (Array.isArray(result.rejected) && result.rejected.length) {
+                    setNotice(t('settings.saveRejected') + ': ' + result.rejected.join(', '))
+                    load()
+                    return
+                  }
                   setNotice('')
                   load()
                   return
@@ -4166,6 +4448,31 @@ window.__ModuleLoader__.load({
                   row(t('settings.journal'), toggle(config.journalTurns !== false, function (value) {
                     saveConfig({ journalTurns: value })
                   }), t('settings.journalHint')),
+                  foldMark(t('settings.groupAutoConsolidate'), null, false),
+                  row(t('settings.autoConsolidate'), toggle(config.autoConsolidate !== false, function (value) {
+                    saveConfig({ autoConsolidate: value })
+                  }), t('settings.autoConsolidateHint')),
+                  row(t('settings.autoConsolidateMinGroup'), numberInput(config.autoConsolidateMinGroup ?? 3, function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 2) saveConfig({ autoConsolidateMinGroup: Math.floor(parsed) })
+                  }, { width: 80 }), t('settings.autoConsolidateMinGroupHint')),
+                  row(t('settings.autoConsolidateThreshold'), numberInput(Number(config.autoConsolidateThreshold ?? 0.15), function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1) saveConfig({ autoConsolidateThreshold: parsed })
+                  }, { width: 80 }), t('settings.autoConsolidateThresholdHint')),
+                  row(t('settings.autoConsolidateMaxGroups'), numberInput(config.autoConsolidateMaxGroups ?? 4, function (value) {
+                    var parsed = Number(value)
+                    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 20) saveConfig({ autoConsolidateMaxGroups: Math.floor(parsed) })
+                  }, { width: 80 }), t('settings.autoConsolidateMaxGroupsHint')),
+                  row(t('settings.autoConsolidateModel'), toggle(config.autoConsolidateUseModel === true, function (value) {
+                    saveConfig({ autoConsolidateUseModel: value })
+                  }), t('settings.autoConsolidateModelHint')),
+                  row(t('settings.autoConsolidateNow'), h('button', {
+                    type: 'button',
+                    disabled: autoConsolidateBusy || !root,
+                    onClick: runAutoConsolidateNow,
+                    style: { padding: '4px 12px', borderRadius: 6, border: '1px solid ' + C.line, background: C.bg, color: C.text, cursor: 'pointer' },
+                  }, autoConsolidateBusy ? '…' : t('settings.autoConsolidateNow'))),
                   row(t('settings.reflect'), toggle(config.reflectEnabled !== false, function (value) {
                     saveConfig({ reflectEnabled: value })
                   }), t('settings.reflectHint')),
@@ -4517,6 +4824,175 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 200) saveConfig({ craftCapTokens: Math.floor(parsed) })
                   }, { width: 90 }), t('settings.craftBudgetHint')),
+                  // 网络漫游：独立可折叠分组，默认收起（只占一行，标题带状态摘要）。
+                  h('div', {
+                    key: 'pdsh-roam-sub',
+                    style: { marginLeft: 14, paddingLeft: 10, borderLeft: '2px solid ' + C.line },
+                  }, h(Fold, {
+                    title: t('settings.groupRoam'),
+                    summary: pdshRoamSummary(data && data.roam),
+                    defaultOpen: false,
+                  }, [
+                    // ── 网络漫游（附加功能，默认全关；话题自己找，不用查询词）──
+                    row(t('settings.roamEnabled'), toggle(config.roamEnabled === true, function (value) {
+                      saveConfig({ roamEnabled: value })
+                    }), t('settings.roamEnabledHint')),
+                    row(t('settings.roamSeeds'), h(
+                      'div',
+                      { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                      h('input', {
+                        value: roamSeedsDraft,
+                        placeholder: t('settings.roamSeedsPlaceholder'),
+                        onChange: function (event) { setRoamSeedsDraft(event.target.value) },
+                        onKeyDown: function (event) {
+                          if (event.key === 'Enter') saveConfig({ roamSeeds: String(roamSeedsDraft || '') })
+                        },
+                        style: {
+                          width: 200, height: 28, fontSize: 12, padding: '0 9px', borderRadius: 7,
+                          border: '1px solid ' + C.line, background: C.bg, color: C.text, boxSizing: 'border-box',
+                        },
+                      }),
+                      button(t('settings.roamSeedsSave'), function () {
+                        saveConfig({ roamSeeds: String(roamSeedsDraft || '') })
+                      }),
+                    ), t('settings.roamSeedsHint')),
+                    row(t('settings.roamPace'), h(
+                      'div',
+                      { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.roamIntervalShort')),
+                      numberInput(String(Math.round(Number(config.roamIntervalMs || 1800000) / 60000)), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ roamIntervalMs: Math.floor(parsed) * 60000 })
+                      }, { width: 64 }),
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.roamSeedsPerRoundShort')),
+                      numberInput(String(config.roamSeedsPerRound === undefined ? 3 : config.roamSeedsPerRound), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ roamSeedsPerRound: Math.floor(parsed) })
+                      }, { width: 56 }),
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.roamFetchDepthShort')),
+                      numberInput(String(config.roamFetchDepth === undefined ? 3 : config.roamFetchDepth), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ roamFetchDepth: Math.floor(parsed) })
+                      }, { width: 56 }),
+                    ), t('settings.roamPaceHint')),
+                    row(t('settings.roamBudget'), h(
+                      'div',
+                      { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.roamRequestsShort')),
+                      numberInput(String(config.roamRequestsPerDay === undefined ? 40 : config.roamRequestsPerDay), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ roamRequestsPerDay: Math.floor(parsed) })
+                      }, { width: 64 }),
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.roamBytesShort')),
+                      numberInput(String(Math.round(Number(config.roamBytesPerDay === undefined ? 2097152 : config.roamBytesPerDay) / 1048576 * 10) / 10), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 0.05) saveConfig({ roamBytesPerDay: Math.round(parsed * 1048576) })
+                      }, { width: 72 }),
+                      h('span', { style: { fontSize: 11, color: C.sub } }, 'MB'),
+                    ), t('settings.roamBudgetHint')),
+                    row(t('settings.roamDeep'), h(
+                      'div',
+                      { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },
+                      toggle(config.roamDeepEnabled === true, function (value) {
+                        saveConfig({ roamDeepEnabled: value })
+                      }),
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.roamDeepBudgetShort')),
+                      numberInput(String(config.roamDeepBudgetPerDay === undefined ? 3 : config.roamDeepBudgetPerDay), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ roamDeepBudgetPerDay: Math.floor(parsed) })
+                      }, { width: 56 }),
+                    ), t('settings.roamDeepCompactHint')),
+                    row(t('settings.roamStatus'), h(
+                      'div',
+                      { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                      button(t('settings.roamRunNow'), function () {
+                        if (!root) return
+                        setNotice('')
+                        apiPost('roam.run', { root: root }).then(function (result) {
+                          if (result && result.ok) {
+                            setNotice(result.skipped ? t('settings.roamSkipped') + ': ' + (result.reason || '') : t('settings.roamRan'))
+                            load()
+                          } else {
+                            setNotice(t('settings.saveFailed') + ': ' + failureText(result))
+                          }
+                        }, function (error) {
+                          setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+                        })
+                      }, { disabled: config.roamEnabled !== true || !root }),
+                      button(t('settings.roamDeepNow'), function () {
+                        if (!root) return
+                        setNotice('')
+                        apiPost('roam.deep', { root: root }).then(function (result) {
+                          if (result && result.ok) {
+                            setNotice(t('settings.roamDeepSent') + ' ' + String((result.sent || []).length))
+                            load()
+                          } else {
+                            setNotice(t('settings.roamDeepFailed') + ': ' + failureText(result))
+                          }
+                        }, function (error) {
+                          setNotice(t('settings.saveFailed') + ': ' + (error && error.message ? error.message : String(error)))
+                        })
+                      }, { disabled: config.roamDeepEnabled !== true || !root }),
+                    ), pdshRoamLine(data && data.roam)),
+                  ])),
+                  // 自动回归与预算：附加功能内部的第二个默认收起 Fold，不动漫游结构。
+                  h('div', {
+                    key: 'pdsh-auto-sub',
+                    style: { marginLeft: 14, paddingLeft: 10, borderLeft: '2px solid ' + C.line },
+                  }, h(Fold, {
+                    title: t('settings.groupAuto'),
+                    summary: pdshAutoStatusLine(data, t),
+                    defaultOpen: false,
+                  }, [
+                    row(t('settings.autoRegEnabled'), toggle(config.regressionEnabled === true, function (value) {
+                      saveConfig({ regressionEnabled: value })
+                    }), t('settings.autoRegEnabledHint')),
+                    row(t('settings.autoRegCommand'), input(String(config.regressionCommand || ''), function (value) {
+                      saveConfig({ regressionCommand: String(value || '').trim() })
+                    }, { width: 200, placeholder: 'npm test' }), t('settings.autoRegCommandHint')),
+                    row(t('settings.autoRegMaxRounds'), numberInput(String(config.regressionMaxRounds === undefined ? 8 : config.regressionMaxRounds), function (value) {
+                      var parsed = Number(value)
+                      if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ regressionMaxRounds: Math.floor(parsed) })
+                    }, { width: 80 })),
+                    row(t('settings.autoRegConsecutiveGreen'), numberInput(String(config.regressionConsecutiveGreen === undefined ? 2 : config.regressionConsecutiveGreen), function (value) {
+                      var parsed = Number(value)
+                      if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ regressionConsecutiveGreen: Math.floor(parsed) })
+                    }, { width: 80 })),
+                    row(t('settings.autoRegNoProgressRounds'), numberInput(String(config.regressionNoProgressRounds === undefined ? 3 : config.regressionNoProgressRounds), function (value) {
+                      var parsed = Number(value)
+                      if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ regressionNoProgressRounds: Math.floor(parsed) })
+                    }, { width: 80 }), t('settings.autoRegNumbersHint')),
+                    row(t('settings.autoBudgetLimits'), h(
+                      'div',
+                      { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.autoBudgetTokens')),
+                      numberInput(String(config.budgetMaxTokens === undefined ? 0 : config.budgetMaxTokens), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ budgetMaxTokens: Math.floor(parsed) })
+                      }, { width: 84 }),
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.autoBudgetCallsShort')),
+                      numberInput(String(config.budgetMaxCalls === undefined ? 0 : config.budgetMaxCalls), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ budgetMaxCalls: Math.floor(parsed) })
+                      }, { width: 72 }),
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.autoBudgetYuanShort')),
+                      numberInput(String(config.budgetMaxYuan === undefined ? 0 : config.budgetMaxYuan), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ budgetMaxYuan: parsed })
+                      }, { width: 72 }),
+                    ), t('settings.autoBudgetHint')),
+                    row(t('settings.autoDigestEnabled'), toggle(config.digestEnabled === true, function (value) {
+                      saveConfig({ digestEnabled: value })
+                    }), t('settings.autoDigestEnabledHint')),
+                    row(t('settings.autoDigestInterval'), numberInput(String(Math.round(Number(config.digestIntervalMs === undefined ? 86400000 : config.digestIntervalMs) / 60000)), function (value) {
+                      var minutes = Number(value)
+                      if (Number.isFinite(minutes) && minutes >= 1) saveConfig({ digestIntervalMs: Math.floor(minutes) * 60000 })
+                    }, { width: 80 }), t('settings.autoDigestHint')),
+                    row(t('settings.autoRunbookEnabled'), toggle(config.runbookEnabled === true, function (value) {
+                      saveConfig({ runbookEnabled: value })
+                    }), t('settings.autoRunbookEnabledHint')),
+                    row(t('settings.autoStatus'), h('span', { style: { fontSize: 11, color: C.sub } }, pdshAutoStatusLine(data, t)), t('settings.autoStatusHint')),
+                  ])),
                   ]),
                 )
               : null,

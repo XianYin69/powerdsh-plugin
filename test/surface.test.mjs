@@ -138,6 +138,18 @@ describe('authorize -> memory -> config over HTTP', () => {
 
     const searched = await call('memory.list', { method: 'POST', body: { root, q: '测试' } })
     assert.equal(searched.json.nodes.length, 1, 'the same route serves BM25 search')
+    const withSuperseded = await call('memory.list', { method: 'POST', body: { root, q: '测试', superseded: true } })
+    assert.equal(withSuperseded.json.nodes.length, 1, 'superseded=true also returns retired nodes')
+
+    const dry = await call('memory.auto-consolidate', { method: 'POST', body: { root } })
+    assert.equal(dry.status, 200)
+    assert.equal(dry.json.applied, false, 'dry-run by default')
+    const applied = await call('memory.auto-consolidate', { method: 'POST', body: { root, apply: true } })
+    assert.equal(applied.status, 200)
+    assert.equal(applied.json.ok, true)
+    // 只有一条节点、凑不够 minGroup：apply 也应当安全地什么都不做。
+    assert.equal(applied.json.applied, false)
+    assert.equal(applied.json.groups.length, 0)
 
     const got = await call('memory.get', { method: 'POST', body: { root, id: saved.json.node.id } })
     assert.equal(got.status, 200)

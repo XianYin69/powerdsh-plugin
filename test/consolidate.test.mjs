@@ -131,10 +131,15 @@ describe('runConsolidate：节点数应该下降', () => {
     assert.ok(listed[0].startsWith(`- [${fresh.id}]`), '列的是合并出来的新节点')
     for (const entry of old) assert.ok(!injected.includes(`[${entry.id}]`), '被取代的节点不进注入目录')
 
+    // 默认检索只回现行大点，提高检索效率、省注入 token；
+    // 旧小点仍留在磁盘与索引里，superseded=true 可追溯。
     const hits = await search(root, 'Windows 跑测试', 10)
-    assert.ok(hits.some((hit) => hit.id === old[0].id), '旧节点仍可检索（可追溯）')
-    const freshHit = hits.find((hit) => hit.id === fresh.id)
-    const oldHit = hits.find((hit) => hit.id === old[0].id)
+    assert.ok(hits.some((hit) => hit.id === fresh.id), '现行大点可被检索')
+    assert.equal(hits.some((hit) => hit.id === old[0].id), false, '默认检索不回旧小点')
+    const traceable = await search(root, 'Windows 跑测试', 10, { superseded: true })
+    assert.ok(traceable.some((hit) => hit.id === old[0].id), '旧节点仍可检索（可追溯）')
+    const freshHit = traceable.find((hit) => hit.id === fresh.id)
+    const oldHit = traceable.find((hit) => hit.id === old[0].id)
     if (freshHit && oldHit) assert.ok(freshHit.score > oldHit.score, '现行结论排在旧结论前')
   })
 

@@ -83,6 +83,26 @@ import {
 import { hmrStatus, setHmr } from './hotreload.js'
 import { runGitAction } from './git-tools.js'
 import { runSearch } from './search-tools.js'
+import { appendEvent, readTimeline, timelineDigest } from './timeline.js'
+import { buildDigest, digestSummary, readDigestState, runScheduledDigest, saveDigest } from './digest.js'
+import {
+  buildIssue,
+  configureRegression,
+  emptyLedger as emptyRegressionLedger,
+  finishCheck,
+  readRegressionLedger,
+  regressionDirective,
+  regressionSummary,
+  runRegressionRound,
+  setSatisfactionCriteria,
+  stopRegression,
+  transitionRegression,
+  writeRegressionLedger,
+} from './regression.js'
+import { TASK_ABORT_TOOL, runTaskCleanupAction, taskCleanupDoctor } from './task-cleanup.js'
+import { applyBudgetGate, budgetDecisionCard, budgetSummary, checkBudget, measureTurn, readBudgetLedger, writeBudgetLedger } from './budget.js'
+import { backlinksOf, buildLinkGraph, linkDigest, renderLinkGraph } from './links.js'
+import { captureFailure, deleteRunbook, findRunbook, ingestTimelineFailures, listRunbooks, readRunbook, runbookDigest, updateRunbook } from './runbook.js'
 import { loadSearchKeys, maskKey, saveSearchKeys, SEARCH_KEY_NAMES } from './search-config.js'
 import { createReadCache } from './dedup.js'
 import { SKILL_TARGETS, convertSkill, isValidSkillName, listSkills, readSkill, skillsRoot, smsSkeleton, writeSkill } from './skills.js'
@@ -778,6 +798,11 @@ export function createHandler(ctx, hooks) {
             learning: root ? learningCache.get(keyOf(root)) ?? null : null,
             // 求解面：几次研究、命中缓存几次、抓了多少来源、落盘几份。
             research: { ...researchDebug, dir: RESEARCH_DIR },
+            // 新增能力投影：自动回归闭环 / 预算真闸门 / 定时摘要 / 记忆双向链接。
+            regression: root ? regressionSummary((await readRegressionLedger(root).catch(() => null)) || emptyRegressionLedger(root, { config: status?.config ?? {} })) : null,
+            budget: budgetSummary(await readBudgetLedger().catch(() => null), status?.config ?? {}),
+            digest: root ? await readDigestState(root).catch(() => null) : null,
+            links: root ? linkDigest(await buildLinkGraph(root).catch(() => ({ nodes: [], edges: [] }))) : null,
             // 网络漫游（附加功能）：状态 + 今日预算余量 + 待深挖条数，给设置页显示。
             roam: root ? roamStatus(root, status?.config ?? {}, await readRoamStore(root).catch(() => null)) : null,
             search: searchProjection,
@@ -841,6 +866,136 @@ export function createHandler(ctx, hooks) {
           const cfg = await loadConfig(root)
           const result = await dispatchDeepDives(ctx, root, cfg, { cwd: root })
           return send(res, 200, { ok: result.ok, sent: result.sent, failed: result.failed, skipped: result.skipped })
+        }
+        case 'timeline.read': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          return send(res, 200, { ok: true, ...(await readTimeline({
+            root,
+            kind: pick('kind'),
+            task: pick('task'),
+            session: pick('session'),
+            days: pick('days'),
+            limit: pick('limit'),
+            cursor: pick('cursor'),
+          })) })
+        }
+        case 'timeline.append': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const event = await appendEvent({
+            kind: pick('kind') || 'note',
+            summary: pick('summary') ?? '',
+            detail: pick('detail'),
+            meta: body.meta,
+            task: pick('task'),
+            session: pick('session'),
+          }, { root })
+          return send(res, 200, { ok: Boolean(event), event })
+        }
+        case 'timeline.digest': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          return send(res, 200, { ok: true, ...(await timelineDigest({ root, days: pick('days'), limit: pick('limit') })) })
+        }
+        case 'digest.build': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const digest = await buildDigest(root, { days: pick('days') })
+          return send(res, 200, { ok: true, summary: digestSummary(digest), markdown: digest.markdown, sources: digest.sources })
+        }
+        case 'digest.save': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const cfg = await loadConfig(root)
+          const report = await runScheduledDigest(root, { force: pick('force') === '1' || pick('force') === 'true', intervalMs: cfg.digestIntervalMs, config: cfg })
+          return send(res, 200, { ok: true, ...report, summary: report.digest ? digestSummary(report.digest) : null })
+        }
+        case 'digest.status': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          return send(res, 200, { ok: true, state: await readDigestState(root) })
+        }
+        case 'regression.status': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const cfg = await loadConfig(root)
+          const ledger = (await readRegressionLedger(root)) || emptyRegressionLedger(root, { config: cfg })
+          return send(res, 200, { ok: true, summary: regressionSummary(ledger), directive: regressionDirective(ledger) })
+        }
+        case 'regression.set': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const cfg = await loadConfig(root)
+          const criteria = {}
+          for (const key of ['command', 'maxRounds', 'consecutiveGreen', 'noProgressRounds']) {
+            if (pick(key) !== undefined) criteria[key] = pick(key)
+          }
+          const next = await setSatisfactionCriteria(root, { goal: pick('goal'), criteria, config: { ...cfg, regressionEnabled: true }, by: 'human' })
+          await hooks?.onProjectChanged?.(root)
+          return send(res, 200, { ok: true, summary: regressionSummary(next.ledger) })
+        }
+        case 'regression.stop': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          return send(res, 200, await stopRegression(root, { reason: pick('reason'), by: 'human' }))
+        }
+        case 'regression.round': {
+          // 人在回路旁：面板点一下就自动跑一轮（判据→修正项→再判据），不逐轮要确认。
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const cfg = await loadConfig(root)
+          const ledger = (await readRegressionLedger(root)) || emptyRegressionLedger(root, { config: cfg })
+          const active = configureRegression(ledger, { config: { ...cfg, regressionEnabled: true }, by: 'human' })
+          const step = await runRegressionRound(root, active, { criteria: { ...cfg, regressionEnabled: true } })
+          if (step.ok) await writeRegressionLedger(root, step.ledger)
+          if (step.ledger?.status === 'blocked' && step.ledger.issue) {
+            try { await createIssue(root, step.ledger.issue) } catch { /* 卡片失败不吞结论 */ }
+          }
+          return send(res, 200, { ok: step.ok, ...(step.ok ? { summary: regressionSummary(step.ledger), directive: regressionDirective(step.ledger), round: step.round } : { reason: step.reason }) })
+        }
+        case 'budget.status': {
+          const root = pick('root')
+          const cfg = root ? await loadConfig(root) : {}
+          return send(res, 200, { ok: true, ...budgetSummary(await readBudgetLedger(), cfg) })
+        }
+        case 'budget.grant': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const cfg = await loadConfig(root)
+          const gate = await applyBudgetGate(await readBudgetLedger(), {}, cfg, { grant: true, root })
+          await writeBudgetLedger(gate.store)
+          return send(res, 200, { ok: true, store: gate.store, check: gate.check })
+        }
+        case 'links.graph': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const graph = await buildLinkGraph(root, { limit: pick('limit') })
+          return send(res, 200, { ok: true, ...graph, digest: linkDigest(graph) })
+        }
+        case 'links.backlinks': {
+          const root = pick('root')
+          const id = pick('id')
+          if (!root || !id) return send(res, 400, { ok: false, error: 'root and id are required' })
+          return send(res, 200, { ok: true, id, backlinks: await backlinksOf(root, id) })
+        }
+        case 'runbook.list': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          const books = await listRunbooks(root, { status: pick('status') })
+          return send(res, 200, { ok: true, books, digest: runbookDigest(books) })
+        }
+        case 'runbook.find': {
+          const root = pick('root')
+          const text = pick('text')
+          if (!root || !text) return send(res, 400, { ok: false, error: 'root and text are required' })
+          const cfg = await loadConfig(root)
+          return send(res, 200, { ok: true, runbook: await findRunbook(root, text, { minHits: cfg.runbookMinHits }) })
+        }
+        case 'task.scan': {
+          const root = pick('root')
+          if (!root) return send(res, 400, { ok: false, error: 'root is required' })
+          return send(res, 200, { ok: true, ...(await runTaskCleanupAction(root, { action: 'scan' })) })
         }
         case 'sound.events': {
           // 提示音增量：客户端按上次 seq 拉，宿主只回这一会话的新事件。
@@ -4349,6 +4504,322 @@ export function createTools(ctx) {
         return list.map((entry) => `/${entry.name} · ${entry.scope} · ${entry.chars} 字\n  ${entry.description || '(没有说明)'}`).join('\n')
       },
     },
+    {
+      name: 'pdsh_timeline',
+      description:
+        '过程时间线（只追加事件流水 `.pdsh/timeline.jsonl`）：补上 journal 收尾即删丢掉的过程。action=append 追加事件、read 按天/类型/任务/会话过滤读回、digest 给最近 N 天摘要、status 看路径与条数。写盘前脱敏、单文件上限 2000 行，不进注入目录、不调模型。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['append', 'read', 'digest', 'status'], description: 'append（默认）| read | digest | status' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+          kind: { type: 'string', description: '事件类型，如 turn-end / tool / error / decision / task-done。' },
+          summary: { type: 'string', description: 'append 的一行摘要（必填）。' },
+          detail: { type: 'string', description: 'append 的详情（可选，脱敏后落盘）。' },
+          meta: { type: 'object', description: 'append 的结构化元数据（键与值都会脱敏）。' },
+          task: { type: 'string', description: '按任务过滤，或 append 时关联的任务 id。' },
+          session: { type: 'string', description: '按会话过滤，或 append 时关联的会话 id。' },
+          days: { type: 'number', description: 'read/digest 只看最近 N 天。' },
+          limit: { type: 'number', description: 'read 最多返回条数。' },
+          cursor: { type: 'number', description: 'read 的起始 seq（增量读回）。' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        const action = String(args.action ?? 'append')
+        if (action === 'append') {
+          const event = await appendEvent({
+            kind: args.kind || 'note',
+            summary: args.summary ?? '',
+            detail: args.detail,
+            meta: args.meta,
+            task: args.task,
+            session: args.session,
+          }, { root })
+          return JSON.stringify({ ok: Boolean(event), event }, null, 2)
+        }
+        if (action === 'read') {
+          const result = await readTimeline({ root, kind: args.kind, task: args.task, session: args.session, days: args.days, limit: args.limit, cursor: args.cursor })
+          return JSON.stringify({ ok: true, ...result }, null, 2)
+        }
+        if (action === 'digest') {
+          return JSON.stringify({ ok: true, ...(await timelineDigest({ root, days: args.days, limit: args.limit })) }, null, 2)
+        }
+        if (action === 'status') {
+          const result = await readTimeline({ root, limit: 1 })
+          return JSON.stringify({ ok: true, root, path: result.path, total: result.total, latestSeq: result.latestSeq }, null, 2)
+        }
+        return JSON.stringify({ ok: false, reason: '未知 action：' + action })
+      },
+    },
+    {
+      name: 'pdsh_digest',
+      description:
+        '项目摘要：把项目状态、成本与省流、省调用统计、工单、记忆与盲区、过程时间线合成一页简报。action=build 返回 JSON+markdown（默认不落盘）、save 落 `.pdsh/digests/<日期>.md`、status 看上次定时摘要；定时摘要由 digestEnabled/digestIntervalMs 控制（默认关）。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['build', 'save', 'status'], description: 'build（默认）| save | status' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+          days: { type: 'number', description: '摘要覆盖的天数，默认 7。' },
+          force: { type: 'boolean', description: 'save 时忽略定时摘要间隔。' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        const action = String(args.action ?? 'build')
+        if (action === 'status') {
+          const state = await readDigestState(root)
+          return JSON.stringify({ ok: true, root, state }, null, 2)
+        }
+        const config = await loadConfig(root)
+        const options = { days: args.days ?? config.digestWindowDays, config }
+        if (action === 'save') {
+          const report = await runScheduledDigest(root, { ...options, force: args.force === true, intervalMs: config.digestIntervalMs })
+          return JSON.stringify({ ok: true, ...report, summary: report.digest ? digestSummary(report.digest) : null }, null, 2)
+        }
+        if (action === 'build') {
+          const digest = await buildDigest(root, options)
+          return JSON.stringify({ ok: true, summary: digestSummary(digest), markdown: digest.markdown, sources: digest.sources }, null, 2)
+        }
+        return JSON.stringify({ ok: false, reason: '未知 action：' + action })
+      },
+    },
+    {
+      name: 'pdsh_regression',
+      description:
+        '自动回归闭环（人在回路旁，默认关）：人设目标与满意判据（命令+最大轮次+连续绿轮数+无进展阈值），模型自己跑判据→按修正项改→再跑判据，不逐轮要人确认；连续绿且无未修项即收敛，连续无进展/反复红同一处/超轮次即停下交 pdsh_issue 拍板。不自动回滚、不删数据，人可随时叫停。action=status/set/round/run/stop/issue。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['status', 'set', 'round', 'run', 'stop', 'issue'], description: 'status（默认）| set | round | run | stop | issue' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+          goal: { type: 'string', description: 'set：回归目标。' },
+          command: { type: 'string', description: 'set：满意判据命令，如 `npm test`。' },
+          maxRounds: { type: 'number', description: 'set：最大自动轮次。' },
+          consecutiveGreen: { type: 'number', description: 'set：连续绿轮数。' },
+          noProgressRounds: { type: 'number', description: 'set：连续无进展阈值。' },
+          noProgress: { type: 'number', description: 'set：连续无进展阈值（别名）。' },
+          reason: { type: 'string', description: 'stop：叫停原因。' },
+          by: { type: 'string', description: 'set/stop：操作人，默认 human。' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        const action = String(args.action ?? 'status')
+        const config = await loadConfig(root)
+        if (action === 'status') {
+          const ledger = (await readRegressionLedger(root)) || emptyRegressionLedger(root, { config })
+          return JSON.stringify({ ok: true, summary: regressionSummary(ledger), directive: regressionDirective(ledger), rounds: ledger.rounds?.slice(-5) ?? [] }, null, 2)
+        }
+        if (action === 'set') {
+          const criteria = {}
+          if (args.command !== undefined) criteria.command = String(args.command)
+          if (args.maxRounds !== undefined) criteria.maxRounds = Number(args.maxRounds)
+          if (args.consecutiveGreen !== undefined) criteria.consecutiveGreen = Number(args.consecutiveGreen)
+          if (args.noProgressRounds !== undefined || args.noProgress !== undefined) criteria.noProgressRounds = Number(args.noProgressRounds ?? args.noProgress)
+          const next = await setSatisfactionCriteria(root, {
+            goal: args.goal,
+            criteria,
+            config: { ...config, regressionEnabled: true },
+            by: args.by,
+          })
+          return JSON.stringify({ ok: true, summary: regressionSummary(next.ledger), directive: regressionDirective(next.ledger) }, null, 2)
+        }
+        if (action === 'stop') {
+          const stopped = await stopRegression(root, { reason: args.reason, by: args.by })
+          return JSON.stringify(stopped, null, 2)
+        }
+        const ledger = (await readRegressionLedger(root)) || emptyRegressionLedger(root, { config })
+        if (action === 'issue') {
+          const issue = ledger.issue || buildIssue(ledger)
+          return JSON.stringify({ ok: true, issue }, null, 2)
+        }
+        if (action === 'round' || action === 'run') {
+          const active = ledger.enabled === true ? ledger : configureRegression(ledger, { config: { ...config, regressionEnabled: true }, by: args.by })
+          if (active.enabled !== true) return JSON.stringify({ ok: false, reason: '回归默认关：先用 pdsh_regression {action:"set"} 设定满意判据' })
+          const result = action === 'run'
+            ? await (async () => {
+                const started = transitionRegression(active, 'checking', { by: args.by || 'auto' })
+                if (!started.ok) return { ok: false, reason: started.reason }
+                const history = []
+                let current = started.ledger
+                for (let i = 0; i < Math.max(1, Number(current.criteria?.maxRounds) || 8); i += 1) {
+                  const step = await runRegressionRound(root, current, { criteria: { ...config, regressionEnabled: true } })
+                  if (!step.ok) return { ok: false, reason: step.reason, ledger: current, history }
+                  current = step.ledger
+                  history.push(step.round)
+                  if (current.status === 'verified' || current.status === 'blocked') break
+                }
+                await writeRegressionLedger(root, current)
+                return { ok: true, ledger: current, history, summary: regressionSummary(current), directive: regressionDirective(current) }
+              })()
+            : await (async () => {
+                const step = await runRegressionRound(root, active, { criteria: { ...config, regressionEnabled: true } })
+                if (step.ok) await writeRegressionLedger(root, step.ledger)
+                return step.ok ? { ...step, summary: regressionSummary(step.ledger), directive: regressionDirective(step.ledger) } : step
+              })()
+          if (result.ledger?.status === 'blocked' && result.ledger.issue) {
+            try {
+              await createIssue(root, result.ledger.issue)
+            } catch { /* 决策卡落盘失败不吞掉回归结论 */ }
+          }
+          return JSON.stringify(result, null, 2)
+        }
+        return JSON.stringify({ ok: false, reason: '未知 action：' + action })
+      },
+    },
+    {
+      // 定义（名字/描述/参数）来自 host/task-cleanup.js 的 TASK_ABORT_TOOL，
+      // 执行与 output 契约在这里补——那边是纯模块，不依赖 surface 的 output 形状。
+      ...TASK_ABORT_TOOL,
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        if (!root) return JSON.stringify({ ok: false, reason: 'no project root could be resolved for this session' })
+        const result = await runTaskCleanupAction(root, args)
+        return JSON.stringify(result, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_budget',
+      description:
+        '预算真闸门（默认全关，0=不限）：把本轮 token / 模型调用 / 估算金额与三条预算线逐一比对，任一条到线即 stop:true 并产出可直接交给 pdsh_issue 的决策卡载荷。action=status/check/grant/ledger。金额按本地单价估算，不是账单。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['status', 'check', 'grant', 'ledger'], description: 'status（默认）| check | grant | ledger' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+          tokens: { type: 'number', description: 'check：本轮总 token。' },
+          calls: { type: 'number', description: 'check：本轮模型调用次数。' },
+          yuan: { type: 'number', description: 'check：本轮估算金额（元）。' },
+          taskId: { type: 'string', description: '关联任务 id，写进决策卡。' },
+          round: { type: 'number', description: '关联轮次，写进决策卡。' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        const config = await loadConfig(root)
+        const store = await readBudgetLedger()
+        const action = String(args.action ?? 'status')
+        if (action === 'status') return JSON.stringify({ ok: true, ...budgetSummary(store, config) }, null, 2)
+        if (action === 'ledger') return JSON.stringify({ ok: true, store }, null, 2)
+        if (action === 'grant') {
+          const next = await applyBudgetGate(store, {}, config, { grant: true, root, taskId: args.taskId, round: args.round })
+          await writeBudgetLedger(next.store)
+          return JSON.stringify({ ok: true, store: next.store, check: next.check }, null, 2)
+        }
+        if (action === 'check') {
+          // tokens 是「本轮总 token」：没细分时为省事按未命中输入计（最坏口径），
+          // 有 calls/yuan 就一并带上。不要写 totalTokens——measureTurn 不认这个键，
+          // 写错了会静默算成 0，闸门看起来永远不响。
+          const usage = args.tokens !== undefined || args.calls !== undefined || args.yuan !== undefined
+            ? { inTokens: args.tokens, calls: args.calls, yuan: args.yuan }
+            : {}
+          const measured = measureTurn(usage)
+          if (args.yuan !== undefined) measured.yuan = Number(args.yuan) || 0
+          const check = checkBudget(measured, config)
+          return JSON.stringify({ ok: true, check, card: check.stop ? budgetDecisionCard(check, { root, taskId: args.taskId, round: args.round }) : null }, null, 2)
+        }
+        return JSON.stringify({ ok: false, reason: '未知 action：' + action })
+      },
+    },
+    {
+      name: 'pdsh_links',
+      description:
+        '记忆双向链接（只读）：解析记忆正文里的 `[[节点id]]` 显式引用，生成正向/反向链接与图谱数据。action=graph/backlinks/digest/render。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['graph', 'backlinks', 'digest', 'render'], description: 'graph（默认）| backlinks | digest | render' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+          id: { type: 'string', description: 'backlinks：要查反向链接的节点 id。' },
+          limit: { type: 'number', description: '最多扫描的节点数。' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        const action = String(args.action ?? 'graph')
+        if (action === 'backlinks') {
+          if (!args.id) return JSON.stringify({ ok: false, reason: 'id is required' })
+          // backlinksOf 已经返回 { id, found, count, sources }：直接展开，
+          // 不要再包一层 backlinks 键（包了调用方拿到的就是 undefined）。
+          return JSON.stringify({ ok: true, ...(await backlinksOf(root, args.id, { limit: args.limit })) }, null, 2)
+        }
+        const graph = await buildLinkGraph(root, { limit: args.limit })
+        if (action === 'digest') return JSON.stringify({ ok: true, digest: linkDigest(graph) }, null, 2)
+        if (action === 'render') return renderLinkGraph(graph)
+        return JSON.stringify({ ok: true, ...graph, digest: linkDigest(graph) }, null, 2)
+      },
+    },
+    {
+      name: 'pdsh_runbook',
+      description:
+        '失败→runbook 沉淀（默认关，runbookEnabled）：同一失败指纹累计到阈值就自动沉淀一条排错条目，下次同类失败可直接给已验证解法。action=capture/find/list/get/update/ingest/delete。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['capture', 'find', 'list', 'get', 'update', 'ingest', 'delete'], description: 'capture（默认）| find | list | get | update | ingest | delete' },
+          root: { type: 'string', description: '项目根，默认本会话根。' },
+          id: { type: 'string', description: 'runbook id。' },
+          text: { type: 'string', description: 'capture/find：失败原文。' },
+          summary: { type: 'string', description: 'capture：失败摘要。' },
+          status: { type: 'string', description: 'update：draft | verified | retired；list 按状态过滤。' },
+          steps: { type: 'array', items: { type: 'string' }, description: 'update：处置步骤。' },
+          note: { type: 'string', description: 'update：备注。' },
+          minHits: { type: 'number', description: 'find：命中阈值。' },
+        },
+        required: [],
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(String(args.root)) : await sessionRoot(ctx, exec)
+        const config = await loadConfig(root)
+        const action = String(args.action ?? 'capture')
+        if (action === 'capture') {
+          const result = await captureFailure(root, args.text ? { summary: args.text, detail: args.summary } : { summary: args.summary ?? '' }, { minHits: config.runbookMinHits })
+          return JSON.stringify({ ok: true, ...result }, null, 2)
+        }
+        if (action === 'find') {
+          const book = await findRunbook(root, args.text ?? args.summary ?? '', { minHits: args.minHits ?? config.runbookMinHits })
+          return JSON.stringify({ ok: true, runbook: book }, null, 2)
+        }
+        if (action === 'list') {
+          const books = await listRunbooks(root, { status: args.status })
+          return JSON.stringify({ ok: true, books, digest: runbookDigest(books) }, null, 2)
+        }
+        if (action === 'get') {
+          if (!args.id) return JSON.stringify({ ok: false, reason: 'id is required' })
+          return JSON.stringify({ ok: true, runbook: await readRunbook(root, args.id) }, null, 2)
+        }
+        if (action === 'update') {
+          if (!args.id) return JSON.stringify({ ok: false, reason: 'id is required' })
+          return JSON.stringify({ ok: true, runbook: await updateRunbook(root, args.id, { status: args.status, steps: args.steps, note: args.note }) }, null, 2)
+        }
+        if (action === 'ingest') return JSON.stringify({ ok: true, ...(await ingestTimelineFailures(root)) }, null, 2)
+        if (action === 'delete') {
+          if (!args.id) return JSON.stringify({ ok: false, reason: 'id is required' })
+          return JSON.stringify({ ok: await deleteRunbook(root, args.id), id: args.id }, null, 2)
+        }
+        return JSON.stringify({ ok: false, reason: '未知 action：' + action })
+      },
+    },
   ]
 }
 
@@ -4870,6 +5341,7 @@ const compactedAt = new Map() // sessionId -> pressure ratio when we last compac
 const lastCompact = new Map() // sessionId -> the last compaction report (for /state)
 
 const autoDecision = new Map() // sessionId -> { kind, taskId, rounds, maxRounds, at }
+const budgetUsageBySession = new Map() // sessionId -> 本轮累计用量（预算真闸门）
 
 /** Sessions whose NEXT turn is continuation-driven (set when the page acks a directive). */
 const autonomousPending = new Set()
@@ -5379,8 +5851,12 @@ export function continueDecision({ activeTask, config, reason, rounds, askedUser
  * user says yes (continueConsent). A finish directive never waits: the user
  * already picked that route when they turned continuation off or declined.
  */
-export function proposalConsent({ config, kind = 'continue' } = {}) {
+export function proposalConsent({ config, kind = 'continue', reason = '' } = {}) {
   if (kind === 'close') return false
+  // 异常收尾（error 等）：这一轮本就没拿到结果，续推是重跑上一轮，
+  // 不是「要不要继续推进」的新决定，不等用户点头直接排。
+  const abnormalEnd = Boolean(reason) && !['completed', 'cancelled', 'aborted'].includes(String(reason))
+  if (abnormalEnd) return false
   return config?.continueConsent !== false
 }
 
@@ -5961,6 +6437,8 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
         }
         const directive = decision.kind === 'close'
           ? autoCloseDirective({ task: fresh.activeTask })
+          : config.regressionEnabled === true
+          ? [regressionDirective(await readRegressionLedger(root) ?? emptyRegressionLedger(root, { config })), qualityDirective(quality)].filter(Boolean).join('\n\n')
           : decision.forced
           ? [reflectionDirective({ 
               task: fresh.activeTask,
@@ -5992,7 +6470,10 @@ async function scheduleContinue({ agent, sessionId, root, config, payload, asked
         // page delivers it right away.
         // 自动收尾不走「等点头」：这一轮是模型自己明确说做完了（no-work），
         // 收尾只是把已经结束的任务关掉（蒸馏+提交），不需要再问用户一次。
-        const needConsent = decision.kind === 'close' ? false : proposalConsent({ config, kind: 'continue' })
+        // 异常收尾（error/超步数等被模型层判失败的一轮）也不等：这一轮本就
+        // 没拿到结果，再等用户点头等于把失败原样冻住；续推是重跑上一轮，
+        // 与「要不要继续推进」不是同一个决定，直接自动排。
+        const needConsent = proposalConsent({ config, kind: decision.kind === 'close' ? 'close' : 'continue', reason })
         const dedupeMs = Number(config?.continueDedupeMs ?? 60000)
         const queued = enqueueContinue(
           sessionId,
@@ -6328,6 +6809,21 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     // 新的一轮：上一轮的读缓存作废（否则会拿到过期的文件内容）。
     readCache.reset()
     const recorded = await recordTurn(agent?.session, { turn: payload?.turn, reason: payload?.reason?.kind }, root, config)
+    // 过程时间线：每轮结束追加一条只追加事件（脱敏、上限），补上 journal 收尾
+    // 即删丢掉的「改了什么、跑了什么、何时拍板」。失败一律 fail-open。
+    if (config.timelineEnabled !== false) {
+      try {
+        await appendEvent({
+          kind: /error|aborted|cancel|interrupted/i.test(String(payload?.reason?.kind ?? '')) ? 'error' : 'turn-end',
+          summary: `轮次结束（${String(payload?.reason?.kind ?? 'completed')}）` + (recorded?.mutated ? ' · 有文件改动' : ''),
+          detail: String(lastAssistant ?? '').slice(-400),
+          task: (await loadState(root))?.activeTask?.id ?? '',
+          session: sessionId,
+          project: root,
+          meta: { tools: Array.isArray(recorded?.tools) ? recorded.tools.length : 0, turn: payload?.turn ?? '' },
+        }, { root })
+      } catch { /* 时间线是观测，不能拖垮一轮 */ }
+    }
     const lastAssistant = recorded?.lastAssistant
     const askedUser = detectQuestion(lastAssistant)
     // 提示音：一轮结束就是「回复完成」。异常收尾（error / 熔断）改记 error，
@@ -6519,6 +7015,36 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
     } catch {
       costDebug.errors += 1
     }
+    // 预算真闸门：本轮 token / 模型调用 / 估算金额任一条到线即停，产出决策卡
+    // 载荷写进 pdsh_issue，并压掉本轮自动续推（默认三条线全关，零影响）。
+    let budgetStopped = false
+    try {
+      const usage = recorded?.usage?.found
+        ? {
+            inTokens: recorded.usage.inTokens,
+            outTokens: recorded.usage.outTokens,
+            cachedTokens: recorded.usage.cachedTokens,
+            reasoningTokens: recorded.usage.reasoningTokens || 0,
+            calls: 1,
+            toolCalls: Array.isArray(recorded?.tools) ? recorded.tools.length : 0,
+          }
+        : { estimatedTokens: estimateTokens(lastAssistant), calls: 1, toolCalls: Array.isArray(recorded?.tools) ? recorded.tools.length : 0 }
+      const previousUsage = budgetUsageBySession.get(sessionId) ?? null
+      const gate = await applyBudgetGate(await readBudgetLedger(), usage, config, {
+        accumulated: previousUsage,
+        root,
+        taskId: (await loadState(root))?.activeTask?.id ?? '',
+        round: payload?.turn ?? null,
+      })
+      budgetUsageBySession.set(sessionId, gate.accumulated)
+      if (gate.check.stop) {
+        budgetStopped = true
+        budgetUsageBySession.delete(sessionId)
+        await createIssue(root, budgetDecisionCard(gate.check, { root, taskId: (await loadState(root))?.activeTask?.id ?? '' }))
+      } else if (gate.check.blocked) {
+        budgetUsageBySession.delete(sessionId)
+      }
+    } catch { /* 闸门异常不影响本轮 */ }
     // 反思：这一轮没把用户的事办完（抛疑问 / 异常结束）时，先把事实存下来
     // （只蒸这一轮），再让续推无视 awaiting-user 与轮次闸门。决策卡仍然停下等我。
     let reflect = { unfulfilled: false, why: 'fulfilled', forceContinue: false, distill: false }
@@ -6660,8 +7186,16 @@ async function handleTurnEnd(agent, sessionId, rootArg, payload) {
         `pdsh: snapshot ${nowIso()}${state.activeTask ? ` (${state.activeTask.id})` : ''}`,
       )
     }
-    // 重复熔断的那一轮：恢复指令已经排进队列，不再叠一条普通/反思续推。
-    if (!repeatTurn) {
+    // 失败→runbook：把这一轮记进时间线的错误按指纹累计，达到阈值自动沉淀排错条目（默认关）。
+    if (config.runbookEnabled === true) {
+      try {
+        const events = await readTimeline({ root, kind: 'error', days: 1, limit: 20 })
+        const recent = events.events.filter((e) => e.session === sessionId || !e.session)
+        if (recent.length) await captureFailure(root, recent[recent.length - 1], { minHits: config.runbookMinHits })
+      } catch { /* runbook 是观测，不能拖垮一轮 */ }
+    }
+    // 重复熔断 / 预算到线的那一轮：恢复或决策卡指令已占位置，不再叠一条普通/反思续推。
+    if (!repeatTurn && !budgetStopped) {
       await scheduleContinue({ agent, sessionId, root, config, payload, askedUser, reflect, lastAssistant, quality, decisionCard, questionPenalty: qPenalty })
     }
     // 省调用账本：取本轮的计数器差值落进当天，供面板回答"今天省了几次模型调用"。
@@ -7604,6 +8138,53 @@ export function wire(ctx, config = {}) {
     return () => {
       if (roamTimer.id) clearTimeout(roamTimer.id)
       roamTimer.id = null
+    }
+  })
+
+  // ── 定时摘要常驻循环（默认关）──
+  // 只扫显式开了 digestEnabled 的项目根；到 digestIntervalMs 才生成并落
+  // `.pdsh/digests/<日期>.md`（本地只读数据，不调模型、不发消息）。
+  const digestTimer = { id: null, busy: false }
+  const digestTick = async () => {
+    if (digestTimer.busy) return
+    digestTimer.busy = true
+    let minInterval = Infinity
+    try {
+      const projects = await readRegistry()
+      for (const entry of projects) {
+        const root = typeof entry === 'string' ? entry : entry?.root
+        if (!root) continue
+        const cfg = await loadConfig(root).catch(() => null)
+        if (!cfg || cfg.enabled === false || cfg.digestEnabled !== true) continue
+        const interval = Number(cfg.digestIntervalMs) > 0 ? Number(cfg.digestIntervalMs) : 24 * 3600 * 1000
+        minInterval = Math.min(minInterval, interval)
+        try {
+          await runScheduledDigest(root, { intervalMs: interval, config: cfg, days: cfg.digestWindowDays })
+        } catch {
+          /* 一次生成失败不拖垮循环 */
+        }
+      }
+    } catch {
+      /* registry 读不到就下轮再来 */
+    } finally {
+      digestTimer.busy = false
+      scheduleDigest(minInterval)
+    }
+  }
+  const scheduleDigest = (delayMs) => {
+    if (digestTimer.id) clearTimeout(digestTimer.id)
+    const wait = Math.max(5 * 60 * 1000, Math.min(Number.isFinite(delayMs) ? delayMs : 24 * 3600 * 1000, 24 * 3600 * 1000))
+    digestTimer.id = setTimeout(() => {
+      digestTimer.id = null
+      void digestTick()
+    }, wait)
+    digestTimer.id.unref?.()
+  }
+  ctx.effect(() => {
+    setTimeout(() => void digestTick(), 30 * 1000).unref?.()
+    return () => {
+      if (digestTimer.id) clearTimeout(digestTimer.id)
+      digestTimer.id = null
     }
   })
 

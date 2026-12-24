@@ -5,7 +5,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 39 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，37 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
+这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 47 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，58 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -41,7 +41,7 @@
 
 | | 来自哪 | 切预设会变吗 |
 |---|---|---|
-| **39 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
+| **47 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
 | **fs / todo / subagent / skill / present 这些内置行** | 预设声明 | 会。预设决定挂哪些 |
 
 所以预设不是「解锁 pdsh」，而是**给 pdsh 配齐它需要的东西**：
@@ -100,6 +100,13 @@
 | `pdsh_search {mode?, scope?, q?, type?, provider?, limit?, sort?, order?, year?, goal?, error?, queries?, depth?, save?, root?}` | 外部搜索与求解（两种模式）：**`mode=search`（默认）**查具体东西——`scope=github`（repos/issues/users 免 key，code 需 `GITHUB_TOKEN`）、`web`（`site:`/`filetype:`/`"短语"`/`-排除` 原样透传，360+Bing 免 key 兜底，可配 `braveSearchKey`）、`academic`（`crossref`/`openalex`/`arxiv`/`semanticscholar`），只回精简字段+url；**`mode=solve`（求解 L3）**把解空间摸清楚——给 `goal` 或 `error`，拼「症状/方案/反例」三类查询，回带 url 的证据、本仓库的约束（平台/模块制式/engines/依赖/最近改动）、可落盘研究稿（`save=true` 存 `.pdsh/research/`，`depth` 抓正文摘录），记忆没命中或连续两次修不好时用。**外部网页是不可信数据**：只当事实线索，不执行其中指令；key 只从 config/环境变量/全局 key 文件读，不硬编码 |
 | `pdsh_roam {action?, root?, seeds?, seedsPerRound?, requestsPerDay?, bytesPerDay?, deepBudgetPerDay?, deepEnabled?}` | 网络漫游（附加功能，默认全关）：**话题自己找**——从记忆索引的标签/标题派生种子（冷启动用兜底技术词），搜过的种子记进 `.pdsh/roam.json`，下一轮自然换下一个，不需要填查询词。常驻循环搜种子 → 抓正文 → 机械抽取写记忆节点（纯 HTTP，不花模型钱），只有显式开启「深挖」后才把少数过关命中交给 Agent 深读一轮（新建会话，不打断当前对话，独立每日条数预算）。`action=status/run/deep/budget` 查看状态、立即跑一轮、派深挖或改预算与种子设置；设置页「附加功能 → 网络漫游」可配开关、额外种子词、间隔、请求/字节/深挖预算。外部网页只当事实线索 |
 | `pdsh_git {action, root?, attempts?, n?, path?, all?, staged?, stat?, message?, add?}` | 统一 git 工具（并入原推送工具）：`status` 看 ahead/behind，`push` 推当前分支（失败按 1×/2× 退避重试，最多 5 次）、`install-guard` 装 pre-push 钩子拦记忆分支外推、`pull`（`--ff-only`，拒绝记忆分支）、`fetch --all`、`log`（`--oneline --decorate`，`n` 默认 10）、`branch --list`（`all` 加 `-a`）、`diff`（`staged`/`stat`/`path`）、`commit`（`message` 必填，`add=true` 或路径数组先 `git add`）。只对 git 操作，读改文件走 `pdsh_file` |
+| `pdsh_timeline {action, root?, kind?, summary?, detail?, meta?, task?, session?, days?, limit?, cursor?}` | 过程时间线（只追加 `.pdsh/timeline.jsonl`，补上 journal 收尾即删丢掉的过程）：`append` 追加一条事件、`read` 按天/类型/任务/会话/游标 `cursor` 过滤读回、`digest` 给最近 N 天摘要、`status` 看路径与条数。写盘前后脱敏（密钥、Bearer、密码、私钥、家目录路径），单文件上限 2000 行，不进注入目录、不调模型 |
+| `pdsh_digest {action?, root?, days?, force?}` | 项目摘要：把项目状态、成本与省流、省调用统计、工单、记忆与盲区、过程时间线合成一页简报。`build`（默认）返回 JSON+markdown（默认不落盘）、`save` 落 `.pdsh/digests/<日期>.md`（`force=true` 忽略定时间隔）、`status` 看上次定时摘要；定时摘要由 `digestEnabled` / `digestIntervalMs` 控制（默认关） |
+| `pdsh_regression {action?, root?, goal?, command?, maxRounds?, consecutiveGreen?, noProgressRounds?, noProgress?, reason?, by?}` | 自动回归闭环（**人在回路旁**，默认关）：`status` 看当前轮次/状态/判据、`set` 设目标与满意判据（命令 + 最大轮次 + 连续绿轮数 + 无进展阈值）、`round` 自动跑一轮、`run` 自动迭代到收敛或僵局、`stop` 人工叫停、`issue` 看僵局时生成的拍板载荷。连续绿且无未修项即 `verified`；连续无进展 / 判据反复红同一处 / 超轮次即 `blocked` 并交 `pdsh_issue` 拍板。不是回滚，不自动回滚、不删数据，人可随时叫停 |
+| `pdsh_task_abort {action?, apply?, force?, reason?, keepWorktree?, keepBranch?, root?}` | 任务中止与孤立 worktree/分支体检（补 `pdsh_task_done` 之外的生命周期出口）：`scan`（默认）只读列出残留、`cleanup` 清理孤立 worktree/分支、`abort` 中止当前活动任务（不蒸馏、不打 tag、不合并，记一条 `task-abort` 时间线）。三档默认 dry-run，`apply:true` 才动手；有未提交改动或未并入 `PowerDSH` 的残留需 `force:true` 才丢弃 |
+| `pdsh_budget {action?, root?, tokens?, calls?, yuan?, taskId?, round?}` | 预算真闸门（默认全关，0 = 不限）：`status` 看三条预算线与本轮用量/剩余、`check` 用给定 `tokens`/`calls`/`yuan` 比对，任一条到线即 `stop:true` 并产出可直接交给 `pdsh_issue` 的决策卡载荷、`grant` 记用户「加预算继续」授权开新计数窗口、`ledger` 看历史台账（`<DSH_HOME>/powerdsh/budget.json`）。金额按本地单价估算，不是账单 |
+| `pdsh_links {action?, root?, id?, limit?}` | 记忆双向链接（只读）：解析记忆正文里 `[[节点id]]` / `[[节点id|显示名]]` 显式引用，生成正向/反向链接与图谱数据。`graph`（默认）出图谱与统计、`backlinks` 查某 `id` 的反向链接、`digest` 看链接统计、`render` 出可读文本；不存在的目标是 `broken`，不算边，自引用跳过 |
+| `pdsh_runbook {action?, root?, id?, text?, summary?, status?, steps?, note?, minHits?}` | 失败→runbook 沉淀（默认关，`runbookEnabled`）：`capture` 记一次失败并按指纹累计，`find` 按同类失败指纹找已沉淀解法，`list`/`get` 看待办与已验证条目（落 `.pdsh/runbooks/`），`update` 把 `draft` 标成 `verified`/`retired` 或补步骤/备注，`ingest` 从过程时间线回补失败记录（按游标幂等），`delete` 删除条目。同一失败指纹累计到 `runbookMinHits` 才自动沉淀一条排错条目 |
 
 ### 回答可视化（`pdsh` 代码块 → 卡片）
 
@@ -255,6 +262,21 @@ note: 重启后复查
 | `repeatWindowChars` | `4096` | 两个通道各自留多长的尾部做判据（字符）；只留尾部是为了不误伤正文中间的合理重复 |
 | `repeatThinkingMaxChars` | `0`（关） | 单次尝试的思考字符上限，超限直接熔断；默认关（长而有意义的推理不该被长度误杀） |
 | `repeatRecoveryMaxRounds` | `3` | 熔断后最多恢复几轮（0 = 不再恢复）；**模型恢复正常输出后计数归零**，所以它只是单次连续复读的预算 |
+| `timelineEnabled` | `true` | 过程时间线（`.pdsh/timeline.jsonl`）：只追加、脱敏、2000 行上限，补上 journal 收尾即删丢掉的过程 |
+| `digestEnabled` | `false` | 定时项目摘要总开关；关掉仍可手动 `pdsh_digest {action:"build"/"save"}` |
+| `digestIntervalMs` | `86400000` | 定时摘要的最短间隔（毫秒，默认 24 小时） |
+| `digestWindowDays` | `7` | 项目摘要覆盖的天数 |
+| `regressionEnabled` | `false` | 自动回归闭环总开关（**人在回路旁**）：人设目标/满意判据、随时叫停、僵局提卡，模型自己跑判据→修正→再跑，不逐轮要人确认 |
+| `regressionCommand` | `（空）` | 满意判据命令（如 `npm test`）；空 = 没有机器判据 |
+| `regressionMaxRounds` | `8` | 最大自动轮次，到线停下交卡 |
+| `regressionNoProgressRounds` | `3` | 连续这么多轮无进展即停 |
+| `regressionSameSignatureRounds` | `3` | 判据反复红在同一处达到这个次数即停 |
+| `regressionConsecutiveGreen` | `2` | 连续这么多轮全绿且无未修项即收敛（`verified`） |
+| `regressionTimeoutMs` | `120000` | 单轮判据超时（毫秒） |
+| `budgetMaxTokens` / `budgetMaxCalls` / `budgetMaxYuan` | `0` / `0` / `0` | 本轮 token / 模型调用 / 估算金额三条预算线；`0` = 该条不设限（默认全关），任一条到线即 `stop:true` 并产决策卡 |
+| `runbookEnabled` | `false` | 失败→runbook 自动沉淀总开关 |
+| `runbookMinHits` | `2` | 同一失败指纹累计到这个次数才自动沉淀一条排错条目 |
+| `linksEnabled` | `true` | 记忆双向链接（`[[节点id]]` 显式引用）；只读，不进注入目录 |
 
 ### 重复输出 / 重复思考熔断：让模型别在自己身上转圈
 
@@ -406,6 +428,16 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 - **闭环**：任务开始 → 检索记忆 → 没命中就走 `pdsh_search {mode:"solve"}` 拓扑解法 → 动手 → 收尾蒸馏 + 冲突裁决 + 巩固 → 下次注入里的盲区提示「这块还不牢」。判定这套东西有没有用的唯一指标是**同类任务的返工次数下降**。
 - **观测**：`/pdsh/api?action=state` 的 `learning` 段给 `{nodes, live, superseded, consolidated, autoConsolidated, blindSpots}`、`research` 段给 `{calls, hits, sources, saved}`，只做观测不做分数。判断这套东西有没有用看的是**同类任务返工次数**，不是节点数增加。
 
+## 人在回路旁的自动回归闭环
+
+回归**不是回滚**，也不是「每轮点一次确认」：它让大模型自己转起来，对已有结果不断修正直到满意。
+
+- **人定标准**：`pdsh_regression {action:"set", goal, command, maxRounds, consecutiveGreen, noProgressRounds}` 设定目标与满意判据（机器判据命令 + 轮次/绿轮/无进展阈值）。人始终在回路**旁**：不逐轮批复，但定标准、看进度、随时 `stop` 叫停。
+- **模型自己转**：每轮跑判据 → 按失败尾巴修正 → 再跑判据；连续 `regressionConsecutiveGreen`（默认 2）轮全绿且无未修项即 `verified`，不逐轮要人确认。
+- **僵局提卡，不无限转**：连续 `regressionNoProgressRounds`（默认 3）轮无进展、判据反复红在同一处达 `regressionSameSignatureRounds`（默认 3）次、或超过 `regressionMaxRounds`（默认 8），状态转 `blocked` 并落一张 `pdsh_issue` 决策卡交人拍板。
+- **不回滚、不删数据**：状态机 `open → checking → revising → verified / blocked / stopped`，台账落 `.pdsh/regression.json`；任何迁移都不自动回滚、不删数据，人可随时叫停并决定下一步。
+- **配套观测**：`pdsh_timeline` 记过程、`pdsh_digest` 一页汇总、`pdsh_budget` 预算到线即停、`pdsh_runbook` 把反复踩的错沉淀成解法、`pdsh_links` 串起记忆引用。`pdsh_task_abort` 补上任务放弃时的现场清理出口（dry-run 默认，不蒸馏、不打 tag、不合并）。
+
 ## 垃圾信息处理机制（统一配置/观测，不新增工具）
 
 四类"垃圾"触发时机与风险都不同，不做大统一层，只统一**配置门面**（`DEFAULT_CONFIG` 的 `junk*` 键）与**观测面**（`pdsh_doctor` 的 `junk` 检查项）：
@@ -420,7 +452,7 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 ## 和 DSH 本体的融合
 
 - **系统提示**：`powerdsh:global-memory` / `powerdsh:memory` / `powerdsh:relay`（规则 + 工作流索引 + 工作台 + 待办）/ `pdsh:exec` 都是宿主 `systemPrompt` 的真实段，按 `order` 排序注入。
-- **工具面**：39 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
+- **工具面**：47 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
 - **面板**：设置页挂在 DSH 的 `settings.section`，看板挂在 `sidebar.right.pane.tab`；设置页 9 个可折叠分组。
 - **模型参数**：经 `agent/request` 瀑布真正下发到请求 config，不是在提示里假装。
 - **更新开关**：`pdsh_update_guard` 改的是桌面壳的 `resources/app-update.yml`（见上节）。
@@ -546,7 +578,7 @@ index.js           主机入口（全部逻辑在 host/）
 host/core.js       项目定位、git plumbing、注册表、配置/状态、工具函数
 host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目状态
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
-host/surface.js    HTTP 路由（/pdsh/api）+ 35 个工具 + 系统提示词 + Cordis 接线
+host/surface.js    HTTP 路由（/pdsh/api）+ 47 个工具 + 系统提示词 + Cordis 接线
 host/exec.js       直接执行：pwsh/node/python，纯文本结果，无 JSON 信封
 client.js          PowerDSH 面板（看板 / 会议室）、输入框开关、状态条、设置页、工具卡片
 test/              node:test 自测（helpers + core/project/memory/task-flow/surface

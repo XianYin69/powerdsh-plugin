@@ -142,6 +142,30 @@ describe('预设的插件列表', () => {
     }
   })
 
+  test('persona.prefix 带字面直给风格基本预设，且不含医疗标签', () => {
+    const block = presetBlock()
+    const at = block.findIndex((line) => /^ {14}prefix: \|-$/.test(line))
+    assert.ok(at >= 0, 'persona.prefix 必须用 YAML |- 字面标量保留换行')
+    const prefix = []
+    for (const line of block.slice(at + 1)) {
+      if (line.trim() === '') {
+        prefix.push('')
+        continue
+      }
+      if (!/^ {16}/.test(line)) break
+      prefix.push(line.slice(16))
+    }
+    const body = prefix.join('\n')
+    for (const phrase of ['字面、最短、直给', '不是对用户身体状况的判断', '不假设用户需要被照顾', '词不达意']) {
+      assert.ok(body.includes(phrase), `persona 基本预设缺少「${phrase}」`)
+    }
+    for (const tag of ['智力障碍', '语言障碍', '自闭症']) {
+      assert.ok(!body.includes(tag), `persona 不应写入医疗标签「${tag}」，会触发关怀路径`)
+    }
+    assert.ok(body.includes('不是附加功能'), '必须声明这不是附加功能开关')
+    assert.ok(prefix.length >= 6, 'persona.prefix 应保留多行结构，不能被折成一行')
+  })
+
   test('!!js 只出现在 config 值里，不出现在行元数据上', () => {
     // Loader 对 `!!js` 的处理分两处：行元数据（`disabled` 之类）在**行这一层**
     // 求值，config 里的在插件自己的上下文里求值。放错层级不会报错，只会静默

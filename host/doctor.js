@@ -26,6 +26,10 @@ import { memoryGuardInstalled, syncStatus } from './sync.js'
 import { foldingStatus, noisyMemories, scanContent } from './junk.js'
 import { listOrphans } from './backup.js'
 import { droppedRules, loadRules } from './rules.js'
+import { taskCleanupDoctor } from './task-cleanup.js'
+import { readRegressionLedger, regressionSummary } from './regression.js'
+import { budgetSummary, readBudgetLedger } from './budget.js'
+import { readDigestState } from './digest.js'
 
 /** One check: never throws — a broken probe becomes ok:false with the reason. */
 async function check(id, title, fn) {
@@ -254,6 +258,51 @@ export async function runDoctor(root, { boot = null, hydration = false, rebuild 
         folding ? `过程折叠 ${folding.foldedCount}/${folding.profiles.length} profile 已折叠（只读）` : '过程折叠观测关',
       ]
       return { ok: true, detail: parts.join(' · ') }
+    }),
+  )
+
+  // 任务生命周期出口：孤立 worktree / 残留任务分支要能被一条体检命令看见，
+  // 而不是靠人记得去翻 .pdsh-worktrees。
+  checks.push(
+    await check('task-cleanup', '孤立任务 worktree 与分支', async () => {
+      const report = await taskCleanupDoctor(root)
+      return { ok: report.ok, detail: report.detail }
+    }),
+  )
+
+  // 新能力状态：自动回归 / 预算闸门 / 定时摘要 / 记忆链接。全部只读。
+  checks.push(
+    await check('regression', '自动回归闭环', async () => {
+      const cfg = await loadConfig(root).catch(() => ({}))
+      const ledger = await readRegressionLedger(root).catch(() => null)
+      if (!ledger) return { ok: true, detail: cfg.regressionEnabled === true ? '已开，但还没有回归台账（先 pdsh_regression {action:"set"} 设判据）' : '关（默认）· 用 pdsh_regression {action:"set"} 开启' }
+      const s = regressionSummary(ledger)
+      return {
+        ok: s.status !== 'blocked',
+        detail: `${s.enabled ? '开' : '关'} · 状态 ${s.status} · 第 ${s.round} 轮 · 连续绿 ${s.consecutiveGreen} · 无进展 ${s.noProgress}${s.hasIssue ? ' · 有僵局待拍板' : ''}`,
+      }
+    }),
+  )
+
+  checks.push(
+    await check('budget', '预算真闸门', async () => {
+      const cfg = await loadConfig(root).catch(() => ({}))
+      const summary = budgetSummary(await readBudgetLedger().catch(() => null), cfg)
+      if (!summary.enabled) return { ok: true, detail: '关（默认，三条线都是 0）' }
+      const l = summary.limits
+      return {
+        ok: true,
+        detail: `token ${l.tokens || '不限'} · 调用 ${l.calls || '不限'} · 金额 ${l.yuan ? `¥${l.yuan}` : '不限'} · 到线 ${summary.stops} 次 · 已授权继续 ${summary.grants} 次`,
+      }
+    }),
+  )
+
+  checks.push(
+    await check('digest', '定时项目摘要', async () => {
+      const cfg = await loadConfig(root).catch(() => ({}))
+      if (cfg.digestEnabled !== true) return { ok: true, detail: '关（默认）· 用 pdsh_digest {action:"save"} 手动生成' }
+      const state = await readDigestState(root).catch(() => null)
+      return { ok: true, detail: state?.lastAt ? `开 · 上次 ${new Date(state.lastAt).toISOString()} · ${state.lastFile || ''}` : '开 · 还没生成过' }
     }),
   )
 

@@ -33,6 +33,19 @@ describe('isDeadFailure', () => {
     assert.equal(isDeadFailure({ code: 'HTTP_429', message: 'rate limited' }), false)
     assert.equal(isDeadFailure(null), false)
   })
+
+  test('account pool exhaustion is retryable even with 401/403 + AUTH', () => {
+    assert.equal(isDeadFailure({
+      code: 'MISSING_CREDENTIAL',
+      message: 'aggregate: 此刻没有可用账号（所有候选在尝试前都不可用）',
+    }), false)
+    assert.equal(isDeadFailure({
+      code: 'AUTH',
+      status: 403,
+      message: 'aggregate: trae（mimo-v2.6-flash）上游失败：所有账号均不可用（code=4011 access_rejected [U002]） code=AUTH status=403',
+    }), false)
+    assert.equal(isDeadFailure({ code: 'MISSING_CREDENTIAL' }), false)
+  })
 })
 
 describe('delayFor', () => {
@@ -130,5 +143,34 @@ describe('controller', () => {
     await controller.handle({ agent: { id: 's4' }, failure: { status: 500 } }, async () => ({ kind: 'error' })) // 1
     assert.equal((await controller.takeBudget('s4')).round, 2) // 2
     assert.equal((await controller.takeBudget('s4')).reason, 'exhausted') // 用尽
+  })
+
+  test('interrupted retries are finite, independent, and reset on success', async () => {
+    const { controller } = build({ cfg: { maxAttempts: 2, initialDelayMs: 0 }, next: async () => ({ kind: 'error' }) })
+    // 请求重试与截断补完不挤占崩溃恢复的次数
+    await controller.handle({ agent: { id: 's5' }, failure: { status: 500 } }, async () => ({ kind: 'error' }))
+    await controller.takeBudget('s5')
+    assert.equal((await controller.takeInterruptedBudget('s5')).round, 1)
+    assert.equal((await controller.takeInterruptedBudget('s5')).round, 2)
+    assert.equal((await controller.takeInterruptedBudget('s5')).reason, 'exhausted')
+    assert.equal(controller.snapshot().interruptedExhausted, 1)
+    assert.equal(controller.snapshot().interruptedTakeovers, 2)
+    // 重试成功后归零，下次崩溃重新从第 1 次算
+    controller.resetInterrupted('s5')
+    assert.equal(controller.snapshot().interruptedReset, 1)
+    assert.equal((await controller.takeInterruptedBudget('s5')).round, 1)
+  })
+
+  test('interrupted budget respects enabled and total-time caps', async () => {
+    let clock = 0
+    const timed = createRetryController({
+      readConfig: async () => normalizeRetry({ maxAttempts: 0, maxTotalMs: 100, incidentGapMs: 10_000 }),
+      now: () => { clock += 60; return clock },
+    })
+    assert.equal((await timed.takeInterruptedBudget('s6')).allow, true)
+    assert.equal((await timed.takeInterruptedBudget('s6')).allow, true)
+    assert.equal((await timed.takeInterruptedBudget('s6')).reason, 'over-budget')
+    const off = build({ cfg: { enabled: false } })
+    assert.equal((await off.controller.takeInterruptedBudget('s7')).reason, 'disabled')
   })
 })

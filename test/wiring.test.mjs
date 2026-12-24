@@ -244,14 +244,14 @@ describe('auto-adoption works without a git repo too', () => {
 })
 
 describe('wire()', () => {
-  test('registers the HTTP route, the policy sections and all thirty-six tools', async () => {
+  test('registers the HTTP route, the policy sections and all forty tools', async () => {
     const { recorded } = await wiredProject()
     assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
     assert.deepEqual(sections, ['pdsh:exec', 'powerdsh:coding', 'powerdsh:computer', 'powerdsh:cost', 'powerdsh:craft', 'powerdsh:custom', 'powerdsh:dynamic', 'powerdsh:global-memory', 'powerdsh:learning', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:system-guard', 'powerdsh:thinking', 'powerdsh:user-first'])
-    assert.equal(recorded.tools.length, 39)
-    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_distill', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_desktop', 'pdsh_vision', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_file', 'pdsh_recall', 'pdsh_hot_reload', 'pdsh_git', 'pdsh_skill', 'pdsh_sms', 'pdsh_search', 'pdsh_find', 'pdsh_issue', 'pdsh_multimind']) {
+    assert.equal(recorded.tools.length, 47)
+    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_distill', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_desktop', 'pdsh_vision', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_file', 'pdsh_recall', 'pdsh_hot_reload', 'pdsh_git', 'pdsh_skill', 'pdsh_sms', 'pdsh_search', 'pdsh_roam', 'pdsh_find', 'pdsh_issue', 'pdsh_multimind']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
     }
     assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')
@@ -264,13 +264,13 @@ describe('wire()', () => {
     // `.map()` 顺序注册，抛在第二个就会让后面全部消失——现象是「HTTP 路由活着、
     // 面板在、所有 pdsh 工具却一个都没有」。
     const { recorded } = await wiredProject({ name: 'wiring-tool-reject', rejectTools: ['pdsh_run'] })
-    assert.equal(recorded.tools.length, 38, '其余 38 个工具都注册成功')
+    assert.equal(recorded.tools.length, 46, '其余 46 个工具都注册成功')
     assert.ok(!recorded.tools.includes('pdsh_run'), '失败的那个没注册')
     assert.ok(recorded.tools.includes('pdsh_workflow'), '排在失败项之后的工具也在（没有顺序中断）')
     const snapshot = toolsReport()
     assert.deepEqual(snapshot.failed.map((item) => item.name), ['pdsh_run'])
     assert.match(snapshot.failed[0].reason, /reserved/)
-    assert.equal(snapshot.registered.length, 38)
+    assert.equal(snapshot.registered.length, 46)
   })
 
   test('求解只走插件原生 HTTP，即使宿主注入了 ctx.web 也绝不调用它', async () => {
@@ -1191,5 +1191,93 @@ describe('反思（reflection）：一轮没办完就不许停', () => {
     assert.equal(after.unfulfilled - before.unfulfilled, 0, '没有任务就不自检，红脚本不影响判定')
     assert.equal(after.quality.skipped - before.quality.skipped, 1, '跳过要记账，别和"没配"混在一起')
     assert.equal(after.quality.ranAt, before.quality.ranAt, '没有真的跑')
+  })
+})
+
+describe('进程退出中断（interrupted）：有限次自动重试，成功后归零', () => {
+  const readRetry = async (recorded, session) => {
+    const state = await askPlugin(recorded.routes[0], { action: 'state', session: session.id })
+    return state.status === 200 ? state.json.retry : false
+  }
+  const readQueue = async (session) => (await readContinueQueue())[session.id]
+
+  test('turn/end=interrupted 排免确认重试，最多 maxAttempts 次；completed 后归零', async () => {
+    await isolateHome()
+    const { root } = await makeRepo({ name: 'wiring-interrupted-retry' })
+    await authorizeProject(root)
+    await writeJson(configPath(root), {
+      ...(await import('../host/core.js')).DEFAULT_CONFIG,
+      autoTaskOnContinue: false,
+      autoContinue: false,
+      reflectEnabled: false,
+    })
+    const { writeRetryConfig } = await import('../host/retry.js')
+    await writeRetryConfig({ maxAttempts: 2, enabled: true })
+
+    const log = []
+    const session = {
+      id: 'ses-interrupted',
+      header: { id: 'ses-interrupted' },
+      firstLiveSeq: 0,
+      seq: 0,
+      snapshotEvents: (from, to) => log.filter((event) => event.seq >= from && event.seq < to),
+    }
+    const push = (...events) => {
+      for (const event of events) log.push({ ...event, seq: log.length })
+      session.seq = log.length
+    }
+    const { ctx, recorded } = fakeHost({ root, session })
+    wire(ctx, {})
+    const endTurn = async (turn, kind) => {
+      push({ type: 'turn/start', data: { turn } })
+      push({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '把自测补上' }] } })
+      push({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '补了 11 例' }] } } })
+      const seq = session.seq
+      push({ type: 'turn/end', data: { turn, reason: { kind } } })
+      recorded.listeners['session/event'](session, { type: 'turn/end', seq, data: { turn, reason: { kind } } })
+    }
+
+    await endTurn(1, 'interrupted')
+    const first = await settle(async () => {
+      const entry = await readQueue(session)
+      return entry?.kind === 'interrupted-retry' ? entry : false
+    })
+    assert.ok(first, '第一次中断排了一条 interrupted-retry')
+    assert.equal(first.needConsent, false, '免确认')
+    assert.match(first.text, /第 1\/2 次重试/)
+    assert.match(first.text, /未完成的工具调用结果未知/)
+    assert.equal((await readRetry(recorded, session)).interruptedAttempts, 1)
+
+    await endTurn(2, 'interrupted')
+    const second = await settle(async () => {
+      const entry = await readQueue(session)
+      return entry?.kind === 'interrupted-retry' && /第 2\/2 次重试/.test(entry.text) ? entry : false
+    })
+    assert.ok(second, '第二次中断排第二条重试')
+    assert.equal((await readRetry(recorded, session)).interruptedAttempts, 2)
+
+    await endTurn(3, 'interrupted')
+    const exhausted = await settle(async () => {
+      const retry = await readRetry(recorded, session)
+      return retry && retry.interruptedExhausted > 0 ? retry : false
+    })
+    assert.ok(exhausted, '超过 maxAttempts 后不再重试')
+    assert.equal((await readQueue(session))?.kind, 'interrupted-retry', '队列里没有新的重试指令')
+
+    // 一轮正常收尾（重试成功）→ 计数归零
+    await endTurn(4, 'completed')
+    const reset = await settle(async () => {
+      const retry = await readRetry(recorded, session)
+      return retry && retry.interruptedReset > 0 ? retry : false
+    })
+    assert.ok(reset, '正常收尾后计数归零')
+    assert.equal((await readRetry(recorded, session)).interruptedAgents, 0)
+
+    await endTurn(5, 'interrupted')
+    const fresh = await settle(async () => {
+      const entry = await readQueue(session)
+      return entry?.kind === 'interrupted-retry' && /第 1\/2 次重试/.test(entry.text) ? entry : false
+    })
+    assert.ok(fresh, '下一次崩溃重新从第 1 次算')
   })
 })

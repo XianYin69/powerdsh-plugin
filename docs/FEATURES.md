@@ -58,7 +58,8 @@
   - **语义路径（`useModel: true`，默认关）**：一次调用把 N 条压成 1 条规则，输出只允许**压缩与归并**，出现原文没有的断言即拒收。
     ✅ 已实现：`buildConsolidatePrompt` 拼提示词、`verifyRewrite` 逐行回查（词元覆盖率 < 0.8
     或整行越界即拒），拒收/抛错/空产出都退回机械路径，合并照做——「模型坏了」最坏只是少一次压缩。
-- 落盘：新节点 `consolidatedFrom: [id...]`；旧节点不删，标 `superseded: <newId>`（可检索、不注入），保留可追溯。
+- 落盘：新节点 `consolidatedFrom: [id...]`；旧节点不删，标 `superseded: <newId>`（默认检索不回、`superseded:true` 可追溯、不注入），保留可追溯。
+- **自动合并（auto-consolidate，默认开）**：存记忆时自动跑 `host/auto-consolidate.js`——按 TF-IDF 主题关联度 + 共享稀有锚点词找关联小点（不要求同 tag / 相似标题），把 ≥`autoConsolidateMinGroup` 条压成一条大点；台账、矛盾、冲突、stale 一律跳过；机械路径零模型调用，`autoConsolidateUseModel` 才加一次逐行回查的语义重写。设置页「记忆与注入 → 记忆自动合并」可调，不属于「附加功能」。
 
 ### 硬约束
 
@@ -69,7 +70,7 @@
 - 合并后节点数下降，且同一 query 仍能命中（用合并前的 query 跑一遍对比）；
 - 注入目录字符数下降（记录前后差值）；
 - 输出不含原文没有的断言（机械路径逐句可溯源）；
-- 旧节点 `superseded` 后不进注入目录、但 `pdsh_memory_search` 仍能召回。
+- 旧节点 `superseded` 后不进注入目录、默认检索不回，但 `pdsh_memory_search {superseded:true}` 仍能召回。
 
 ### 成本
 

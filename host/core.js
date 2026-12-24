@@ -143,6 +143,14 @@ export const DEFAULT_CONFIG = {
   injectSummaryChars: 32,
   // 巩固：同一个 tag 下至少几条才值得再蒸馏成一条（少于这个数说明还没堆积）。
   consolidateMinGroup: 3,
+  // 记忆节点自动合并：存记忆时把关联小点再蒸馏成大点（提高检索效率、省 token）。
+  // 属于记忆机制本身，不归入「附加功能」。纯机械压缩零模型调用；
+  // autoConsolidateUseModel=true 才额外跑一次模型做语义重写（逐行回查，失败退回机械）。
+  autoConsolidate: true,
+  autoConsolidateMinGroup: 3,
+  autoConsolidateThreshold: 0.15,
+  autoConsolidateMaxGroups: 4,
+  autoConsolidateUseModel: false,
   // 顺应：收尾时检查新节点与旧结论是否"同一件事、相反说法"，命中就两边都撤出注入目录等裁决。
   conflictCheck: true,
   // 写入时查重：新蒸馏的节点与现存节点标题相似度 ≥ 这个值就改写旧节点，不新建（0 = 关）。
@@ -156,6 +164,57 @@ export const DEFAULT_CONFIG = {
   blindSpotDays: 90,
   // 求解（L3）：任务执行时联网拓扑解空间。关掉后 pdsh_search {mode:"solve"} 直接拒绝，不联网。
   research: true,
+  // ── 网络漫游（附加功能，默认全关）──
+  // 常驻循环：纯 HTTP 搜索抓取 + 机械抽取写记忆节点，不花模型钱；只有过关的
+  // 少数命中才排队深挖，交给 Agent 深读一轮。整套机制自带每日请求/字节/深挖
+  // 三本预算，到线即停。
+  // **话题自己找**：从记忆索引的标签/标题派生种子（冷启动用兜底技术词），
+  // 搜过的种子记进 roam.json，下一轮自然换下一个——不需要用户填查询词，
+  // 也没有域名黑白名单（用户拍板：自行漫游）。
+  roamEnabled: false,
+  roamIntervalMs: 30 * 60 * 1000, // 两轮之间的最短间隔
+  roamSeedsPerRound: 3, // 每轮最多搜几个种子
+  roamSeeds: '', // 额外种子词（可选，换行或逗号分隔）；留空 = 全靠记忆派生 + 兜底词
+  roamTimeoutMs: 20000,
+  roamMaxHitsPerSeed: 3, // 每个种子取前几条命中
+  roamFetchDepth: 3, // 每轮最多抓几条正文（抓正文是漫游里最贵的动作）
+  roamMaxBytesPerPage: 64 * 1024, // 单次抓正文的字节上限；超出的部分断流丢弃
+  roamRequestsPerDay: 40, // 每日请求预算
+  roamBytesPerDay: 2 * 1024 * 1024, // 每日抓取字节预算
+  roamDeepEnabled: false, // 深挖总开关（交给 Agent 深读，会花模型钱；默认关）
+  roamDeepBudgetPerDay: 3, // 深挖每日条数（独立于搜索/抓取预算的花费上限）
+  // ── 过程时间线 ──
+  // 只追加的事件流水（.pdsh/timeline.jsonl）：改了哪些文件、跑了什么命令、踩了
+  // 什么错、何时拍板、何时收尾。全部本地、只读，写盘前脱敏。
+  timelineEnabled: true,
+  // ── 项目摘要（pdsh_digest）──
+  // 把成本/统计/工单/记忆/时间线合成一页简报；定时摘要按间隔在 host 常驻循环里跑。
+  digestEnabled: false,
+  digestIntervalMs: 24 * 3600 * 1000, // 定时摘要的最短间隔
+  digestWindowDays: 7, // 摘要覆盖的天数
+  // ── 自动回归闭环（人在回路旁）──
+  // 模型自己转：跑满意判据 → 按修正项改 → 再跑判据，不逐轮要人确认；
+  // 人设定目标与满意标准、可随时叫停、僵局时提卡，不自动回滚、不删数据。
+  regressionEnabled: false,
+  regressionCommand: '', // 满意判据命令，例如 `npm test`
+  regressionMaxRounds: 8, // 最大自动轮次，到线停下交卡
+  regressionNoProgressRounds: 3, // 连续这么多轮无进展即停
+  regressionSameSignatureRounds: 3, // 判据反复红在同一处达到这个次数即停
+  regressionConsecutiveGreen: 2, // 连续这么多轮全绿且无未修项即收敛
+  regressionTimeoutMs: 120000, // 单轮判据超时
+  // ── 预算真闸门 ──
+  // 把离线记账升级成控制：本轮 token / 模型调用 / 估算金额任一条到线即停，
+  // 产出可直接交给 pdsh_issue 的决策卡载荷。0 = 该条不设限（默认全关）。
+  budgetMaxTokens: 0,
+  budgetMaxCalls: 0,
+  budgetMaxYuan: 0,
+  // ── 失败 → runbook 沉淀 ──
+  // 同一失败指纹累计到阈值就自动沉淀一条排错条目，下次同类错误直接给已验证解法。
+  runbookEnabled: false,
+  runbookMinHits: 2,
+  // ── 记忆双向链接 ──
+  // 记忆正文里的 [[节点id]] 成为显式引用，可查反向链接与图谱；默认开，只读。
+  linksEnabled: true,
   // 续推去重：同一 taskId 刚投递过就不重复排队（重复投递 = 重复跑一轮 = 重复付钱）。
   continueDedupeMs: 60000,
   // 到线压缩后落一条 checkpoint 记忆节点：压缩丢掉的那段上下文靠它「想起来」，

@@ -7,7 +7,7 @@
 
 `powerdsh` is a DSH plugin (bundle) with two faces:
 
-- a **host face** registering 33 tools (all `pdsh_*`) plus one `/pdsh/api` route (35 actions);
+- a **host face** registering 47 tools (all `pdsh_*`) plus one `/pdsh/api` route (58 actions);
 - a **client face** providing the right-sidebar **PowerDSH panel** (board + meeting room views), a composer toggle, a status bar, and settings sections.
 
 ## What it solves
@@ -49,7 +49,7 @@ Two things are deliberately separate:
 
 | Capability | Comes from | Changes with preset? |
 |---|---|---|
-| The 33 `pdsh_*` tools, `/pdsh/api`, injected sections | the host row `powerdsh` (profile-level bundle) | **No** — present in every preset |
+| The 47 `pdsh_*` tools, `/pdsh/api`, injected sections | the host row `powerdsh` (profile-level bundle) | **No** — present in every preset |
 | Built-in rows such as fs / todo / subagent / skill / present | the agent preset | Yes — the preset decides which are mounted |
 
 So the preset does not "unlock pdsh"; it supplies the **complement** that makes pdsh useful:
@@ -89,7 +89,7 @@ All tools are registered on the host; consult the source in `host/surface.js` fo
 | `pdsh_memory_accommodate` | Detect contradictory node pairs and resolve them with `supersede` or `coexist`; conflicts are withheld from injection but remain searchable. |
 | `pdsh_memory_verify` | Check file paths and `npm run X` scripts referenced in node bodies; `mark` flags drifted nodes `stale` without altering their text. |
 | `pdsh_backup` | Export/restore `.pdsh` data as gzip JSON, list backups, inspect plugins, prune legacy remnants; restore is dry-run unless `apply:true`. |
-| `pdsh_retry` | Configure automatic retries for model requests (`status`/`set`/`reset`) in `~/.dsh/powerdsh/retry.json`; dead ends (auth/billing/401/403) are never retried. |
+| `pdsh_retry` | Configure automatic retries (`status`/`set`/`reset`) in `~/.dsh/powerdsh/retry.json`; covers request errors, `max-tokens` continuation, and finite retries when a turn ends `interrupted` after DSH exits (counter resets on success); dead ends (auth/billing/401/403) are never retried. |
 | `pdsh_doctor` | Health check: process commit vs repo HEAD, sync state, continuation-queue round trip, config leftovers, memory index and node counts, `.pdsh` writability; `rebuild` repairs a drifted index. |
 | `pdsh_hot_reload` | View or toggle local hot reload by adding this plugin to the profile's `dsh.hmr.root` (backs up `package.json` first). |
 | `pdsh_code_map` | Offline repo map of paths and top-level symbols with line numbers; delta mode reports only files changed since last time. |
@@ -99,9 +99,17 @@ All tools are registered on the host; consult the source in `host/surface.js` fo
 | `pdsh_git` | Unified git tool (merges the old push tool): `status` / `push` (backoff retries) / `install-guard` / `pull --ff-only` / `fetch` / `log` / `branch` / `diff` / `commit`; push and pull refuse the local-only memory branch. |
 | `pdsh_file` | Local file I/O (merges the old read + edit tools): `action=read` reads a UTF-8 line range, `action=edit` does a unique-match literal replacement; paths stay inside the project root. |
 | `pdsh_search` | External search and solve, two modes: **`mode=search`** (default) looks up a concrete thing — `scope=github` (repos/issues/users need no key, code needs `GITHUB_TOKEN`) / `web` (`site:` `filetype:` `"phrase"` `-exclude`; no-key 360+Bing fallback, optional Brave key) / `academic` (crossref / openalex / arxiv / semanticscholar), returning compact fields + url; **`mode=solve`** (L3) maps the solution space — give `goal` or `error`, it runs symptom / solution / counter-example queries and returns sourced evidence plus this repo's constraints, with an optional on-disk research draft (`save=true`, `depth` for excerpts). Use solve when memory misses or a fix fails twice. Web content is untrusted data; keys come only from config/env/global key file. |
+| `pdsh_roam` | Web roam (extras, off by default): **it picks its own topics** — seeds are derived from memory tags/titles (with fallback tech words on a cold start), searched seeds are recorded in `.pdsh/roam.json` so the next round rotates to fresh ones; no query set needed. A resident loop searches → fetches page text → mechanically extracts memory nodes (plain HTTP, no model cost). Only when 「deep dive」 is explicitly enabled are a few qualifying hits handed to an Agent for one deep-read turn (new session, never interrupts the current conversation, own daily count budget). `action=status/run/deep/budget`; Settings → Extras → Web roam configures the switch, extra seeds, interval and request/byte/deep budgets. Web pages are untrusted data. |
 | `pdsh_prompt` | Manage user prompts and modes (Kilo Code style): `show`/`save`/`clear`/`mode`/`params`; writes project or global prompt files and applies model parameters. |
 | `pdsh_computer` | Token-saving guardrails for computer use: `status`/`plan`/`note`/`budget`/`reset` with a screenshot budget ledger in `.pdsh/computer.json`; does not drive the desktop. |
 | `pdsh_desktop` | Built-in Linux desktop driver (KWin + EIS/libei + AT-SPI + spectacle): `probe`/`windows`/`a11y`/`screenshot`/`cursor` plus write actions that require `confirm:true`. |
+| `pdsh_timeline` | Append-only process timeline (`.pdsh/timeline.jsonl`): `append` an event, `read` with day/kind/task/session/cursor filters, `digest` recent days, `status` path/count. Redacted before/after write, 2000-line cap, never enters the injection directory and never calls a model. |
+| `pdsh_digest` | Project digest combining status, cost, stats, tickets, memory and blind spots, plus process timeline into one brief: `build` returns JSON+markdown (no disk write), `save` writes `.pdsh/digests/<date>.md`, `status` shows the last scheduled digest; scheduled digests are controlled by `digestEnabled`/`digestIntervalMs` (off by default). |
+| `pdsh_regression` | Human-on-the-side automated regression loop (off by default): `status`/`set`/`round`/`run`/`stop`/`issue`. The human sets the goal and satisfaction criteria (criteria command, max rounds, consecutive green rounds, no-progress threshold) and can stop at any time; the model runs the criteria → revises → reruns without per-turn confirmation. Consecutive green with no open fixes → `verified`; no progress, repeated same signature, or round cap → `blocked` with a `pdsh_issue` card. Not a rollback: no automatic rollback and no data deletion. |
+| `pdsh_task_abort` | Task abort and orphan worktree/branch health check: `scan` lists leftovers read-only, `cleanup` removes orphan worktrees/branches, `abort` stops the active task (no distil, no tag, no merge; logs a `task-abort` timeline event). All dry-run by default; `apply:true` acts, `force:true` is required to discard dirty or unmerged work. |
+| `pdsh_budget` | Real budget gate (all limits off by default, `0` = unlimited): `status`/`check`/`grant`/`ledger`. Compares turn tokens / model calls / estimated yuan against three limits; any limit reached returns `stop:true` plus a decision-card payload ready for `pdsh_issue`. Ledger at `<DSH_HOME>/powerdsh/budget.json`; amounts are local estimates, not a bill. |
+| `pdsh_links` | Read-only bidirectional memory links: parses explicit `[[node-id]]` / `[[node-id|label]]` references in node bodies into forward/backward links and graph data. `graph`/`backlinks`/`digest`/`render`; missing targets are `broken` (no edge), self-references skipped. |
+| `pdsh_runbook` | Failure → runbook distillation (off by default, `runbookEnabled`): `capture`/`find`/`list`/`get`/`update`/`ingest`/`delete`. Repeated failure fingerprints accumulate until `runbookMinHits`, then a troubleshooting entry is distilled under `.pdsh/runbooks/`; `ingest` backfills from the process timeline idempotently by cursor. |
 
 ## Answer visualizations (`pdsh` fence → card)
 
@@ -149,11 +157,12 @@ Memory is not a log. **Node count is a cost, not an achievement** — these mech
 
 - **Write-time dedupe** (`writeDedupeThreshold`, default 0.7): before a node is written, similar titles trigger a rewrite of the existing node (same id, newest summary, new evidence prepended). Same fact learned twice does not add a node.
 - **Accommodation** (`pdsh_memory_accommodate`): contradictory pairs are flagged `conflict` and withheld from injection until `supersede` or `coexist` decides. The test is intentionally conservative.
-- **Consolidation** (`pdsh_memory_consolidate`): near-duplicate nodes under a tag are rewritten into one structured as conclusion / evidence / counter-example / source. Originals are marked `superseded` — searchable, no longer injected.
+- **Consolidation** (`pdsh_memory_consolidate`): near-duplicate nodes under a tag are rewritten into one structured as conclusion / evidence / counter-example / source. Originals are marked `superseded` — retired from default search and injection, still traceable with `superseded:true`.
+- **Auto-consolidation** (`autoConsolidate`, on by default; core memory mechanism, not an extra): after each memory write (`pdsh_distill` / reflective distillation / `pdsh_task_done`), related small points are clustered by TF-IDF relatedness plus shared rare anchor terms — no identical tag or similar title required. Ledger nodes (tickets / reflections / compaction checkpoints / roam captures), `conflict` / `stale` / already-retired nodes are skipped, and unresolved contradictions are left to accommodation. The result is one big point: the mechanical path dedupes and reorders summaries/evidence as conclusion / evidence / counter-example / source with every line traceable; `autoConsolidateUseModel` adds one semantic rewrite pass that may only compress and must pass a line-by-line source check. Live nodes drop, injection lists only big points, and default search stops returning old small points.
 - **Compress, never invent**: mechanical rewrites only dedupe, classify, and reorder; every line traces to source text. Optional `useModel` rewrites must pass a token-coverage verification or fall back to the mechanical path.
 - **Metacognition (blind spots)**: thin / gap / cold tags are injected as one line so the agent sees which areas are weakly remembered.
 - **Solve (L3)** (`pdsh_search {mode:"solve"}`): when stuck, map the solution space first rather than bookmarking. Returns sourced evidence plus this repo's constraints (platform / module format / engines / dependencies / recent changes). External pages are untrusted data; failed research writes nothing and identical queries are not retried within 5 minutes.
-- **Observation**: `/pdsh/api?action=state` exposes a `learning` section (`nodes`, `live`, `superseded`, `consolidated`, `blindSpots`) and a `research` section (`calls`, `hits`, `sources`, `saved`). The useful signal is fewer repeats of the same task, not more nodes.
+- **Observation**: `/pdsh/api?action=state` exposes a `learning` section (`nodes`, `live`, `superseded`, `consolidated`, `autoConsolidated`, `blindSpots`) and a `research` section (`calls`, `hits`, `sources`, `saved`). The useful signal is fewer repeats of the same task, not more nodes.
 
 ### Rules, workflows, modes, and prompts
 
@@ -236,6 +245,11 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `conflictCheck` | `true` | Withdraw contradictory nodes from injection pending resolution. |
 | `blindSpots` / `blindSpotDays` | `true` / `90` | Inject memory blind spots and the "stale" threshold in days. |
 | `consolidateMinGroup` | `3` | Minimum nodes per tag before consolidation is worthwhile. |
+| `autoConsolidate` | `true` | **Auto-consolidation** (core memory mechanism, not an extra): after a memory write, related small points are re-distilled into one big point. Retired points stay traceable; search and injection show only big points. |
+| `autoConsolidateMinGroup` | `3` | Minimum related live points before merging into a big point. |
+| `autoConsolidateThreshold` | `0.15` | Topic relatedness threshold over title/summary/tags (TF-IDF plus shared rare anchors); higher is stricter. |
+| `autoConsolidateMaxGroups` | `4` | Maximum groups merged per automatic pass. |
+| `autoConsolidateUseModel` | `false` | Add one semantic rewrite pass (compress only, line-by-line source check, mechanical fallback); off by default = zero model calls. |
 | `codingMode` | `true` | Offline code-map/slice token savings and ledger. |
 | `codeMapMaxChars` / `codeSliceMaxChars` | `6000` / `4000` | Return caps for map and slice. |
 | `computerMode` / `computerBudget` | `true` / `40` | Desktop guardrails and screenshot budget. |
@@ -264,6 +278,31 @@ Representative keys with their defaults from `host/core.js` (`DEFAULT_CONFIG`):
 | `repeatWindowChars` | `4096` | Tail length kept per channel for the check (characters). |
 | `repeatThinkingMaxChars` | `0` (off) | Cap on reasoning characters per attempt; over it the attempt is aborted. Off by default. |
 | `repeatRecoveryMaxRounds` | `3` | Max recovery turns after a repetition break (0 = none). **The counter resets once the model produces normal output again**, so it is only the budget for one continuous burst. |
+| `timelineEnabled` | `true` | Append-only process timeline (`.pdsh/timeline.jsonl`): redacted, 2000-line cap, replaces the process lost when the journal is deleted on task close. |
+| `digestEnabled` | `false` | Scheduled project digest switch; manual `pdsh_digest {action:"build"/"save"}` always works. |
+| `digestIntervalMs` | `86400000` | Minimum interval between scheduled digests (ms, default 24 h). |
+| `digestWindowDays` | `7` | Days of history covered by a project digest. |
+| `regressionEnabled` | `false` | Human-on-the-side automated regression loop: human sets the goal/criteria, may stop at any time, and gets a card on a deadlock; the model runs criteria → revises → reruns without per-turn approval. |
+| `regressionCommand` | `（空）` | Satisfaction criteria command (e.g. `npm test`); empty = no machine criteria. |
+| `regressionMaxRounds` | `8` | Maximum automatic rounds before stopping with a card. |
+| `regressionNoProgressRounds` | `3` | Consecutive rounds with no progress before stopping. |
+| `regressionSameSignatureRounds` | `3` | Criteria failing on the same signature this many times stops the loop. |
+| `regressionConsecutiveGreen` | `2` | Consecutive all-green rounds with no open fixes required to reach `verified`. |
+| `regressionTimeoutMs` | `120000` | Per-round criteria timeout (ms). |
+| `budgetMaxTokens` / `budgetMaxCalls` / `budgetMaxYuan` | `0` / `0` / `0` | Three budget lines for turn tokens / model calls / estimated yuan; `0` = that line is unlimited (all off by default), any line reached returns `stop:true` with a decision card. |
+| `runbookEnabled` | `false` | Automatic failure → runbook distillation switch. |
+| `runbookMinHits` | `2` | Failure fingerprint hit count before a troubleshooting entry is distilled. |
+| `linksEnabled` | `true` | Bidirectional memory links (`[[node-id]]` explicit references); read-only, never injected. |
+
+## Human-on-the-side automated regression loop
+
+Regression is **not a rollback**, and not "click approve every round": it lets the model keep turning and correcting its own results until the human's satisfaction criteria are met.
+
+- **The human sets the standard**: `pdsh_regression {action:"set", goal, command, maxRounds, consecutiveGreen, noProgressRounds}` defines the goal and machine criteria. The human stays **beside the loop** — no per-turn approval, but defines the standard, watches progress, and can `stop` at any time.
+- **The model turns on its own**: each round runs the criteria → revises from the failure tail → reruns, with no per-turn confirmation. `regressionConsecutiveGreen` (default 2) consecutive green rounds with no open fixes → `verified`.
+- **Deadlock → card, never an infinite loop**: `regressionNoProgressRounds` (default 3) consecutive rounds without progress, criteria repeatedly failing on the same signature `regressionSameSignatureRounds` (default 3) times, or exceeding `regressionMaxRounds` (default 8) transitions to `blocked` and drops a `pdsh_issue` card for a human decision.
+- **No rollback, no data loss**: state machine `open → checking → revising → verified / blocked / stopped`, ledger at `.pdsh/regression.json`; no transition performs an automatic rollback or deletes data, and the human can halt at any moment.
+- **Companion observability**: `pdsh_timeline` records the process, `pdsh_digest` summarizes it in one page, `pdsh_budget` stops at the budget line, `pdsh_runbook` turns repeated failures into verified fixes, `pdsh_links` connects memory references, and `pdsh_task_abort` cleans up an abandoned task (dry-run by default, no distil, no tag, no merge).
 
 ## Repetition circuit-breaker
 

@@ -138,7 +138,7 @@ export async function runDoctor(root, { boot = null, hydration = false, rebuild 
     await check('config', '配置里的残留键', async () => {
       const saved = await loadConfig(root)
       // createdAt/updatedAt 是脚手架与开关写入的元数据，不算"旧版残留"。
-      const known = new Set([...Object.keys(DEFAULT_CONFIG), 'createdAt', 'updatedAt'])
+      const known = new Set([...Object.keys(DEFAULT_CONFIG), 'createdAt', 'updatedAt', 'configLayer'])
       const unknown = Object.keys(saved).filter((key) => !known.has(key))
       const aux = {
         provider: String(saved.auxProvider ?? ''),

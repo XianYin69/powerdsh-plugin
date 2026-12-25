@@ -5,7 +5,7 @@
 > 以**项目**为单位的长程工作台：一次任务 = 一个隔离 worktree + 一次自动快照 + 一份蒸馏后的 markdown 记忆。
 > 对话结束时把结论沉淀进 `.pdsh/`，下一个会话靠检索而不是靠"记得"，上下文压力可见、可控。
 
-这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 47 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，58 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
+这是 DeepSeek Harness (DSH) 的插件（bundle）。主机面提供 48 个工具（全部 `pdsh_*`）+ 1 条 HTTP 路由（`/pdsh/api`，58 个动作）；客户端面提供右侧栏 **PowerDSH 面板**（看板 + 会议室两个视图）、输入框开关、状态条和设置页。
 
 ## 它解决什么
 
@@ -41,7 +41,7 @@
 
 | | 来自哪 | 切预设会变吗 |
 |---|---|---|
-| **47 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
+| **48 个 `pdsh_*` 工具 + `/pdsh/api` + 注入段** | 宿主行 `powerdsh`（profile 级 bundle） | **不会**。任何预设下都在 |
 | **fs / todo / subagent / skill / present 这些内置行** | 预设声明 | 会。预设决定挂哪些 |
 
 所以预设不是「解锁 pdsh」，而是**给 pdsh 配齐它需要的东西**：
@@ -107,6 +107,7 @@
 | `pdsh_budget {action?, root?, tokens?, calls?, yuan?, taskId?, round?}` | 预算真闸门（默认全关，0 = 不限）：`status` 看三条预算线与本轮用量/剩余、`check` 用给定 `tokens`/`calls`/`yuan` 比对，任一条到线即 `stop:true` 并产出可直接交给 `pdsh_issue` 的决策卡载荷、`grant` 记用户「加预算继续」授权开新计数窗口、`ledger` 看历史台账（`<DSH_HOME>/powerdsh/budget.json`）。金额按本地单价估算，不是账单 |
 | `pdsh_links {action?, root?, id?, limit?}` | 记忆双向链接（只读）：解析记忆正文里 `[[节点id]]` / `[[节点id|显示名]]` 显式引用，生成正向/反向链接与图谱数据。`graph`（默认）出图谱与统计、`backlinks` 查某 `id` 的反向链接、`digest` 看链接统计、`render` 出可读文本；不存在的目标是 `broken`，不算边，自引用跳过 |
 | `pdsh_runbook {action?, root?, id?, text?, summary?, status?, steps?, note?, minHits?}` | 失败→runbook 沉淀（默认关，`runbookEnabled`）：`capture` 记一次失败并按指纹累计，`find` 按同类失败指纹找已沉淀解法，`list`/`get` 看待办与已验证条目（落 `.pdsh/runbooks/`），`update` 把 `draft` 标成 `verified`/`retired` 或补步骤/备注，`ingest` 从过程时间线回补失败记录（按游标幂等），`delete` 删除条目。同一失败指纹累计到 `runbookMinHits` 才自动沉淀一条排错条目 |
+| `pdsh_ui_studio {action?, root?, spec?, html?, render?, dom?, target?, host?, port?}` | **能力增强：大模型 UI 制作与验证**（默认关，默认不截图）：把结构化 JSON 规格交给确定性代码渲染成**目标框架源码**（`render` = `html` 默认 / `qml` Qt Quick / `flutter` Dart / `tkinter` Python，同一份规格出多端），再用结构化规则与可选 DOM/a11y 探针验证。只有 `html` 目标在 `dom=true` 时才经 CDP 求值真实 DOM/a11y，仍然不截图。`build` 生成并校验、`verify` 只验证已有 HTML/spec、`status` 看配置；`dom=true` 才经 CDP 连本机已开浏览器做真实 DOM/a11y 求值，仍然不截图。规格 `{title?, lang?, theme?, viewport?, nodes:[{tag,text?,attrs?,style?,children?}]}`；检查含重复 id、button/input 标签、img alt、链接协议、标题层级、对比度、点击目标与视口适配 |
 
 ### 回答可视化（`pdsh` 代码块 → 卡片）
 
@@ -158,6 +159,8 @@ note: 重启后复查
 
 ### 配置（`<项目>/.pdsh/config.json`）
 
+配置分三层合并：`DEFAULT_CONFIG`（host/core.js）← **全局默认**（`~/.dsh/powerdsh/config.json`，设置页「配置作用域 → 全局默认」写入，对所有项目生效）← **项目覆盖**（`.pdsh/config.json`，只存显式改过的键）。全局层不下发 `enabled` / `autoAuthorize` / `backupDir` / `backupPluginNames`（每个仓库自己的事实）；项目里显式设置过的键始终以项目为准。
+
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `injectEnabled` | `true` | 把记忆目录注入系统上下文 |
@@ -205,6 +208,7 @@ note: 重启后复查
 | `rulesTokens` | `900` | 规则合并后的 token 预算 |
 | `craftPrompts` | `true` | Agent 手艺提示词总闸：`prompts/xqc/` + `prompts/poteto/` 共 68 份 SKILL.md 保留完整原文；注入段**只给索引片段**（name + 一句 description）。开关开的组，注入段末尾明确指引模型用 `pdsh_file` 读该组完整原文（索引里的 name 就是文件名）。施压强度压在**任何**目标上，不止许愿编程 |
 | `craftXqc` / `craftPoteto` | `true` / `true` | 逐人开关（设置页「附加功能」）：开=注入那个人的索引 + 读取原文指引，关=不注入 |
+| `meetingEnforce` | `false` | **强制使用会议室**（设置页「附加功能」）：开=注入硬性流程段——规划/取舍/重大动作先 `pdsh_multimind` / `pdsh_meeting` 开会收敛，行动项 `pdsh_ticket` 派单并走完状态机，未收尾的会议与工单不算收尾；一句话小活除外 |
 | `craftCapTokens` | `2400` | 索引片段的 token 预算（65 条索引约 2332 tokens，全进不截断；全文不常驻，由模型按指引 `pdsh_file` 读） |
 | `workflows` | `true` | 注入工作流索引（`.pdsh/workflows/*.md` 的名字 + 一行说明）；正文按需 `pdsh_workflow` 取 |
 | `globalMemory` | `true` | 注入全局记忆 `~/.dsh/powerdsh/nodes`（跨项目经验，与项目记忆分开算预算） |
@@ -276,6 +280,10 @@ note: 重启后复查
 | `budgetMaxTokens` / `budgetMaxCalls` / `budgetMaxYuan` | `0` / `0` / `0` | 本轮 token / 模型调用 / 估算金额三条预算线；`0` = 该条不设限（默认全关），任一条到线即 `stop:true` 并产决策卡 |
 | `runbookEnabled` | `false` | 失败→runbook 自动沉淀总开关 |
 | `runbookMinHits` | `2` | 同一失败指纹累计到这个次数才自动沉淀一条排错条目 |
+| `uiStudioEnabled` | `false` | 能力增强总开关（设置页「能力增强 → 大模型 UI 制作与验证」）：结构化 JSON 规格 → 确定性代码渲染（HTML / QML / Flutter / Tkinter）→ 结构化 + DOM/a11y 验证，默认不截图 |
+| `uiStudioDom` | `false` | 是否经 CDP 做真实 DOM/a11y 求值（仍然不截图）；关 = 只跑离线静态验证 |
+| `uiStudioRuntime` | `false` | 运行时校验：把生成的源码真跑一遍目标工具链（QML→qmllint+PyQt6 无头加载、Tkinter→py_compile、Flutter→dart analyze）；缺工具报 `unavailable`，默认关 = 零外部进程 |
+| `uiStudioAesthetic` | `true` | 审美增强（融合 18 份开源 UI 设计优化 skill，索引 `prompts/ui-design/INDEX.md`）：注入设计指引并识别 AI 模板脸与 Web Interface Guidelines 反模式，只提醒不拦；正文在 `prompts/ui-design/*.md` |
 | `linksEnabled` | `true` | 记忆双向链接（`[[节点id]]` 显式引用）；只读，不进注入目录 |
 
 ### 重复输出 / 重复思考熔断：让模型别在自己身上转圈
@@ -452,7 +460,7 @@ PowerDSH 自带 Linux 桌面能力，不依赖第三方插件（`host/linux-desk
 ## 和 DSH 本体的融合
 
 - **系统提示**：`powerdsh:global-memory` / `powerdsh:memory` / `powerdsh:relay`（规则 + 工作流索引 + 工作台 + 待办）/ `pdsh:exec` 都是宿主 `systemPrompt` 的真实段，按 `order` 排序注入。
-- **工具面**：47 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
+- **工具面**：48 个工具全部走宿主 `ctx.tools.register`，`pdsh_run` 返回纯文本以通过宿主的无损 JSON 校验。注册是**逐个 try/catch** 的：宿主的 `register()` 会抛错（`run_code` 是 PTC 传输的保留名、同层重名、缺 output 契约），老写法 `.map()` 顺序注册时第一个抛错会让后面全部消失——现象是「面板和路由都活着，工具一个都没有」。失败项记进 `/state.tools` 与 `pdsh_doctor` 的「工具注册面」。
 - **面板**：设置页挂在 DSH 的 `settings.section`，看板挂在 `sidebar.right.pane.tab`；设置页 9 个可折叠分组。
 - **模型参数**：经 `agent/request` 瀑布真正下发到请求 config，不是在提示里假装。
 - **更新开关**：`pdsh_update_guard` 改的是桌面壳的 `resources/app-update.yml`（见上节）。
@@ -578,7 +586,7 @@ index.js           主机入口（全部逻辑在 host/）
 host/core.js       项目定位、git plumbing、注册表、配置/状态、工具函数
 host/project.js    授权（.pdsh/ + PowerDSH 分支 + 首个快照）、项目状态
 host/memory.js     journal、节点、索引重建、BM25 检索、注入文本、任务开始/收尾
-host/surface.js    HTTP 路由（/pdsh/api）+ 47 个工具 + 系统提示词 + Cordis 接线
+host/surface.js    HTTP 路由（/pdsh/api）+ 48 个工具 + 系统提示词 + Cordis 接线
 host/exec.js       直接执行：pwsh/node/python，纯文本结果，无 JSON 信封
 client.js          PowerDSH 面板（看板 / 会议室）、输入框开关、状态条、设置页、工具卡片
 test/              node:test 自测（helpers + core/project/memory/task-flow/surface

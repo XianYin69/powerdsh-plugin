@@ -1,5 +1,36 @@
 # 更新日志
 
+## 0.5.27 — 配置分层合并：DEFAULT ← 全局默认 ← 项目覆盖
+
+- **为什么**：配置按项目分存（每项目一份 `.pdsh/config.json`），设置页只写当前会话的项目根；切到别的项目就像「配置丢失」。服务端早有 `scope=global` 通道（写 `~/.dsh/powerdsh/config.json`），但客户端从不使用，且全局配置不进会话注入链路。
+- **分层合并**：`loadConfig` 改为 `DEFAULT_CONFIG ← 全局默认 ← 项目覆盖` 三层合并（`host/core.js`）。全局层只认 `DEFAULT_CONFIG` 已有的键、类型对得上的值；`enabled` / `autoAuthorize` / `backupDir` / `backupPluginNames` 是每个仓库自己的事实，不随全局下发；全局哨兵自身不套项目层。
+- **覆盖层种子**：scaffold 新项目只写 `{configLayer:2, createdAt}`（只存显式覆盖）；存量全量默认快照按「与 DEFAULT 不同 = 覆盖」diff 读，不做写盘迁移。`config.save` 与全部 5 个配置写点（pause/resume、roam budget、prompt mode/params）统一走 `saveConfigPatch`：写基底 = 该层自己的覆盖集，绝不把合并结果写回（那是把全局值固化进项目的头号事故点）；`config.save` 的响应改回合并生效值。
+- **设置页**：顶部新增「配置作用域」开关（仅本项目 / 全局默认，选择记在浏览器 localStorage）。全局模式下展示全局层、保存带 `scope=global`；项目模式展示合并生效值。文案 zh/en 内联字典与 `locale/*.json` 双份同步。
+- **授权判定**：`validateProject` 的 `authorized` = 有配置文件且合并后 `enabled !== false`（覆盖层种子不含 `enabled`，只看原始文件会把种子项目判成未授权、把未接管仓库判成已授权）。
+- **doctor**：`configLayer` 加入已知键，不再被当成旧版残留。
+- **测试**：`test/surface.test.mjs` 新增「config layering」4 用例（全局到达项目且不固化进项目文件 / 项目覆盖全局 / deny 名单不泄漏 / legacy 快照 diff 读）；`test/project.test.mjs` 的 scaffold 契约改为覆盖层种子。全量 1190 tests：1189 pass / 1 skip / 0 fail。
+
+## 0.5.26 — 设置页「附加功能 → 强制使用会议室」
+
+- **新增附加功能 `meetingEnforce`（默认关）**：开启后注入硬性流程段（`powerdsh:meeting-enforce`，order 242）——规划、方案取舍、重大或不可逆动作必须先用 `pdsh_multimind` / `pdsh_meeting` 开会收敛决议，不许文字列清单替代会议；行动项一律 `pdsh_ticket {action:"dispatch"}` 派单并走完状态机；收尾前未收敛的会议与未完成工单不算收尾。唯一例外：一句话能改完、无取舍、无行动项的小活可直接做并写明未开会理由。
+- **纯提示层强制**：不拦工具调用、不拦收尾（拦截层容易误伤）；开关走 `config.save` 白名单（`DEFAULT_CONFIG` 已注册），改动经 `refreshRelay` 缓存生效，不用重启。
+- **设置页**：「附加功能」内第三个默认收起子 Fold「强制使用会议室」（在漫游、自动回归之后），标题带开关状态摘要；zh/en 内联字典与 `locale/*.json` 同步。
+- **测试**：全量 1186 pass（wiring 注入段清单加 `powerdsh:meeting-enforce`；client-boot 新增子分组位置/默认收起/摘要切换断言）；accept 155 PASS。
+
+## 0.5.25 — 能力增强：结构化 UI 制作 + 多端渲染 + 真实运行时校验（默认不截图）
+
+- **审美增强扩到 18 份开源 UI 设计优化 skill**：从 anthropics/skills、vercel-labs/agent-skills、pbakaus/impeccable、emilkowalski/skills、Leonxlnx/taste-skill、nextlevelbuilder/ui-ux-pro-max-skill、google-labs-code/stitch-skills 收录 18 份 SKILL.md 到 `prompts/ui-design/`，索引在 `INDEX.md`；注入段按「视觉身份 / 结构审查 / 动效质感 / 文案素材」四类汇总，静态检查新增 `web_guidelines`（img 缺尺寸、禁用按钮说明等 Vercel Web Interface Guidelines 子集），与 `aesthetic_template` 一样只 warning 不拦。
+- **融合审美增强（frontend-design）**：把本机 Chatbox 内置 `frontend-design` skill 收进 `prompts/ui-design/frontend-design.md`（不改原文件），与结构化规格融合：注入色板/字体/布局/签名元素的两遍设计流程，静态验证新增 `aesthetic_template` 提醒（米白+衬线+赤陶、近黑+荧光点缀、报纸细线三种 AI 模板脸，只 warning 不判失败，用户点名的方向优先）；设置页开关 `uiStudioAesthetic=true` 与 `pdsh_ui_studio` 返回的 `aesthetic` 字段同步。
+- **设置页新增顶栏小节「能力增强」**：第一个功能「大模型 UI 制作与验证」，含总开关 `uiStudioEnabled` 与真实 DOM/a11y 验证开关 `uiStudioDom`（默认都关）；zh/en 内联字典与 `locale/*.json` 同步。
+- **新工具 `pdsh_ui_studio`（工具数 47 → 48）**：`action=build`（默认）把结构化 JSON 规格交给确定性代码渲染成目标框架源码并自动验证、`action=verify` 只验证已有 HTML/spec、`action=status` 看配置。规格 `{title?, lang?, theme?, viewport?, nodes:[{tag,text?,attrs?,style?,children?}]}`。
+- **补上「没做的地方」：真实运行时校验** `host/ui-runtime.js` + 工具参数 `runtime`（默认关，`uiStudioRuntime`）：`qml` → qmllint 语法/类型 + PyQt6 `QQmlApplicationEngine` offscreen 无头加载（真建出根对象才算过）、`tkinter` → `python3 -m py_compile`、`flutter` → `dart analyze`（缺 Dart SDK 如实报 `unavailable`）、`html` → 指向 CDP 探针不启动浏览器。缺工具绝不冒充通过，临时文件必清，全部不截图。
+- **修掉一个只有真跑浏览器才暴露的缺陷**：`buildProbeExpression` 返回对象，而 `host/browser.js` 的 `evaluateExpression` 对结果做 `String()`，DOM 检查拿到的永远是 `[object Object]`（等于 DOM 分支静默失效）。改为探针末尾 `JSON.stringify`，并用无头 Edge + CDP 实测 `total=6 / focusable=1 / duplicateIds=1`。
+- **不限于 JS/HTML/CSS**：规格层（节点树 + 语义标签 + 属性 + 样式）与目标框架无关，`host/ui-renderers.js` 提供 `RENDER_TARGETS = ['html', 'qml', 'flutter', 'tkinter']`——同一份规格可出 HTML、Qt Quick/QML、Flutter(Dart)、Tkinter(Python) 源码，静态结构检查全部共用。
+- **顺手修掉一个既有缺陷**：`host/merge.js` 的 `planMerges` 只按 `created` 排序，同一毫秒写入的两条节点时间戳相同，keeper 会落到较旧那条（`test/merge.test.mjs` 一直红）。改为二级键按 `id` 倒序，合并后保留真正最新的节点。
+- **结构化引擎 `host/ui-studio.js`**：纯 ESM、零第三方依赖、离线确定性。`normalizeSpec` 用 tag/属性/样式白名单 + 协议与注入拦截 + 规模上限守安全边界；`renderHtml` 无副作用渲染；`validateSpec` 检查重复 id、button/input 标签、img alt、链接协议、标题层级、WCAG 对比度、点击目标与视口适配；`verifyDom` 在 `dom=true` 时经 CDP 求值真实 DOM/a11y（不截图、不调 OCR），无浏览器时如实报 CDP 错误而不静默降级。
+- **默认不截图**：静态验证零外部依赖、零像素；DOM 验证只查询 `document.querySelectorAll` / `getBoundingClientRect` / `getComputedStyle`，工具返回固定 `screenshot: false`。
+- **测试与验收**：新增 `test/ui-studio.test.mjs`（28 项引擎单测）、`test/ui-renderers.test.mjs`（多框架渲染）、`test/ui-studio-wiring.test.mjs`（7 项工具/白名单/多端接线验收）；`client-boot` +1、`wiring` 工具数 47→48、`accept-readme` 工具数 47→48、`README.md` / `README_EN.md` 同步。
+
 ## 0.5.23 — 过程时间线 · 项目摘要 · 人在回路旁的自动回归闭环
 
 - **新增 7 个工具（工具数 40 → 47）**：`pdsh_timeline`、`pdsh_digest`、`pdsh_regression`、`pdsh_task_abort`、`pdsh_budget`、`pdsh_links`、`pdsh_runbook`（`pdsh_issue` / `pdsh_doctor` 沿用，不重复）。

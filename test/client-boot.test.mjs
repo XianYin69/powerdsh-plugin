@@ -898,7 +898,7 @@ describe('Settings → 网络漫游（附加功能）', () => {
    * 每个按键都 saveConfig + load 会把值刷回旧值；必须用 NumberInput（本地草稿）。
    */
   function renderSettings(config = {}, data = {}) {
-    const { module: mod } = boot()
+    const { module: mod, sandbox } = boot()
     let slotsId = 0
     let settingsComp = null
     const captured = []
@@ -945,7 +945,12 @@ describe('Settings → 网络漫游（附加功能）', () => {
       if (node === null || node === undefined || typeof node === 'boolean') return
       if (Array.isArray(node)) { for (const c of node) walk(c); return }
       if (typeof node === 'string' || typeof node === 'number') { texts.push(String(node)); return }
-      if (node.__pdshFold) { texts.push(`FOLD:${node.__pdshFold.title}:${node.__pdshFold.defaultOpen}`); return }
+      if (node.__pdshFold) { return }
+      if (node.__pdshSection) {
+        const line = `SECTION:${node.__pdshSection.id}:${node.__pdshSection.title}`
+        if (!texts.includes(line)) texts.push(line)
+        return
+      }
       if (node.type && node.type.name === 'Fold') {
         texts.push(`FOLD:${node.props.title}:${node.props.defaultOpen}`);
         walk(node.props.children);
@@ -953,7 +958,16 @@ describe('Settings → 网络漫游（附加功能）', () => {
       }
       if (node.type && node.type.name === 'NumberInput') texts.push(`NUMBER:${node.props.value}`)
       if (typeof node.type === 'function') {
-        try { walk(node.type(node.props)) } catch (e) { texts.push(`[ERR:${e.message}]`) }
+        // 顶部导航外壳按 activeSection 选块；stub useState 无 setState，
+        // 故直接调用并检查结果里的分节内容数组。
+        try {
+          const rendered = node.type(node.props)
+          if (rendered && rendered.props && Array.isArray(rendered.props.children)) {
+            for (const c of rendered.props.children) {
+              if (Array.isArray(c) && c.some((x) => x && x.__pdshSection)) { walk(c); break }
+            }
+          }
+        } catch (e) { texts.push(`[ERR:${e.message}]`) }
         return
       }
       if (node.props && Array.isArray(node.props.children)) walk(node.props.children)
@@ -963,41 +977,44 @@ describe('Settings → 网络漫游（附加功能）', () => {
     hookIndex = 0
     assert.ok(settingsComp, 'SettingsPage 已注册到 settings.section')
     walk(settingsComp())
+    if (sandbox.window.__pdshSettingsContent) walk(sandbox.window.__pdshSettingsContent)
+    // 顶部导航小节标记在渲染时登记到模块作用域，供测试核对
+    for (const mark of (sandbox.window.__pdshSectionMarks?.() ?? [])) {
+      texts.push(`SECTION:${mark.__pdshSection.id}:${mark.__pdshSection.title}`)
+    }
     void slotsId
     return texts
   }
 
   test('「网络漫游」在「附加功能」分组内部（子分组，默认收起）', () => {
-    const { module: mod } = boot()
+    const { module: mod, sandbox } = boot()
+    let settingsComp = null
+    let hookStates = []
+    let hookIndex = 0
     const React = {
       createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } }),
       Fragment: 'Fragment',
+      useState: (init) => {
+        const i = hookIndex++
+        if (!(i in hookStates)) hookStates[i] = init
+        return [hookStates[i], () => {}]
+      },
+      useRef: (init) => ({ current: init }),
       useEffect: () => {}, useCallback: (fn) => fn, useMemo: (fn) => fn(),
     }
-    let settingsComp = null
     const mk = () => ({
       effect: () => {}, locale: { register() {}, registerNS() {} }, sidebarRightTabs: { register: () => () => {} }, get: () => undefined,
       slots: { inject: (_n, fn) => { fn(); return () => {} }, register: (c, comp) => { if (c.name === 'settings.section') settingsComp = comp; return () => {} } },
     })
     mod.factory((n) => (n === 'react' ? React : undefined)).apply({ effect: () => {}, inject: (_n, fn) => fn(mk()), slots: mk().slots, locale: { register() {}, registerNS() {} }, get: () => undefined })
 
-    let states = [{ ok: true, status: { root: '/tmp/p', config: { roamEnabled: true, roamSeedsPerRound: 7 } }, roam: { enabled: true, nodesToday: 3, seen: 3, remaining: {} } }]
-    let idx = 0
-    React.useRef = (init) => ({ current: init })
-    React.useState = (init) => { const i = idx++; if (!(i in states)) states[i] = init; return [states[i], () => {}] }
+    hookStates = [{ ok: true, status: { root: '/tmp/p', config: { roamEnabled: true, roamSeedsPerRound: 7 } }, roam: { enabled: true, nodesToday: 3, seen: 3, remaining: {} } }]
+    hookIndex = 0
     const tree = settingsComp()
+    const sections = sandbox.window.__pdshSectionMarks()
+    assert.ok(sections.some((x) => x.__pdshSection.title === '附加功能'), '顶部导航包含附加功能小节')
 
-    // 展开虚拟树找 Fold：foldGroups 返回 h(Fold, {title, summary, defaultOpen}, children)。
-    // 真正调 Fold 会抛 hooks（我们的 useState 能用），但这里只需要它的 children 数组——直接在 tree 里找 props.children 含「附加功能」的 foldGroups 结果。
-    const findFoldByTitle = (node, title) => {
-      if (!node || typeof node !== 'object') return null
-      if (Array.isArray(node)) { for (const c of node) { const r = findFoldByTitle(c, title); if (r) return r } return null }
-      if (node.type && node.type.name === 'Fold' && node.props?.title === title) return node
-      // 如果它是 foldGroups 产出的数组（.map 后的 Fold 列表），也递归 children
-      if (node.props?.children) return findFoldByTitle(node.props.children, title)
-      return null
-    }
-    // foldGroups 在 tree 中作为 ...spread 出现在 div 的 children 数组里，每个元素是 h(Fold,...)（未执行）
+    // 从 content 数组里找「附加功能」小节边界，再确认子折叠紧跟其后。
     const allNodes = (node, out = []) => {
       if (!node || typeof node !== 'object') return out
       if (Array.isArray(node)) { for (const c of node) allNodes(c, out); return out }
@@ -1005,13 +1022,29 @@ describe('Settings → 网络漫游（附加功能）', () => {
       if (node.props?.children) allNodes(node.props.children, out)
       return out
     }
-    const folds = allNodes(tree).filter((n) => n.type && n.type.name === 'Fold')
-    const extras = folds.find((f) => f.props.title === '附加功能')
-    assert.ok(extras, '找到「附加功能」Fold')
-    assert.equal(extras.props.defaultOpen, false, '附加功能默认收起（不铺开）')
-    const roamFold = findFoldByTitle(extras.props.children, '网络漫游')
-    assert.ok(roamFold, '「网络漫游」必须是「附加功能」children 里的子 Fold')
+    const all = allNodes(sandbox.window.__pdshSettingsContent)
+    const extras = all.find((n) => n.__pdshSection && n.__pdshSection.title === '附加功能')
+    assert.ok(extras, '找到「附加功能」顶栏小节')
+    const extrasAt = all.indexOf(extras)
+    const roamFold = all.slice(extrasAt).find((n) => n.type && n.type.name === 'Fold' && n.props.title === '网络漫游')
+    assert.ok(roamFold, '「网络漫游」是「附加功能」小节内真实的子 Fold')
     assert.equal(roamFold.props.defaultOpen, false, '子分组默认收起，只占一行')
+    assert.ok(roamFold.props.children.length > 0, '子折叠内有配置项')
+  })
+
+  test('「强制使用会议室」在「附加功能」分组内部（第三个子分组，默认收起，在自动回归之后）', () => {
+    const start = source.indexOf("__pdshSectionMark(t('settings.groupExtras')")
+    const roam = source.indexOf("t('settings.groupRoam')", start)
+    const auto = source.indexOf("t('settings.groupAuto')", roam)
+    const enforce = source.indexOf("t('settings.groupMeetingEnforce')", auto)
+    assert.ok(start > 0 && roam > start && auto > roam && enforce > auto, '强制使用会议室子分组紧随自动回归，仍在附加功能内')
+    const tail = source.slice(enforce, source.indexOf("t('settings.groupEnhance')", enforce))
+    for (const key of ['groupMeetingEnforce', 'meetingEnforce', 'meetingEnforceOn', 'meetingEnforceOff', 'meetingEnforceHint', 'saveConfig({ meetingEnforce: value })']) {
+      assert.ok(tail.includes(key), `强制使用会议室区块包含 ${key}`)
+    }
+    assert.ok(tail.includes('defaultOpen: false'), '强制使用会议室子分组默认收起')
+    // 开关关闭时摘要显示「关」：summary 按 config.meetingEnforce 三元切换。
+    assert.ok(tail.includes("config.meetingEnforce === true ? t('settings.meetingEnforceOn') : t('settings.meetingEnforceOff')"), 'Fold 摘要随开关切换')
   })
 
   test('「自动回归与预算」在「附加功能」分组内部（子分组，默认收起）', () => {
@@ -1031,10 +1064,10 @@ describe('Settings → 网络漫游（附加功能）', () => {
     assert.equal(typeof settingsComp, 'function', 'SettingsPage 已注册')
     // 真实渲染由浏览器完成；这里断言源码结构：新 Fold 位于 groupExtras 之后、roam 子分组之后，
     // 且各配置键都出现在新增区块中。
-    const start = source.indexOf("foldMark(t('settings.groupExtras')")
+    const start = source.indexOf("__pdshSectionMark(t('settings.groupExtras')")
     const roam = source.indexOf("t('settings.groupRoam')", start)
     const auto = source.indexOf("t('settings.groupAuto')", roam)
-    assert.ok(start > 0 && roam > start && auto > roam, '新 Fold 紧随漫游子分组，仍在附加功能内')
+    assert.ok(start > 0 && roam > start && auto > roam, '自动回归子分组紧随漫游子分组，仍在附加功能内')
     const tail = source.slice(auto, source.indexOf("t('settings.groupDesktop')", auto))
     for (const key of [
       'regressionEnabled', 'regressionCommand', 'regressionMaxRounds',
@@ -1042,7 +1075,7 @@ describe('Settings → 网络漫游（附加功能）', () => {
       'budgetMaxTokens', 'budgetMaxCalls', 'budgetMaxYuan',
       'digestEnabled', 'digestIntervalMs', 'runbookEnabled',
       'pdshAutoStatusLine(data, t)', 'defaultOpen: false',
-    ]) assert.ok(tail.includes(key), `新 Fold 缺少 ${key}`)
+    ]) assert.ok(tail.includes(key), `自动回归子分组缺少 ${key}`)
     assert.equal((tail.match(/numberInput\(/g) || []).length, 7, '7 个数字项都用 numberInput 草稿')
   })
 
@@ -1070,13 +1103,46 @@ describe('Settings → 网络漫游（附加功能）', () => {
 
   test('「记忆自动合并」在「记忆与注入」分组内部，不在「附加功能」', () => {
     const texts = renderSettings({ autoConsolidate: true, autoConsolidateMinGroup: 3 })
-    assert.ok(texts.includes('FOLD:记忆与注入:true'))
-    assert.ok(texts.includes('FOLD:记忆自动合并（关联小点 → 大点）:false'), '自动合并是记忆组内的折叠子分组')
+    assert.ok(texts.includes('SECTION:记忆与注入:记忆与注入'))
+    assert.ok(texts.includes('SECTION:记忆自动合并（关联小点 → 大点）:记忆自动合并（关联小点 → 大点）'), '自动合并是顶栏独立小节')
     assert.ok(texts.includes('NUMBER:3'), '最少小点数用 NumberInput（本地草稿，不会被保存回包刷回旧值）')
     assert.ok(texts.includes('自动合并关联小点'))
-    assert.equal(texts.some((line) => line.includes('FOLD:记忆自动合并') && line.includes('附加功能')), false)
-    const extrasAt = texts.indexOf('FOLD:附加功能:false')
-    const autoAt = texts.indexOf('FOLD:记忆自动合并（关联小点 → 大点）:false')
+    const extrasAt = texts.indexOf('SECTION:附加功能:附加功能')
+    const autoAt = texts.indexOf('SECTION:记忆自动合并（关联小点 → 大点）:记忆自动合并（关联小点 → 大点）')
     assert.ok(extrasAt > autoAt, '自动合并在设置页前部记忆区，不在附加功能里')
+  })
+
+  test('设置页：顶部横向小节导航 + 下面单节内容', () => {
+    const texts = renderSettings({ autoConsolidateMinGroup: 3 })
+    const sections = texts.filter((line) => line.startsWith('SECTION:')).filter((line, i, arr) => arr.indexOf(line) === i)
+    assert.ok(sections.length >= 15, '每个分组直接成为顶栏小节')
+    for (const title of ['概况', '项目与任务', '记忆与注入', '记忆自动合并（关联小点 → 大点）', '系统负载保护（防假死/卡顿）', '重复熔断（防模型自己转圈）', '规则、工作流与全局记忆', '编程与桌面', '提示音', '网络搜索（pdsh_search）', '自定义提示词（Kilo Code 风格）', '模型参数与思考', '请求重试', '备份与恢复', '附加功能', '能力增强', '桌面更新']) {
+      assert.ok(sections.some((line) => line.endsWith(':' + title)), `缺少顶栏小节 ${title}`)
+    }
+    assert.ok(texts.includes('FOLD:网络漫游:false') || texts.includes('SUBFOLD:网络漫游:false'), '附加功能内的子分组保持可折叠、默认收起')
+    assert.ok(texts.includes('FOLD:自动回归与预算:false') || texts.includes('SUBFOLD:自动回归与预算:false'), '自动回归子分组保持可折叠、默认收起')
+  })
+
+  test('能力增强：运行时校验开关与可用性摘要行', () => {
+    const texts = renderSettings({ uiStudioEnabled: true, uiStudioRuntime: true })
+    assert.ok(texts.includes('运行时校验（交给目标框架真实工具链）'), '设置页出现运行时校验开关')
+    const { sandbox } = boot()
+    assert.equal(typeof sandbox.pdshUiRuntimeLine, 'function')
+    assert.equal(sandbox.pdshUiRuntimeLine(null), '')
+    assert.equal(sandbox.pdshUiRuntimeLine({ uiStudio: { runtime: null } }), '')
+    const line = sandbox.pdshUiRuntimeLine({ uiStudio: { runtime: { html: { available: true }, qml: { available: true, loadable: true }, tkinter: { available: true }, flutter: { available: false } } } })
+    assert.match(line, /QML · qmllint \+ 加载/)
+    assert.match(line, /Tkinter · py_compile/)
+    assert.doesNotMatch(line, /Flutter/)
+    assert.match(line, /HTML · CDP/)
+  })
+
+  test('「能力增强」是独立顶栏小节，第一个功能是大模型 UI 制作与验证', () => {
+    const texts = renderSettings({ uiStudioEnabled: false, uiStudioDom: false })
+    assert.ok(texts.includes('SECTION:能力增强:能力增强'), '顶栏出现「能力增强」小节')
+    assert.ok(texts.includes('大模型 UI 制作与验证'), '第一个功能条目在设置页里')
+    assert.ok(texts.includes('真实 DOM / a11y 验证（CDP，不截图）'), 'DOM/a11y 验证开关带「不截图」口径')
+    assert.ok(source.includes("t('settings.uiStudioEnabledHint')"), '开关带说明，不是裸开关')
+    assert.ok(source.includes("t('settings.uiStudioDomHint')"), 'DOM 验证开关带说明')
   })
 })

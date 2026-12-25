@@ -244,14 +244,14 @@ describe('auto-adoption works without a git repo too', () => {
 })
 
 describe('wire()', () => {
-  test('registers the HTTP route, the policy sections and all forty tools', async () => {
+  test('registers the HTTP route, the policy sections and all forty-eight tools', async () => {
     const { recorded } = await wiredProject()
     assert.deepEqual(recorded.routes.map((route) => route.path), ['/pdsh/api'])
     assert.equal(recorded.routes[0].kind, 'exact')
     const sections = recorded.sections.map((section) => section.name).sort()
-    assert.deepEqual(sections, ['pdsh:exec', 'powerdsh:coding', 'powerdsh:computer', 'powerdsh:cost', 'powerdsh:craft', 'powerdsh:custom', 'powerdsh:dynamic', 'powerdsh:global-memory', 'powerdsh:learning', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:system-guard', 'powerdsh:thinking', 'powerdsh:user-first'])
-    assert.equal(recorded.tools.length, 47)
-    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_distill', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_desktop', 'pdsh_vision', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_file', 'pdsh_recall', 'pdsh_hot_reload', 'pdsh_git', 'pdsh_skill', 'pdsh_sms', 'pdsh_search', 'pdsh_roam', 'pdsh_find', 'pdsh_issue', 'pdsh_multimind']) {
+    assert.deepEqual(sections, ['pdsh:exec', 'powerdsh:coding', 'powerdsh:computer', 'powerdsh:cost', 'powerdsh:craft', 'powerdsh:custom', 'powerdsh:dynamic', 'powerdsh:global-memory', 'powerdsh:learning', 'powerdsh:meeting-enforce', 'powerdsh:memory', 'powerdsh:orchestration', 'powerdsh:relay', 'powerdsh:scope', 'powerdsh:system-guard', 'powerdsh:thinking', 'powerdsh:user-first'])
+    assert.equal(recorded.tools.length, 48)
+    for (const name of ['pdsh_run', 'pdsh_workflow', 'pdsh_distill', 'pdsh_global_distill', 'pdsh_project', 'pdsh_task_start', 'pdsh_task_done', 'pdsh_memory_search', 'pdsh_memory_get', 'pdsh_memory_verify', 'pdsh_backup', 'pdsh_retry', 'pdsh_fanout', 'pdsh_meeting', 'pdsh_ticket', 'pdsh_fetch', 'pdsh_download', 'pdsh_journal_note', 'pdsh_memory_merge', 'pdsh_doctor', 'pdsh_computer', 'pdsh_desktop', 'pdsh_vision', 'pdsh_prompt', 'pdsh_code_map', 'pdsh_code_slice', 'pdsh_file', 'pdsh_recall', 'pdsh_hot_reload', 'pdsh_git', 'pdsh_skill', 'pdsh_sms', 'pdsh_search', 'pdsh_roam', 'pdsh_find', 'pdsh_issue', 'pdsh_multimind', 'pdsh_ui_studio']) {
       assert.ok(recorded.tools.includes(name), `${name} registered`)
     }
     assert.equal(typeof recorded.listeners['session/event'], 'function', 'the durable turn hook is bound')
@@ -264,13 +264,13 @@ describe('wire()', () => {
     // `.map()` 顺序注册，抛在第二个就会让后面全部消失——现象是「HTTP 路由活着、
     // 面板在、所有 pdsh 工具却一个都没有」。
     const { recorded } = await wiredProject({ name: 'wiring-tool-reject', rejectTools: ['pdsh_run'] })
-    assert.equal(recorded.tools.length, 46, '其余 46 个工具都注册成功')
+    assert.equal(recorded.tools.length, 47, '其余 47 个工具都注册成功')
     assert.ok(!recorded.tools.includes('pdsh_run'), '失败的那个没注册')
     assert.ok(recorded.tools.includes('pdsh_workflow'), '排在失败项之后的工具也在（没有顺序中断）')
     const snapshot = toolsReport()
     assert.deepEqual(snapshot.failed.map((item) => item.name), ['pdsh_run'])
     assert.match(snapshot.failed[0].reason, /reserved/)
-    assert.equal(snapshot.registered.length, 46)
+    assert.equal(snapshot.registered.length, 47)
   })
 
   test('求解只走插件原生 HTTP，即使宿主注入了 ctx.web 也绝不调用它', async () => {

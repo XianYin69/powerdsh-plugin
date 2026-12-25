@@ -20,13 +20,16 @@ import {
   nodesDir,
   nowIso,
   normalizeContinueMode,
+  projectOverrides,
   readContinueQueue,
+  readRawConfig,
   readSessionPrefs,
   readSessionRoots,
   rememberSessionRoot,
   resolveSessionRoot,
   revParse,
   run,
+  saveConfigPatch,
   scopeRoot,
   validateProject,
   worktreeMainRoot,
@@ -57,7 +60,7 @@ import {
   repetitionRecoveryDirective,
 } from './repetition-guard.js'
 import { formatPolicyBlock, formatPolicyWarnings, scanCode } from './exec-policy.js'
-import { runBrowser } from './browser.js'
+import { evaluateExpression, listTargets, pickTarget, runBrowser } from './browser.js'
 import { thinkingPromptSection } from './thinking.js'
 import { scopePromptSection } from './scope.js'
 import { extractTodos, readTodos, saveTodos, todoSection } from './relay.js'
@@ -108,6 +111,9 @@ import { createReadCache } from './dedup.js'
 import { SKILL_TARGETS, convertSkill, isValidSkillName, listSkills, readSkill, skillsRoot, smsSkeleton, writeSkill } from './skills.js'
 import { callEntity, createEntity, readEntities, routeEntities, smsHomeOf } from './sms.js'
 import { SOUND_KINDS, recordNotify, soundEvents } from './sound.js'
+import { verifySpec as verifyUiSpec } from './ui-studio.js'
+import { RENDER_TARGETS, verifyTarget as verifyUiTarget } from './ui-renderers.js'
+import { probeRuntime, runtimeAvailability } from './ui-runtime.js'
 import {
   dispatchDeepDives,
   readRoamStore,
@@ -368,6 +374,20 @@ const LEARNING_POLICY = [
 ].join('\n')
 
 /**
+ * 强制使用会议室（附加功能开关 meetingEnforce）：用户把「规划先开会、行动项派工单」
+ * 从习惯升级成硬性流程。注入的是流程约束不是建议：不开会不动手、没工单不算办完。
+ * 纯提示层强制——不拦工具调用、不拦收尾（拦截层容易误伤，先看提示层是否够用）。
+ */
+const MEETING_ENFORCE_POLICY = [
+  '## 强制会议室与工单（用户已开启）',
+  '用户已开启「强制使用会议室」：这是硬性流程，绕过就算没办完，不是建议。',
+  '- 规划、方案取舍、重大或不可逆动作、需要多视角评审的活：先开会再动手。用 `pdsh_multimind`（默认 product/architect/risk/dev 四角色）或 `pdsh_meeting`（自定义角色）开一场，行动项必须带负责人；不许在会话里用文字列 A/B/C 清单替代会议，也不许自辩两句就当开过会。简单二选一或纯知识问答不用开会，直接自辩。',
+  '- 会议收敛出的行动项：一律 `pdsh_ticket {action:"dispatch"}` 派成工单跟踪；做一张把状态走完一张（open→doing→review→done，done 会蒸馏）。不许只写清单不开单，也不许改完代码不回写工单状态。',
+  '- 收尾前看注入里的「工作台」段：未收敛会议先 `pdsh_multimind {action:"close"}` 收出决议，未完成工单先走状态机；会议与工单没收尾不算收尾。',
+  '- 例外（唯一）：一句话能改完、无取舍、无行动项的小活可以直接做，做完在回复里写一句未开会理由。',
+].join('\n')
+
+/**
  * 编程省 token：把「先定位、再切片、最小改动」写成硬规则。
  * 背景：编程场景最贵的错误是整文件读进来——除了新建文件与真正的大文件，
  * 绝大多数改动只需要一个符号的位置和几行上下文。
@@ -381,6 +401,24 @@ const CODING_POLICY = [
   '- 运行命令与测试只看失败摘要：命令后面接 2>&1 | tail -30，别把整份日志灌进来。',
   '- 同一个文件同一处不要重复读；文件没变就复用已有信息（`pdsh_code_map` 会把未变文件标成 unchanged）。',
   '- 改完只报：改了哪些文件、为什么、验证命令与结果；不要复述 diff 全文。',
+].join('\n')
+
+const UI_STUDIO_AESTHETIC_POLICY = [
+  '## 审美增强（18 份 UI 设计优化 skill · 能力增强子项）',
+  '- 索引在 `prompts/ui-design/INDEX.md`（18 份，来自 anthropics/skills、vercel-labs/agent-skills、pbakaus/impeccable、emilkowalski/skills、Leonxlnx/taste-skill、nextlevelbuilder/ui-ux-pro-max-skill、google-labs-code/stitch-skills）。做界面前按需求用 `pdsh_file` 读对应全文；只读索引不算读过原文。',
+  '- 视觉身份（frontend-design / impeccable / taste-skill）：先定色板 4–6 个命名 hex、字体 2+ 角色、布局概念与一个签名元素；大胆只放一处，其余克制；避开三种 AI 模板脸（米白+衬线+赤陶、近黑+荧光点缀、报纸细线）。用户明确点名方向时用户优先。',
+  '- 结构与审查（web-design-guidelines / design-system / ui-styling）：语义元素优先、可见焦点、表单标签与错误就近、prefers-reduced-motion、三层 design token（primitive→semantic→component）、长文本与空状态处理；结构化检查（对比度、点击目标、视口适配、aesthetic_template、web_guidelines）全过再交付。',
+  '- 动效与质感（apple-design / emil-design-eng / break-ui）：动效从当前值出发、继承速度、可打断可逆；不堆装饰、不兜售模板；默认不截图，按 DOM/a11y 与结构化规则迭代。',
+  '- 文案与素材（taste-copywriting / taste-image-direction / extract-design-md）：主动语态、说人话、错误给最小修复；图片带 alt、素材有授权；从现有源码抽 DESIGN.md 时不改原设计身份。',
+].join('\n')
+
+const UI_STUDIO_POLICY = [
+  '## 能力增强：大模型 UI 制作与验证（默认不截图）',
+  '- 做界面 / 画 UI 时，不要手写整页代码，也不要让模型凭感觉画图：把界面写成结构化 JSON 规格，交给 `pdsh_ui_studio {action:\"build\", spec, render}` 由确定性代码渲染，再自动验证。',
+  '- 规格形状：`{title?, lang?, theme?, viewport?, nodes:[{tag,text?,attrs?,style?,children?}]}`；tag 只用白名单里的语义元素（div/section/header/button/input/select/table/...），样式只用白名单属性，交互靠真实元素（button/input/a）而不是 div 上挂 on*。',
+  '- `render` 选目标框架：`html`（默认）/ `qml`（Qt Quick）/ `flutter`（Dart）/ `tkinter`（Python）；同一份规格出多端，静态结构检查与框架无关。',
+  '- 验证是结构化的，不靠截图：重复 id、button/input/accessibility 标签、img alt、链接协议、标题层级、WCAG 对比度、点击目标、视口适配，全部静态规则可查；只有 html 目标在 `uiStudioDom` 打开时经 CDP 做真实 DOM/a11y 求值，仍然不截图。',
+  '- 工具默认关：没在设置页「能力增强 → 大模型 UI 制作与验证」打开时，`build` 会拒绝并指路，不要绕过。',
 ].join('\n')
 
 async function recordCodeSaving(tokens) {
@@ -805,6 +843,15 @@ export function createHandler(ctx, hooks) {
             links: root ? linkDigest(await buildLinkGraph(root).catch(() => ({ nodes: [], edges: [] }))) : null,
             // 网络漫游（附加功能）：状态 + 今日预算余量 + 待深挖条数，给设置页显示。
             roam: root ? roamStatus(root, status?.config ?? {}, await readRoamStore(root).catch(() => null)) : null,
+            // 能力增强：开关 + 四端运行时可用性（缺什么如实说缺什么）。
+            uiStudio: {
+              enabled: status?.config?.uiStudioEnabled === true,
+              dom: status?.config?.uiStudioDom === true,
+              aesthetic: status?.config?.uiStudioAesthetic !== false,
+              runtimeEnabled: status?.config?.uiStudioRuntime === true,
+              targets: RENDER_TARGETS,
+              runtime: await runtimeAvailability().catch(() => null),
+            },
             search: searchProjection,
         retry: { ...retryController.snapshot(), config: await readRetryConfig() },
             computer: root ? await computerProjection(root, status?.config ?? {}) : null,
@@ -1490,11 +1537,13 @@ export function createHandler(ctx, hooks) {
           const requested = isGlobal ? GLOBAL_SCOPE : pick('root')
           const root = isGlobal ? requested : (await worktreeMainRoot(requested).catch(() => null)) ?? requested
           if (!root) return send(res, 400, { ok: false, error: 'root is required' })
-          const current = await loadConfig(root)
+          // 写基底 = 该层自己的覆盖集（projectOverrides / 全局原文）。拿 loadConfig 的
+          // 合并结果当基底会把全局值固化进项目文件，全局默认从此永远被盖住。
+          const base = isGlobal ? await readRawConfig(root) : projectOverrides(await readRawConfig(root))
           // Every knob that exists in DEFAULT_CONFIG is savable — a hand-kept
           // whitelist is how `autoAuthorize` silently did nothing: the switch wrote,
           // the server dropped it, and the default came back on the next load.
-          const next = { ...current }
+          const next = { ...base }
           const accepted = []
           const rejected = []
           for (const [key, value] of Object.entries(body)) {
@@ -1519,8 +1568,16 @@ export function createHandler(ctx, hooks) {
             accepted.push(key)
           }
           next.updatedAt = nowIso()
-          if (!Number.isFinite(next.injectTokenCap) || next.injectTokenCap < 200) next.injectTokenCap = current.injectTokenCap
-          if (!Number.isFinite(next.compactAtPressure)) next.compactAtPressure = current.compactAtPressure
+          if (!isGlobal) next.configLayer = 2
+          // 夹取非法值 = 忽略这次改动：该层已有覆盖就保持原值，没有就删键回落全局/默认。
+          if (!Number.isFinite(next.injectTokenCap) || next.injectTokenCap < 200) {
+            if ('injectTokenCap' in base) next.injectTokenCap = base.injectTokenCap
+            else delete next.injectTokenCap
+          }
+          if (!Number.isFinite(next.compactAtPressure)) {
+            if ('compactAtPressure' in base) next.compactAtPressure = base.compactAtPressure
+            else delete next.compactAtPressure
+          }
           await writeJson(configPath(root), next)
           let commit = null
           if (isGlobal) {
@@ -1534,11 +1591,13 @@ export function createHandler(ctx, hooks) {
           // 保存后立刻把新阈值同步给所有已绑定到这个 root 的会话。设置页改一次
           // 就该在这条项目的所有会话里即时生效，而不是等下一次 /state 轮询
           // 碰到某个会话才刷新——那正是「设置页显示 3、实际配置是 100」的来源。
-          repeatConfigByRoot.set(keyOf(root), next)
+          // 同步用合并后的生效值：全局保存改的是默认层，effective 才是各会话真正拿到的。
+          const effective = await loadConfig(root)
+          repeatConfigByRoot.set(keyOf(root), effective)
           for (const [sid, sidRoot] of agentRoots) {
-            if (keyOf(sidRoot) === keyOf(root)) repeatGuard.configureFor(sid, next)
+            if (keyOf(sidRoot) === keyOf(root)) repeatGuard.configureFor(sid, effective)
           }
-          return send(res, 200, { ok: true, config: next, commit, accepted, rejected, scope: isGlobal ? 'global' : 'project' })
+          return send(res, 200, { ok: true, config: effective, commit, accepted, rejected, scope: isGlobal ? 'global' : 'project' })
         }
         case 'journal.append': {
           const root = pick('root')
@@ -1882,13 +1941,8 @@ export function createTools(ctx) {
           // "I am done" / "pick it back up" — the only supported way for the agent to
           // stop the session-scoped continuation loop instead of letting it burn
           // through its round budget.
-          const config = await loadConfig(root)
-          const next = {
-            ...config,
-            autoContinueWithoutTask: args.action === 'resume',
-            updatedAt: nowIso(),
-          }
-          await writeJson(configPath(root), next)
+          // 写覆盖层而不是合并结果：把合并值固化进项目文件会让全局默认永远失效。
+          const next = await saveConfigPatch(root, { autoContinueWithoutTask: args.action === 'resume' })
           const commit = await commitPathsToBranch(root, MEMORY_BRANCH, ['.pdsh'], `pdsh: ${args.action} session continuation`)
           return JSON.stringify(
             {
@@ -2761,16 +2815,16 @@ export function createTools(ctx) {
         }
 
         if (action === 'budget') {
-          const next = { ...config }
-          if (typeof args.seeds === 'string') next.roamSeeds = args.seeds
-          if (Number.isFinite(Number(args.seedsPerRound))) next.roamSeedsPerRound = Math.max(1, Math.floor(Number(args.seedsPerRound)))
-          if (Number.isFinite(Number(args.requestsPerDay))) next.roamRequestsPerDay = Math.max(1, Math.floor(Number(args.requestsPerDay)))
-          if (Number.isFinite(Number(args.bytesPerDay))) next.roamBytesPerDay = Math.max(1024, Math.floor(Number(args.bytesPerDay)))
-          if (Number.isFinite(Number(args.deepBudgetPerDay))) next.roamDeepBudgetPerDay = Math.max(0, Math.floor(Number(args.deepBudgetPerDay)))
-          if (typeof args.deepEnabled === 'boolean') next.roamDeepEnabled = args.deepEnabled
-          next.updatedAt = nowIso()
-          await writeJson(configPath(root), next)
-          return JSON.stringify({ ok: true, saved: true, ...roamStatus(root, next, await readRoamStore(root)) }, null, 2)
+          // 写覆盖层而不是合并结果：roam 预算改动只落项目自己的键。
+          const patch = {}
+          if (typeof args.seeds === 'string') patch.roamSeeds = args.seeds
+          if (Number.isFinite(Number(args.seedsPerRound))) patch.roamSeedsPerRound = Math.max(1, Math.floor(Number(args.seedsPerRound)))
+          if (Number.isFinite(Number(args.requestsPerDay))) patch.roamRequestsPerDay = Math.max(1, Math.floor(Number(args.requestsPerDay)))
+          if (Number.isFinite(Number(args.bytesPerDay))) patch.roamBytesPerDay = Math.max(1024, Math.floor(Number(args.bytesPerDay)))
+          if (Number.isFinite(Number(args.deepBudgetPerDay))) patch.roamDeepBudgetPerDay = Math.max(0, Math.floor(Number(args.deepBudgetPerDay)))
+          if (typeof args.deepEnabled === 'boolean') patch.roamDeepEnabled = args.deepEnabled
+          const next = await saveConfigPatch(root, patch)
+          return JSON.stringify({ ok: true, saved: true, ...roamStatus(root, { ...config, ...next }, await readRoamStore(root)) }, null, 2)
         }
 
         if (action === 'run') {
@@ -2794,6 +2848,68 @@ export function createTools(ctx) {
         }
 
         return JSON.stringify({ ok: false, reason: `未知 action：${action}`, actions: ['status', 'run', 'deep', 'budget'] })
+      },
+    },
+    {
+      name: 'pdsh_ui_studio',
+      description:
+        '能力增强（默认关）：大模型 UI 制作与验证——把结构化 JSON 规格交给确定性代码渲染成目标框架源码，再用结构化规则与可选 DOM/a11y 探针验证，默认不截图。action=build 生成并校验（spec 为对象或 JSON 字符串）；action=verify 只验证已有 HTML/spec；审美增强（18 份开源 UI 设计优化 skill，索引在 `prompts/ui-design/INDEX.md`）融合在结构化规格里，给出设计指引并识别 AI 模板脸与 Web Interface Guidelines 反模式（只提醒不拦）。action=status 看配置。render 选目标框架 html/qml/flutter/tkinter（默认 html，同一份规格可出多端）；结构检查含重复 id、button/input 标签、img alt、链接协议、标题层级、对比度、点击目标与视口适配，与框架无关。只有 html 目标在 dom=true 时经 CDP 做真实 DOM/a11y 求值；runtime=true 时再把源码交给目标框架真实工具链（qmllint / PyQt6 加载 / py_compile / dart analyze），缺工具如实报 unavailable。全程不截图。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'build（默认）| verify | status' },
+          root: { type: 'string' },
+          spec: { description: '结构化 UI 规格：对象或 JSON 字符串' },
+          html: { type: 'string', description: 'verify 时待检的 HTML 文档' },
+          render: { type: 'string', enum: [...RENDER_TARGETS], description: '目标框架：html | qml | flutter | tkinter（默认 html）' },
+          dom: { type: 'boolean', description: '覆盖 uiStudioDom：仅 html 目标经 CDP 做真实 DOM/a11y 检查（不截图）' },
+          runtime: { type: 'boolean', description: '把生成的源码交给目标框架真实工具链跑一遍（qml→qmllint+PyQt6 加载 / tkinter→py_compile / flutter→dart analyze）；缺工具如实报 unavailable' },
+          target: { type: 'string', description: 'CDP 目标页 id / url / title 子串；省略取第一个 page' },
+          host: { type: 'string', description: 'CDP 主机，默认 127.0.0.1' },
+          port: { type: 'number', description: 'CDP 端口，默认 9222' },
+        },
+      },
+      output,
+      execute: async (args, exec) => {
+        const root = args.root ? path.resolve(args.root) : await sessionRoot(ctx, exec)
+        const config = root ? await loadConfig(root) : {}
+        const action = String(args.action ?? 'build')
+        const render = args.render ?? 'html'
+        if (action === 'status') {
+          return JSON.stringify({ ok: true, enabled: config.uiStudioEnabled === true, dom: config.uiStudioDom === true, aesthetic: config.uiStudioAesthetic !== false, targets: RENDER_TARGETS, runtime: await runtimeAvailability(), screenshot: false }, null, 2)
+        }
+        if (config.uiStudioEnabled !== true) {
+          return JSON.stringify({ ok: false, reason: '能力增强没开（uiStudioEnabled=false）：设置页「能力增强 → 大模型 UI 制作与验证」先打开' })
+        }
+        let evaluate
+        const useDom = render === 'html' && (typeof args.dom === 'boolean' ? args.dom : config.uiStudioDom === true)
+        if (useDom) {
+          const listed = await listTargets({ host: args.host, port: args.port })
+          if (!listed.ok) return JSON.stringify({ ok: false, reason: '连不上 CDP，无法做 DOM/a11y 验证：' + listed.error })
+          const picked = pickTarget(listed.targets, args.target)
+          if (!picked) return JSON.stringify({ ok: false, reason: '没找到 CDP 目标页：' + (args.target ?? '(默认第一个 page)') })
+          evaluate = async (expression) => {
+            const evaluated = await evaluateExpression(picked.webSocketDebuggerUrl, expression, { timeoutMs: 15000 })
+            if (!evaluated.ok) throw new Error(evaluated.error)
+            return evaluated.value
+          }
+        }
+        if (action === 'verify' && typeof args.html === 'string') {
+          const result = await verifyUiSpec(args.html, { evaluate })
+          return JSON.stringify({ ok: result.ok, errors: result.errors, warnings: result.warnings, checks: result.checks, static: result.static, dom: result.dom, screenshot: false }, null, 2)
+        }
+        if (!args.spec) return JSON.stringify({ ok: false, reason: action === 'verify' ? 'verify 需要 spec 或 html' : 'build 需要 spec' })
+        const result = await verifyUiTarget(args.spec, { target: render, evaluate })
+        // runtime=true 时把源码交给目标框架的真实工具链（qmllint / py_compile / dart analyze）
+        const runtimeRequested = typeof args.runtime === 'boolean' ? args.runtime : config.uiStudioRuntime === true
+        const runtime = runtimeRequested && result.code
+          ? await probeRuntime({ code: result.code, target: render })
+          : null
+        const aesthetic = config.uiStudioAesthetic === false
+          ? null
+          : { enabled: true, skill: 'prompts/ui-design/INDEX.md', skills: 18, check: UI_STUDIO_AESTHETIC_POLICY }
+        return JSON.stringify({ ok: result.ok, target: result.target, language: result.language, spec: result.spec, code: result.code, document: result.document, html: result.target === 'html' ? result.code : null, stats: result.stats, errors: result.errors, warnings: result.warnings, checks: result.checks, dom: result.dom, aesthetic, runtime, screenshot: false }, null, 2)
       },
     },
     {
@@ -4035,7 +4151,7 @@ export function createTools(ctx) {
             if (!mode) {
               return JSON.stringify({ ok: false, reason: `no mode ${args.name}`, modes: await listModes(root) }, null, 2)
             }
-            await writeJson(configPath(root), { ...config, mode: mode.id, updatedAt: nowIso() })
+            await saveConfigPatch(root, { mode: mode.id })
             await refreshPrompt(root)
           }
           const config2 = await loadConfig(root)
@@ -4070,7 +4186,7 @@ export function createTools(ctx) {
           if (args.maxTokens !== undefined) patch.modelMaxTokens = Number(args.maxTokens)
           if (args.reasoningEffort !== undefined) patch.modelReasoningEffort = String(args.reasoningEffort ?? '')
           if (!Object.keys(patch).length) return JSON.stringify({ ok: false, reason: 'nothing to change; pass temperature/topP/maxTokens/reasoningEffort or reset:true' })
-          await writeJson(configPath(root), { ...config, ...patch, updatedAt: nowIso() })
+          await saveConfigPatch(root, patch)
           await refreshPrompt(root)
           const cached = promptCache.get(keyOf(root))
           return JSON.stringify({ ok: true, params: cached?.params ?? {}, source: cached?.source ?? 'none' }, null, 2)
@@ -5143,6 +5259,11 @@ const sectionBudget = (memoryText, config = {}, relay = null) => {
   }
   if (config.codingMode !== false) {
     list.push({ name: 'powerdsh:coding', order: 16, chars: CODING_POLICY.length, tokens: sectionTokens(CODING_POLICY) })
+    if (config?.uiStudioEnabled === true) {
+      const aesthetic = config?.uiStudioAesthetic !== false ? UI_STUDIO_AESTHETIC_POLICY : ''
+      const text = [UI_STUDIO_POLICY, aesthetic].filter(Boolean).join('\n\n')
+      list.push({ name: 'powerdsh:ui-studio', order: 18, chars: text.length, tokens: sectionTokens(text) })
+    }
   }
   if (config.research !== false) {
     list.push({ name: 'powerdsh:learning', order: 17, chars: LEARNING_POLICY.length, tokens: sectionTokens(LEARNING_POLICY) })
@@ -5152,6 +5273,10 @@ const sectionBudget = (memoryText, config = {}, relay = null) => {
   }
   if (config.craftPrompts !== false && relay?.craft) {
     list.push({ name: 'powerdsh:craft', order: 241, chars: relay.craft.length, tokens: sectionTokens(relay.craft) })
+  }
+  // 强制会议室与工单（meetingEnforce，设置页「附加功能」）：开=计入预算，关=不占。
+  if (relay?.meetingEnforce) {
+    list.push({ name: 'powerdsh:meeting-enforce', order: 242, chars: relay.meetingEnforce.length, tokens: sectionTokens(relay.meetingEnforce) })
   }
   // 工作台与待办每轮最易变：单独计在 order 260（记忆段之后、最尾部），变化时不打断前面的缓存前缀。
   if (relay?.workbench || relay?.todo) {
@@ -7449,9 +7574,10 @@ async function refreshRelay(root) {
       workflows: workflowIndexSection(workflows),
       todo: todoSection(items),
       workbench: workbenchSection({ meetings, tickets, globalNodes: globalIndex.length, blindSpots: blind }),
+      meetingEnforce: config.meetingEnforce === true ? MEETING_ENFORCE_POLICY : '',
     })
   } catch {
-    relayCache.set(keyOf(root), { rules: '', craft: '', workflows: '', todo: '', workbench: '' })
+    relayCache.set(keyOf(root), { rules: '', craft: '', workflows: '', todo: '', workbench: '', meetingEnforce: '' })
     learningCache.set(keyOf(root), { nodes: 0, live: 0, superseded: 0, consolidated: 0, autoConsolidated: 0, blindSpots: [] })
   }
 }
@@ -7660,6 +7786,31 @@ export function wire(ctx, config = {}) {
     })
   }
 
+  // 强制会议室与工单（meetingEnforce，设置页「附加功能」）：开=注入硬性流程段，
+  // 关=空段。开关改了之后下一次 refreshRelay 重算缓存，注入段随之出现/消失，不用重启。
+  ctx.inject(['systemPrompt'], (child) => {
+    child.effect(() =>
+      child.systemPrompt.section({
+        name: 'powerdsh:meeting-enforce',
+        order: 242,
+        text: (context) => {
+          try {
+            const root = resolveRootSync(context)
+            if (!root) return ''
+            const cached = relayCache.get(keyOf(root))
+            if (!cached) {
+              void refreshRelay(root)
+              return ''
+            }
+            return cached.meetingEnforce ?? ''
+          } catch {
+            return ''
+          }
+        },
+      }),
+    )
+  })
+
   // 工作台与待办（每轮最易变，order 260 排在记忆段之后）：动态状态放最尾部，
   // 变化时不再打断静态前缀与记忆目录的缓存（缓存友好化）。
   if (config?.relayTodos !== false || config?.workbench !== false) {
@@ -7713,6 +7864,23 @@ export function wire(ctx, config = {}) {
       child.effect(() => child.systemPrompt.section({ name: 'powerdsh:coding', order: 16, text: CODING_POLICY }))
     })
   }
+
+  // 能力增强：大模型 UI 制作与验证（默认关）。开着时，做界面走结构化规格 +
+  // 代码渲染 + 自动验证，而不是让模型手写整页 HTML 或凭感觉画图。
+  if (config?.uiStudioEnabled === true) {
+    ctx.inject(['systemPrompt'], (child) => {
+      child.effect(() =>
+        child.systemPrompt.section({
+          name: 'powerdsh:ui-studio',
+          order: 18,
+          text: [UI_STUDIO_POLICY, config?.uiStudioAesthetic !== false ? UI_STUDIO_AESTHETIC_POLICY : ''].filter(Boolean).join('\n\n'),
+        }),
+      )
+    })
+  }
+
+  // 审美增强是「能力增强」的第一个子项，默认开：结构验证之外，一并注入
+  // frontend-design 的设计指引并做 AI 模板脸识别。
 
   // 学习面：盲区先看、没命中先研究、网页是不可信数据（默认开）。
   if (config?.research !== false) {

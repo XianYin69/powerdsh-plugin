@@ -164,6 +164,10 @@ export const DEFAULT_CONFIG = {
   blindSpotDays: 90,
   // 求解（L3）：任务执行时联网拓扑解空间。关掉后 pdsh_search {mode:"solve"} 直接拒绝，不联网。
   research: true,
+  // 强制使用会议室（附加功能，默认关）：开启后注入硬性流程段——规划/取舍/重大动作
+  // 必须先 pdsh_multimind / pdsh_meeting 开会收敛决议，行动项一律 pdsh_ticket 派单跟踪；
+  // 未收敛的会议与未完成工单不算收尾。纯提示层强制，不拦工具、不拦收尾。
+  meetingEnforce: false,
   // ── 网络漫游（附加功能，默认全关）──
   // 常驻循环：纯 HTTP 搜索抓取 + 机械抽取写记忆节点，不花模型钱；只有过关的
   // 少数命中才排队深挖，交给 Agent 深读一轮。整套机制自带每日请求/字节/深挖
@@ -183,6 +187,13 @@ export const DEFAULT_CONFIG = {
   roamBytesPerDay: 2 * 1024 * 1024, // 每日抓取字节预算
   roamDeepEnabled: false, // 深挖总开关（交给 Agent 深读，会花模型钱；默认关）
   roamDeepBudgetPerDay: 3, // 深挖每日条数（独立于搜索/抓取预算的花费上限）
+  // ── 能力增强：大模型 UI 制作与验证（默认关，结构化 → 代码 → DOM/a11y 验证）──
+  // 让模型用结构化 JSON 规格描述界面，由确定性代码渲染成 HTML，再用静态规则
+  // 与可选的真实 DOM/a11y 探针验证；默认不截图，截图只作人工兜底。
+  uiStudioEnabled: false,
+  uiStudioDom: false, // 默认只跑离线静态验证；打开才经 CDP 连已开浏览器做 DOM/a11y 求值
+  uiStudioAesthetic: true,
+  uiStudioRuntime: false, // 把生成的源码交给目标框架真实工具链（qmllint / py_compile / dart analyze），默认关 // 审美增强（frontend-design skill）：结构化渲染时同时识别 AI 模板脸并注入审美规则
   // ── 过程时间线 ──
   // 只追加的事件流水（.pdsh/timeline.jsonl）：改了哪些文件、跑了什么命令、踩了
   // 什么错、何时拍板、何时收尾。全部本地、只读，写盘前脱敏。
@@ -771,7 +782,10 @@ export async function validateProject(root) {
   }
   if (!(await hasCommits(root))) return { ok: false, issues: ['empty-repo'] }
   const cfg = await readJson(configPath(root), null)
-  return { ok: true, issues: [], authorized: Boolean(cfg?.enabled), config: cfg }
+  // authorized = 项目已接管（有配置文件）且没有被显式关掉。覆盖层种子不含
+  // enabled（默认 true），所以只看合并值会把未接管仓库误判成已授权。
+  const merged = await loadConfig(root)
+  return { ok: true, issues: [], authorized: Boolean(cfg) && merged.enabled !== false, config: cfg }
 }
 
 /**
@@ -802,6 +816,54 @@ export async function worktreeMainRoot(root) {
   return ok ? main : null
 }
 
+/** 全局层不下发的键：启用状态、授权、备份路径与插件选择是每个仓库自己的事实。 */
+const GLOBAL_CONFIG_DENY = ['enabled', 'autoAuthorize', 'backupDir', 'backupPluginNames']
+/** 配置文件里的记账键：不参与「覆盖」语义。 */
+const CONFIG_BOOKKEEPING = ['createdAt', 'updatedAt', 'configLayer']
+
+/**
+ * 只读某个作用域自己落盘的那份（不含默认值、不做上层合并）。
+ * config.save 的写基底用它：把合并结果写回会把全局值固化进项目文件，
+ * 项目从此永远盖住全局——这是「设置改一次只落一个项目」的根源之一。
+ */
+export async function readRawConfig(root) {
+  const scoped = (await worktreeMainRoot(root).catch(() => null)) ?? root
+  return (await readJson(configPath(scoped), null)) ?? {}
+}
+
+/**
+ * 项目层只保留「显式覆盖」。configLayer:2 的文件整份都是覆盖；
+ * 老脚手架写满全量默认值的快照按「与 DEFAULT 不同 = 覆盖」读，
+ * 等于默认值的键回落到全局/默认层——否则全量快照会把全局设置整片盖回去。
+ */
+export function projectOverrides(raw) {
+  const overridesOnly = raw?.configLayer === 2
+  const overrides = {}
+  for (const [key, value] of Object.entries(raw ?? {})) {
+    if (CONFIG_BOOKKEEPING.includes(key)) continue
+    if (overridesOnly) {
+      overrides[key] = value
+      continue
+    }
+    if (!(key in DEFAULT_CONFIG)) {
+      overrides[key] = value // 旧版残留键原样保留（doctor 负责点名）
+      continue
+    }
+    if (JSON.stringify(value) !== JSON.stringify(DEFAULT_CONFIG[key])) overrides[key] = value
+  }
+  return overrides
+}
+
+/** 把 patch 写进某作用域自己的覆盖层（不掺全局/默认值），返回写入后的文件内容。 */
+export async function saveConfigPatch(root, patch) {
+  const raw = await readRawConfig(root)
+  const next = { ...(isGlobalScope(root) ? { ...raw } : projectOverrides(raw)), ...(patch ?? {}) }
+  if (!isGlobalScope(root)) next.configLayer = 2
+  next.updatedAt = nowIso()
+  await writeJson(configPath(root), next)
+  return next
+}
+
 export async function loadConfig(root) {
   // 任务 worktree 读主项目的配置：设置页改一次要在这条会话里立刻生效，
   // 而不是等 worktree 快照更新（它永远不会更新）。
@@ -810,7 +872,18 @@ export async function loadConfig(root) {
   // 全局作用域没有「项目授权」这回事：它一存在就是启用状态，
   // 否则全局记忆/提示词会被项目的 enabled:false 语义误伤。
   if (isGlobalScope(root)) return { ...DEFAULT_CONFIG, ...(cfg ?? {}), enabled: cfg?.enabled !== false }
-  return { ...DEFAULT_CONFIG, ...(cfg ?? {}) }
+  // 分层合并：DEFAULT ← 全局默认（~/.dsh/powerdsh/config.json）← 项目覆盖。
+  // 全局层只认 DEFAULT_CONFIG 里已有的键、类型对得上的值；deny 名单里的键是
+  // 每个仓库自己的事实，不随全局下发。
+  const globalRaw = await readJson(configPath(GLOBAL_SCOPE), null)
+  const inherited = {}
+  for (const [key, value] of Object.entries(globalRaw ?? {})) {
+    if (GLOBAL_CONFIG_DENY.includes(key)) continue
+    if (!(key in DEFAULT_CONFIG)) continue
+    if (typeof value !== typeof DEFAULT_CONFIG[key]) continue
+    inherited[key] = value
+  }
+  return { ...DEFAULT_CONFIG, ...inherited, ...projectOverrides(cfg) }
 }
 
 export async function loadState(root) {

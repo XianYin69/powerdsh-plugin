@@ -38,8 +38,13 @@ export function planMerges(nodes) {
   const plan = []
   for (const [key, group] of groups) {
     if (group.length < 2) continue
-    // 最新的留下（created 是 ISO 字符串，可直接比较）。
-    const sorted = [...group].sort((a, b) => String(b.created ?? '').localeCompare(String(a.created ?? '')))
+    // 最新的留下（created 是 ISO 字符串，可直接比较）。同一毫秒创建的两条
+    // created 完全相同，只按 created 排序会让 keeper 变成 loadIndex 的原始顺序
+    // （id 升序）——实测同一轮里写两条节点必然同毫秒，keeper 就落在较旧的那条上。
+    // 所以二级键用 id 倒序：id 前缀带日期，新的自然赢。
+    const sorted = [...group].sort(
+      (a, b) => String(b.created ?? '').localeCompare(String(a.created ?? '')) || String(b.id ?? '').localeCompare(String(a.id ?? '')),
+    )
     plan.push({ key, keeper: sorted[0], merged: sorted.slice(1) })
   }
   return plan

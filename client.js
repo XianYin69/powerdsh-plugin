@@ -671,6 +671,18 @@ function pdshIssueOptions(list) {
 var PDSH_SOUND_EVENTS = ['turn-complete', 'issue', 'decision', 'consent', 'task-done', 'error']
 var PDSH_SOUND_PRESETS = ['chime', 'bell', 'click', 'pop', 'custom', 'none']
 
+/** 能力增强：运行时校验可用性一行摘要（缺工具时如实说缺什么）。 */
+function pdshUiRuntimeLine(data) {
+  var rt = data && data.uiStudio && data.uiStudio.runtime
+  if (!rt) return ''
+  var parts = []
+  if (rt.qml && rt.qml.available) parts.push('QML · ' + (rt.qml.loadable ? 'qmllint + 加载' : 'qmllint'))
+  if (rt.tkinter && rt.tkinter.available) parts.push('Tkinter · py_compile')
+  if (rt.flutter && rt.flutter.available) parts.push('Flutter · dart analyze')
+  if (rt.html && rt.html.available) parts.push('HTML · CDP')
+  return parts.length ? '可用：' + parts.join(' / ') : '运行时：一个都没找到'
+}
+
 /** 默认勾选的事件：需要用户注意的时刻大多默认响，出错与拍板尤其不能静默。 */
 function pdshSoundDefaultKinds() {
   return {
@@ -794,6 +806,14 @@ function pdshSoundLoadLocal() {
 }
 function pdshSoundSaveLocal(local) {
   try { localStorage.setItem(pdshSoundLocalKey(), JSON.stringify(local)) } catch (error) { /* 无痕模式忽略 */ }
+}
+
+// 配置作用域记在浏览器本地：全局默认 or 仅本项目，跟随这个人而不是某个项目。
+function pdshLoadConfigScope() {
+  try { return localStorage.getItem('pdsh-config-scope') === 'global' ? 'global' : 'project' } catch (error) { return 'project' }
+}
+function pdshSaveConfigScope(scope) {
+  try { localStorage.setItem('pdsh-config-scope', scope === 'global' ? 'global' : 'project') } catch (error) { /* 无痕模式忽略 */ }
 }
 
 window.__ModuleLoader__.load({
@@ -976,6 +996,8 @@ window.__ModuleLoader__.load({
       'settings.computerHint': '装了 computer-use 插件时注入「先读文本后截图」的规则；最近有过桌面活动才展开成完整段，没有桌面任务时几乎不占 token。',
       'settings.computerBudget': '桌面截图预算',
       'settings.computerBudgetHint': '一段桌面任务允许的截图张数；超出先问人。',
+      'settings.section.overview': '概况',
+      'settings.section.desktop': '桌面更新',
       'settings.groupProject': '项目与任务',
       'settings.groupMemory': '记忆与注入',
       'settings.groupAutoConsolidate': '记忆自动合并（关联小点 → 大点）',
@@ -1094,6 +1116,11 @@ window.__ModuleLoader__.load({
       'settings.roamDeepBudgetShort': '每日上限',
       'settings.roamDeepCompactHint': '把过关的少数命中交给 Agent 深读一轮（新建会话）。只有这一步花模型钱。',
       'settings.groupAuto': '自动回归与预算',
+      'settings.groupMeetingEnforce': '强制使用会议室',
+      'settings.meetingEnforce': '强制会议室与工单',
+      'settings.meetingEnforceOn': '开：规划必须先开会、行动项必须派工单',
+      'settings.meetingEnforceOff': '关',
+      'settings.meetingEnforceHint': '开启后注入硬性流程：方案取舍/重大动作先 pdsh_multimind 或 pdsh_meeting 开会收敛决议，行动项一律 pdsh_ticket 派单跟踪并走完状态机；未收敛的会议与工单不算收尾。一句话能改完的小活可以直接做。',
       'settings.autoRegEnabled': '自动回归（人在回路旁）',
       'settings.autoRegEnabledHint': '人设目标与满意判据，模型自己跑判据 → 修正 → 再跑，不逐轮要人确认；僵局时停下交卡拍板，不自动回滚、不删数据。默认关。',
       'settings.autoRegCommand': '满意判据命令',
@@ -1128,6 +1155,15 @@ window.__ModuleLoader__.load({
       'settings.autoDigestLast': '上次摘要',
       'settings.autoRemain': '余',
       'settings.roamSeedsPlaceholder': '留空即可，话题自动从记忆找',
+      'settings.groupEnhance': '能力增强',
+      'settings.uiStudioEnabled': '大模型 UI 制作与验证',
+      'settings.uiStudioEnabledHint': '把界面写成结构化 JSON 规格，由确定性代码渲染成目标框架源码（HTML / QML / Flutter / Tkinter），再用结构化规则与 DOM/a11y 自动验证；默认不截图。用 pdsh_ui_studio 调用。',
+      'settings.uiStudioDom': '真实 DOM / a11y 验证（CDP，不截图）',
+      'settings.uiStudioDomHint': '默认关 = 只跑离线静态验证（零外部依赖、零像素）；打开后才经 CDP 连本机已开浏览器做 DOM/a11y 求值，仍然不截图。',
+      'settings.uiStudioAesthetic': '审美增强（18 份开源 UI 设计优化 skill）',
+      'settings.uiStudioRuntime': '运行时校验（交给目标框架真实工具链）',
+      'settings.uiStudioRuntimeHint': '默认关 = 零外部进程。打开后 build 会把源码真跑一遍：QML→qmllint+PyQt6 无头加载、Tkinter→py_compile、Flutter→dart analyze；缺工具如实报 unavailable，绝不把没跑成说成通过。仍然不截图。',
+      'settings.uiStudioAestheticHint': '融合 18 份开源 UI 设计优化 skill（frontend-design / web-design-guidelines / impeccable / taste-skill / apple-design / design-system 等）：注入设计指引并识别 AI 模板脸、Web Interface Guidelines 反模式；只提醒不拦，用户点名的方向优先。',
       'settings.groupDesktop': '桌面更新',
       'settings.rulesTokens': '规则预算（tokens）',
       'settings.rulesTokensHint': '.pdsh/rules/*.md 与模式级规则合并后的注入上限，超出按行截断。',
@@ -1222,6 +1258,12 @@ window.__ModuleLoader__.load({
       'settings.continueScoreNoData': '样本还不够',
       'settings.maxRounds': '单任务续推上限（轮）',
       'settings.projects': '已授权项目',
+      'settings.configScope': '配置作用域',
+      'settings.configScopeProject': '仅本项目',
+      'settings.configScopeGlobal': '全局默认',
+      'settings.configScopeProjectHint': '改动只写入当前项目的 .pdsh/config.json',
+      'settings.configScopeGlobalHint': '改动写入 ~/.dsh/powerdsh/config.json，所有项目跟随；本项目里单独设置过的键仍以项目为准',
+      'settings.projectsCount': '{n} 个',
       'settings.ok': '已授权',
       'settings.refused': '被拒绝',
       'settings.running': '处理中…',
@@ -1434,6 +1476,8 @@ window.__ModuleLoader__.load({
       'settings.computerHint': 'When the computer-use plugin is installed, inject the text-first rule; the full section only appears while desktop work is recent.',
       'settings.computerBudget': 'Screenshot budget',
       'settings.computerBudgetHint': 'Shots allowed for one desktop run; over budget it asks first.',
+      'settings.section.overview': 'Overview',
+      'settings.section.desktop': 'Desktop update',
       'settings.groupProject': 'Project and tasks',
       'settings.groupMemory': 'Memory and injection',
       'settings.groupAutoConsolidate': 'Auto-consolidate memory (small points → big points)',
@@ -1552,6 +1596,11 @@ window.__ModuleLoader__.load({
       'settings.roamDeepBudgetShort': 'Daily cap',
       'settings.roamDeepCompactHint': 'Hands a few qualifying hits to an Agent for one deep-read turn (new session). Only this step spends model money.',
       'settings.groupAuto': 'Auto regression & budget',
+      'settings.groupMeetingEnforce': 'Enforce meeting room',
+      'settings.meetingEnforce': 'Enforce meeting room & tickets',
+      'settings.meetingEnforceOn': 'On: meetings before planning, tickets for actions',
+      'settings.meetingEnforceOff': 'Off',
+      'settings.meetingEnforceHint': 'When on, a hard process section is injected: planning and trade-offs must open a meeting first (pdsh_multimind / pdsh_meeting), action items must be dispatched as tickets (pdsh_ticket) and walked to done; open meetings and unfinished tickets block wrap-up. Trivial one-line fixes may skip the meeting.',
       'settings.autoRegEnabled': 'Auto regression (human in the loop)',
       'settings.autoRegEnabledHint': 'You set the goal and satisfaction criteria; the model runs the check → revises → re-runs without per-round confirmation. Stops with a decision card on a deadlock; never rolls back or deletes data. Off by default.',
       'settings.autoRegCommand': 'Satisfaction criteria command',
@@ -1586,6 +1635,15 @@ window.__ModuleLoader__.load({
       'settings.autoDigestLast': 'Last digest',
       'settings.autoRemain': 'left',
       'settings.roamSeedsPlaceholder': 'Leave empty — topics come from memory automatically',
+      'settings.groupEnhance': 'Capability boost',
+      'settings.uiStudioEnabled': 'LLM UI build & verification',
+      'settings.uiStudioEnabledHint': 'Describe the interface as a structured JSON spec, render it with deterministic code to HTML / QML / Flutter / Tkinter, then verify with structural rules and DOM/a11y checks. No screenshots by default. Call via pdsh_ui_studio.',
+      'settings.uiStudioDom': 'Live DOM / a11y verification (CDP, no screenshots)',
+      'settings.uiStudioDomHint': 'Off by default = offline static verification only (zero external deps, zero pixels). Turn on to evaluate DOM/a11y in an already-open local browser over CDP; still no screenshots.',
+      'settings.uiStudioAesthetic': 'Aesthetic boost (18 open-source UI design skills)',
+      'settings.uiStudioRuntime': 'Runtime verification (real toolchains)',
+      'settings.uiStudioRuntimeHint': 'Off by default = zero external processes. When on, build runs the source through the real toolchain: QML→qmllint + headless PyQt6 load, Tkinter→py_compile, Flutter→dart analyze. Missing tools report unavailable, never a fake pass. Still no screenshots.',
+      'settings.uiStudioAestheticHint': 'Blends 18 open-source UI design skills (frontend-design / web-design-guidelines / impeccable / taste-skill / apple-design / design-system, etc.): injects design guidance and flags AI template looks and Web Interface Guidelines anti-patterns. Warns, never blocks; a direction the user named wins.',
       'settings.groupDesktop': 'Desktop update',
       'settings.rulesTokens': 'Rules budget (tokens)',
       'settings.rulesTokensHint': 'Injection cap for the merged .pdsh/rules/*.md and mode rules; overflow is cut by line.',
@@ -1680,6 +1738,12 @@ window.__ModuleLoader__.load({
       'settings.autoCloseTaskHint': 'When a task is still open and a clean turn explicitly declares nothing left to do, have the model call pdsh_task_done (distill + commit) instead of leaving the task dangling forever. Asked once per task.',
       'settings.maxRounds': 'Auto-continue rounds per task',
       'settings.projects': 'Authorized projects',
+      'settings.projectsCount': '{n} projects',
+      'settings.configScope': 'Config scope',
+      'settings.configScopeProject': 'This project',
+      'settings.configScopeGlobal': 'Global default',
+      'settings.configScopeProjectHint': "Changes write this project's .pdsh/config.json only",
+      'settings.configScopeGlobalHint': "Changes write ~/.dsh/powerdsh/config.json and every project follows; keys this project set explicitly still win",
       'settings.ok': 'Authorized',
       'settings.refused': 'Refused',
       'settings.running': 'Working…',
@@ -2232,56 +2296,127 @@ window.__ModuleLoader__.load({
      */
     function Fold(props) {
       var openState = React.useState(props.defaultOpen === true)
-      var open = openState[0]
+      var open = props.forceOpen === true ? true : openState[0]
       var setOpen = openState[1]
       return h(
         'div',
-        { style: { borderTop: '1px solid ' + C.line, marginTop: 10, paddingTop: 2 } },
-        h(
-          'button',
-          {
-            type: 'button',
-            'aria-expanded': open ? 'true' : 'false',
-            onClick: function () {
-              setOpen(!open)
-            },
-            style: {
-              width: '100%',
-              display: 'flex',
-              alignItems: 'baseline',
-              gap: 8,
-              background: 'transparent',
-              border: 'none',
-              padding: '8px 0',
-              cursor: 'pointer',
-              textAlign: 'left',
-              color: C.text,
-            },
-          },
-          h('span', { style: { fontSize: 12, fontWeight: 600, flex: 'none' } }, (open ? '▾ ' : '▸ ') + props.title),
-          props.summary ? h('span', { style: { fontSize: 11, color: C.sub, minWidth: 0 } }, props.summary) : null,
-        ),
-        open ? h('div', { style: { paddingBottom: 6 } }, props.children) : null,
+        { style: { borderTop: props.forceOpen ? 'none' : '1px solid ' + C.line, marginTop: props.forceOpen ? 0 : 10, paddingTop: props.forceOpen ? 0 : 2 } },
+        props.forceOpen
+          ? h(
+              'div',
+              { style: { display: 'flex', alignItems: 'baseline', gap: 8, padding: '14px 0 6px' } },
+              props.title ? h('span', { style: { fontSize: 12, fontWeight: 600, color: C.sub, flex: 'none' } }, props.title) : null,
+              props.summary ? h('span', { style: { fontSize: 11, color: C.sub, minWidth: 0 } }, props.summary) : null,
+            )
+          : h(
+              'button',
+              {
+                type: 'button',
+                'aria-expanded': open ? 'true' : 'false',
+                onClick: function () {
+                  setOpen(!open)
+                },
+                style: {
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  gap: 8,
+                  background: 'transparent',
+                  border: 'none',
+                  padding: '8px 0',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  color: C.text,
+                },
+              },
+              h('span', { style: { fontSize: 12, fontWeight: 600, flex: 'none' } }, (open ? '▾ ' : '▸ ') + props.title),
+              props.summary ? h('span', { style: { fontSize: 11, color: C.sub, minWidth: 0 } }, props.summary) : null,
+            ),
+        open ? h('div', { style: { paddingBottom: props.forceOpen ? 4 : 6 } }, props.children) : null,
       )
     }
 
-    /** 分组标记：只是把扁平的孩子列表切开，本身不渲染。 */
-    function foldMark(title, summary, defaultOpen) {
-      return { __pdshFold: { title: title, summary: summary, defaultOpen: defaultOpen === true } }
+    /**
+     * 分组标记：只是把扁平的孩子列表切开，本身不渲染。
+     * nested=true 表示分组内部的子折叠，在双栏设置页里仍保持可折叠。
+     */
+    function foldMark(title, summary, defaultOpen, nested) {
+      return { __pdshFold: { title: title, summary: summary, defaultOpen: defaultOpen === true, nested: nested === true } }
     }
 
-    /** 按标记把扁平孩子列表切成若干可折叠分组。 */
-    function foldGroups(children) {
-      var out = []
-      var current = null
+    /** 小节标记：把孩子列表切成顶部导航的若干小节。 */
+    var pdshSectionMarks = []
+    function sectionMark(id, title) {
+      return { __pdshSection: { id: id, title: title } }
+    }
+    function __pdshSectionMark(id, title) { return sectionMark(id, title) }
+
+    /** 展平条件分支产生的嵌套数组，过滤空值。 */
+    function flattenChildren(children, out) {
+      var result = out || []
       for (var i = 0; i < children.length; i += 1) {
         var child = children[i]
+        if (child === null || child === undefined || child === false) continue
+        if (Array.isArray(child)) flattenChildren(child, result)
+        else result.push(child)
+      }
+      return result
+    }
+
+    /** 按小节标记把孩子列表切成 {id, title, items}。 */
+    function pdshSectionBlocks(children) {
+      var flat = flattenChildren(children)
+      var out = []
+      var current = { id: 'overview', title: '', items: [] }
+      for (var i = 0; i < flat.length; i += 1) {
+        var child = flat[i]
+        if (child && child.__pdshSection) {
+          if (current.items.length) out.push(current)
+          current = { id: String(child.__pdshSection.id), title: child.__pdshSection.title, items: [] }
+          continue
+        }
+        if (child && (child.__pdshFold || child.__pdshSection)) continue
+        current.items.push(child)
+      }
+      if (current.items.length) out.push(current)
+      return out
+    }
+
+    /** 按标记把扁平孩子列表切成若干分组；sectionMode 下外层常显、子折叠仍可点开。 */
+    function foldGroups(children, sectionMode) {
+      var flat = flattenChildren(children)
+      var out = []
+      var current = null
+      for (var i = 0; i < flat.length; i += 1) {
+        var child = flat[i]
         if (child && child.__pdshFold) {
+          if (sectionMode && child.__pdshFold.nested) {
+            if (!current) {
+              current = { meta: { title: '', summary: '', defaultOpen: true }, items: [] }
+              out.push(current)
+            }
+            // 收集紧随其后的控件，直到下一个 foldMark / sectionMark，生成真实子 Fold。
+            var subItems = []
+            var j = i + 1
+            for (; j < flat.length; j += 1) {
+              var next = flat[j]
+              if (next && (next.__pdshFold || next.__pdshSection)) break
+              subItems.push(next)
+            }
+            current.items.push(h(Fold, {
+              key: 'subfold-' + (child.__pdshFold.title || 'sub'),
+              title: child.__pdshFold.title,
+              summary: child.__pdshFold.summary,
+              defaultOpen: child.__pdshFold.defaultOpen,
+            }, subItems))
+            i = j - 1
+            continue
+          }
           current = { meta: child.__pdshFold, items: [] }
           out.push(current)
           continue
         }
-        if (child === null || child === undefined || child === false) continue
+        if (child && (child.__pdshFold || child.__pdshSection)) continue
         if (!current) {
           current = { meta: { title: '', summary: '', defaultOpen: true }, items: [] }
           out.push(current)
@@ -2300,6 +2435,7 @@ window.__ModuleLoader__.load({
               title: group.meta.title,
               summary: group.meta.summary,
               defaultOpen: group.meta.defaultOpen,
+              forceOpen: sectionMode === true,
             },
             group.items,
           )
@@ -3972,6 +4108,9 @@ window.__ModuleLoader__.load({
           var autoConsolidateBusyState = React.useState(false)
           var autoConsolidateBusy = autoConsolidateBusyState[0]
           var setAutoConsolidateBusy = autoConsolidateBusyState[1]
+          var sectionState = React.useState('overview')
+          var activeSection = sectionState[0]
+          var setActiveSection = sectionState[1]
 
           var backupsState = React.useState([])
           var backups = backupsState[0]
@@ -4026,6 +4165,15 @@ window.__ModuleLoader__.load({
           var pinnedRootState = React.useState(null)
           var pinnedRoot = pinnedRootState[0]
           var setPinnedRoot = pinnedRootState[1]
+          // 配置作用域：project = 改动只写本项目；global = 写全局默认
+          // （~/.dsh/powerdsh/config.json），所有没单独设置过的项目跟随。
+          var configScopeState = React.useState(pdshLoadConfigScope())
+          var configScope = configScopeState[0]
+          var setConfigScope = configScopeState[1]
+          function patchConfigScope(scope) {
+            setConfigScope(scope)
+            pdshSaveConfigScope(scope)
+          }
 
           var load = React.useCallback(function () {
             var params = pinnedRoot ? { root: pinnedRoot } : undefined
@@ -4071,7 +4219,9 @@ window.__ModuleLoader__.load({
           }, [load])
 
           var status = (data && data.status) || {}
-          var config = status.config || {}
+          // 全局模式下展示全局层（DEFAULT + 全局文件），保存也写全局；
+          // 项目模式下展示合并生效值（DEFAULT ← 全局 ← 项目覆盖）。
+          var config = (configScope === 'global' ? ((data && data.globalConfig) || {}) : status.config) || {}
           var projects = (data && data.projects) || []
           React.useEffect(function () {
             if (!pinnedRoot && status.root) setPinnedRoot(status.root)
@@ -4122,7 +4272,7 @@ window.__ModuleLoader__.load({
               setNotice(t('settings.noRoot'))
               return
             }
-            apiPost('config.save', Object.assign({ root: root }, patch))
+            apiPost('config.save', Object.assign({ root: root }, patch, configScope === 'global' ? { scope: 'global' } : {}))
               .then(function (result) {
                 if (result && result.ok === true) {
                   // 服务端把不认识的键放进 rejected 也照样返回 ok:true（HTTP 层永远 200）。
@@ -4299,9 +4449,8 @@ window.__ModuleLoader__.load({
           }
 
 
-          return h(
-            'div',
-            { style: { padding: '4px 2px', color: C.text, maxWidth: 720 } },
+          var content = [
+            __pdshSectionMark('overview', t('settings.section.overview')),
             h('h3', { style: { fontSize: 14, margin: '6px 0 10px' } }, t('settings.title')),
             row(
               t('settings.root'),
@@ -4412,6 +4561,16 @@ window.__ModuleLoader__.load({
                   h('div', null, t('settings.savingsHint')),
                 )
               : null,
+            row(
+              t('settings.configScope'),
+              h(
+                'div',
+                { style: { display: 'flex', gap: 6 } },
+                button(t('settings.configScopeProject'), function () { patchConfigScope('project') }, { primary: configScope === 'project' }),
+                button(t('settings.configScopeGlobal'), function () { patchConfigScope('global') }, { primary: configScope === 'global' }),
+              ),
+              configScope === 'global' ? t('settings.configScopeGlobalHint') : t('settings.configScopeProjectHint'),
+            ),
             root
               ? row(t('settings.autoAuthorize'), toggle(config.autoAuthorize !== false, function (value) {
                   saveConfig({ autoAuthorize: value })
@@ -4421,24 +4580,26 @@ window.__ModuleLoader__.load({
               ? row(
                   t('settings.projects'),
                   h(
-                    'div',
-                    { style: { display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' } },
-                    projects.map(function (project) {
-                      return h('div', { key: project.root, style: { fontSize: 11, color: C.sub } }, project.title + ' — ' + project.root)
-                    }),
+                    'details',
+                    { style: { fontSize: 11, color: C.sub, maxWidth: 300 } },
+                    h('summary', { style: { cursor: 'pointer' } }, t('settings.projectsCount', { n: projects.length })),
+                    h(
+                      'div',
+                      { style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6, textAlign: 'right' } },
+                      projects.map(function (project) {
+                        return h('div', { key: project.root, style: { overflowWrap: 'anywhere' } }, project.title + ' — ' + project.root)
+                      }),
+                    ),
                   ),
                 )
               : null,
+            __pdshSectionMark('project', t('settings.groupProject')),
             root
-              ? h(
-                  'div',
-                  null,
-                  ...foldGroups([
-                  foldMark(t('settings.groupProject'), null, true),
+              ? [
                   row(t('settings.autoCommit'), toggle(Boolean(config.autoCommit), function (value) {
                     saveConfig({ autoCommit: value })
                   })),
-                  foldMark(t('settings.groupMemory'), null, true),
+                  __pdshSectionMark(t('settings.groupMemory'), t('settings.groupMemory')),
                   row(t('settings.inject'), toggle(Boolean(config.injectEnabled), function (value) {
                     saveConfig({ injectEnabled: value })
                   })),
@@ -4448,7 +4609,7 @@ window.__ModuleLoader__.load({
                   row(t('settings.journal'), toggle(config.journalTurns !== false, function (value) {
                     saveConfig({ journalTurns: value })
                   }), t('settings.journalHint')),
-                  foldMark(t('settings.groupAutoConsolidate'), null, false),
+                  __pdshSectionMark(t('settings.groupAutoConsolidate'), t('settings.groupAutoConsolidate')),
                   row(t('settings.autoConsolidate'), toggle(config.autoConsolidate !== false, function (value) {
                     saveConfig({ autoConsolidate: value })
                   }), t('settings.autoConsolidateHint')),
@@ -4482,7 +4643,7 @@ window.__ModuleLoader__.load({
                   row(t('settings.qualityTaskOnly'), toggle(config.qualityOnlyWhenTask !== false, function (value) {
                     saveConfig({ qualityOnlyWhenTask: value })
                   }), t('settings.qualityTaskOnlyHint')),
-                  foldMark(t('settings.groupGuard'), null, false),
+                  __pdshSectionMark(t('settings.groupGuard'), t('settings.groupGuard')),
                   row(t('settings.guard'), toggle(config.systemGuard !== false, function (value) {
                     saveConfig({ systemGuard: value })
                   }), t('settings.guardHint')),
@@ -4507,7 +4668,7 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ systemGuardMaxDesktop: Math.floor(parsed) })
                   }, { width: 80 }), t('settings.guardHint2')),
-                  foldMark(t('settings.groupRepeat'), null, false),
+                  __pdshSectionMark(t('settings.groupRepeat'), t('settings.groupRepeat')),
                   row(t('settings.repeat'), toggle(config.repeatGuard !== false, function (value) {
                     saveConfig({ repeatGuard: value })
                   }), t('settings.repeatHint')),
@@ -4524,7 +4685,7 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ repeatRecoveryMaxRounds: Math.floor(parsed) })
                   }, { width: 80 })),
-                  foldMark(t('settings.groupRules'), null, false),
+                  __pdshSectionMark(t('settings.groupRules'), t('settings.groupRules')),
                   row(t('settings.rulesTokens'), input(String(config.rulesTokens || 900), function (value) {
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 100) saveConfig({ rulesTokens: Math.floor(parsed) })
@@ -4539,7 +4700,7 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 100) saveConfig({ globalMemoryTokens: Math.floor(parsed) })
                   }, { width: 90 })),
-                  foldMark(t('settings.groupCoding'), null, false),
+                  __pdshSectionMark(t('settings.groupCoding'), t('settings.groupCoding')),
                   row(t('settings.coding'), toggle(config.codingMode !== false, function (value) {
                     saveConfig({ codingMode: value })
                   }), t('settings.codingHint')),
@@ -4550,7 +4711,7 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 1) saveConfig({ computerBudget: Math.floor(parsed) })
                   }, { width: 80 }), t('settings.computerBudgetHint')),
-                  foldMark(t('settings.groupSound'), null, false),
+                  __pdshSectionMark(t('settings.groupSound'), t('settings.groupSound')),
                   row(t('settings.soundEnabled'), toggle(config.soundEnabled !== false, function (value) {
                     saveConfig({ soundEnabled: value })
                   }), t('settings.soundEnabledHint')),
@@ -4620,7 +4781,7 @@ window.__ModuleLoader__.load({
                       playTones(pdshSoundTones(config.soundPreset || 'chime', 'turn-complete'), volume)
                     }
                   })),
-                  foldMark(t('settings.groupSearch'), null, false),
+                  __pdshSectionMark(t('settings.groupSearch'), t('settings.groupSearch')),
                   row(t('settings.searchEnabled'), toggle(config.searchEnabled !== false, function (value) {
                     saveConfig({ searchEnabled: value })
                   }), t('settings.searchEnabledHint')),
@@ -4657,7 +4818,7 @@ window.__ModuleLoader__.load({
                     { style: { fontSize: 11, color: C.sub, margin: '6px 0 2px' } },
                     t('settings.searchKeyHint'),
                   ),
-                  foldMark(t('settings.groupPrompt'), null, false),
+                  __pdshSectionMark(t('settings.groupPrompt'), t('settings.groupPrompt')),
                   textarea(promptText, function (value) { setPromptText(value) }, { rows: 5, placeholder: t('settings.customPromptHint') }),
                   h(
                     'div',
@@ -4665,7 +4826,7 @@ window.__ModuleLoader__.load({
                     button(t('settings.customPromptSave'), savePromptText),
                     h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.customPromptHint')),
                   ),
-                  foldMark(t('settings.groupModel'), null, false),
+                  __pdshSectionMark(t('settings.groupModel'), t('settings.groupModel')),
                   row(t('settings.mode'), input(String(config.mode || ''), function (value) {
                     saveConfig({ mode: String(value || '').trim() })
                   }, { width: 160 }), t('settings.modeHint').replace('{list}', promptModes.length ? promptModes.join(' / ') : t('settings.promptNone'))),
@@ -4717,7 +4878,7 @@ window.__ModuleLoader__.load({
                   row(t('settings.auxModel'), input(String(config.auxModel || ''), function (value) {
                     saveConfig({ auxModel: String(value || '').trim() })
                   }, { width: 160 }), t('settings.auxHint')),
-                  foldMark(t('settings.groupRetry'), null, false),
+                  __pdshSectionMark(t('settings.groupRetry'), t('settings.groupRetry')),
                   row(t('settings.retryEnabled'), toggle(retryCfg.enabled !== false, function (value) {
                     saveRetry({ enabled: value })
                   }), t('settings.retryEnabledHint')),
@@ -4744,7 +4905,7 @@ window.__ModuleLoader__.load({
                       (retryInfo.deadEnds || 0) + ' ' + t('settings.retryDeadEnds') + ' · ' +
                       (retryInfo.exhausted || 0) + ' ' + t('settings.retryExhausted')),
                   ),
-                  foldMark(t('settings.groupBackup'), null, false),
+                  __pdshSectionMark(t('settings.groupBackup'), t('settings.groupBackup')),
                   row(t('settings.backupDir'), input(String(config.backupDir || '.pdsh/backups'), function (value) {
                     saveConfig({ backupDir: String(value || '').trim() || '.pdsh/backups' })
                   }, { width: 260, placeholder: '.pdsh/backups 或 D:/backups/pdsh' }), t('settings.backupDirHint')),
@@ -4807,7 +4968,7 @@ window.__ModuleLoader__.load({
                         )
                       }))
                     : row(t('settings.backupEmpty'), null, null),
-                  foldMark(t('settings.groupExtras'), null, false),
+                  __pdshSectionMark(t('settings.groupExtras'), t('settings.groupExtras')),
                   h(
                     'div',
                     { style: { margin: '4px 0 10px', padding: '8px 12px', borderLeft: '2px solid ' + C.accent, background: C.layer, borderRadius: 4 } },
@@ -4824,16 +4985,12 @@ window.__ModuleLoader__.load({
                     var parsed = Number(value)
                     if (Number.isFinite(parsed) && parsed >= 200) saveConfig({ craftCapTokens: Math.floor(parsed) })
                   }, { width: 90 }), t('settings.craftBudgetHint')),
-                  // 网络漫游：独立可折叠分组，默认收起（只占一行，标题带状态摘要）。
-                  h('div', {
-                    key: 'pdsh-roam-sub',
-                    style: { marginLeft: 14, paddingLeft: 10, borderLeft: '2px solid ' + C.line },
-                  }, h(Fold, {
+                  // 网络漫游：独立可折叠子分组，默认收起（只占一行，标题带状态摘要）。
+                  h(Fold, {
                     title: t('settings.groupRoam'),
                     summary: pdshRoamSummary(data && data.roam),
                     defaultOpen: false,
                   }, [
-                    // ── 网络漫游（附加功能，默认全关；话题自己找，不用查询词）──
                     row(t('settings.roamEnabled'), toggle(config.roamEnabled === true, function (value) {
                       saveConfig({ roamEnabled: value })
                     }), t('settings.roamEnabledHint')),
@@ -4934,12 +5091,10 @@ window.__ModuleLoader__.load({
                         })
                       }, { disabled: config.roamDeepEnabled !== true || !root }),
                     ), pdshRoamLine(data && data.roam)),
-                  ])),
-                  // 自动回归与预算：附加功能内部的第二个默认收起 Fold，不动漫游结构。
-                  h('div', {
-                    key: 'pdsh-auto-sub',
-                    style: { marginLeft: 14, paddingLeft: 10, borderLeft: '2px solid ' + C.line },
-                  }, h(Fold, {
+
+                  ]),
+                  // 自动回归与预算：附加功能内部的第二个默认收起子分组。
+                  h(Fold, {
                     title: t('settings.groupAuto'),
                     summary: pdshAutoStatusLine(data, t),
                     defaultOpen: false,
@@ -4992,17 +5147,35 @@ window.__ModuleLoader__.load({
                       saveConfig({ runbookEnabled: value })
                     }), t('settings.autoRunbookEnabledHint')),
                     row(t('settings.autoStatus'), h('span', { style: { fontSize: 11, color: C.sub } }, pdshAutoStatusLine(data, t)), t('settings.autoStatusHint')),
-                  ])),
                   ]),
-                )
-              : null,
+                  // 强制使用会议室：附加功能内部的第三个默认收起子分组。
+                  h(Fold, {
+                    title: t('settings.groupMeetingEnforce'),
+                    summary: config.meetingEnforce === true ? t('settings.meetingEnforceOn') : t('settings.meetingEnforceOff'),
+                    defaultOpen: false,
+                  }, [
+                    row(t('settings.meetingEnforce'), toggle(config.meetingEnforce === true, function (value) {
+                      saveConfig({ meetingEnforce: value })
+                    }), t('settings.meetingEnforceHint')),
+                  ]),
+              ] : null,
+            // 能力增强：结构化 UI 制作与验证（默认关，默认不截图）。
+            __pdshSectionMark(t('settings.groupEnhance'), t('settings.groupEnhance')),
+            row(t('settings.uiStudioEnabled'), toggle(config.uiStudioEnabled === true, function (value) {
+              saveConfig({ uiStudioEnabled: value })
+            }), t('settings.uiStudioEnabledHint')),
+            row(t('settings.uiStudioDom'), toggle(config.uiStudioDom === true, function (value) {
+              saveConfig({ uiStudioDom: value })
+            }), t('settings.uiStudioDomHint')),
+            row(t('settings.uiStudioAesthetic'), toggle(config.uiStudioAesthetic !== false, function (value) {
+              saveConfig({ uiStudioAesthetic: value })
+            }), t('settings.uiStudioAestheticHint')),
+            row(t('settings.uiStudioRuntime'), toggle(config.uiStudioRuntime === true, function (value) {
+              saveConfig({ uiStudioRuntime: value })
+            }), t('settings.uiStudioRuntimeHint') + ' ' + pdshUiRuntimeLine(data)),
             // 桌面更新是这台机器的事，不是某个项目的事：没有项目根也照样能切。
-            h(
-              'div',
-              null,
-              ...foldGroups([
-                foldMark(t('settings.groupDesktop'), null, false),
-                updateInfo && updateInfo.found
+            __pdshSectionMark('desktop', t('settings.section.desktop')),
+            updateInfo && updateInfo.found
                   ? row(
                       t('settings.updateGuard'),
                       toggle(Boolean(updateInfo.blocked), function (next) {
@@ -5025,9 +5198,67 @@ window.__ModuleLoader__.load({
                       t('settings.updateGuardHint') + ' ' + (updateInfo.blocked ? t('settings.updateBlocked') : t('settings.updateOpen')),
                     )
                   : row(t('settings.updateGuard'), h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.updateNotFound')), t('settings.updateGuardHint')),
-              ]),
+          ]
+
+          if (typeof window !== 'undefined') window.__pdshSettingsContent = content
+          var blocks = pdshSectionBlocks(content)
+          if (typeof window !== 'undefined') window.__pdshSectionMarks = function () { return blocks.map(function (b) { return { __pdshSection: { id: b.id, title: b.title } } }) }
+          var chosen = blocks.some(function (block) { return block.id === activeSection }) ? activeSection : 'overview'
+          var activeBlock = blocks.filter(function (block) { return block.id === chosen })[0] || blocks[0]
+          function navButton(block) {
+            var on = block.id === chosen
+            return h(
+              'button',
+              {
+                key: block.id,
+                type: 'button',
+                'aria-current': on ? 'true' : undefined,
+                onClick: function () { setActiveSection(block.id) },
+                style: {
+                  flex: 'none',
+                  textAlign: 'center',
+                  padding: '7px 10px',
+                  borderRadius: 7,
+                  border: 'none',
+                  background: on ? C.layer : 'transparent',
+                  color: on ? C.accent : C.sub,
+                  fontWeight: on ? 600 : 400,
+                  fontSize: 12,
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                },
+              },
+              block.title || t('settings.section.overview'),
+            )
+          }
+          return h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', color: C.text, width: '100%', minWidth: 0 } },
+            h(
+              'nav',
+              {
+                'aria-label': t('settings.title'),
+                style: {
+                  borderBottom: '1px solid ' + C.line,
+                  paddingBottom: 8,
+                  marginBottom: 4,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  flexWrap: 'wrap',
+                },
+              },
+              blocks.map(navButton),
+              h('span', { style: { flex: 1, minWidth: 0 } }),
+              notice
+                ? h('span', { style: { fontSize: 11, color: C.sub, maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, notice)
+                : null,
             ),
-            notice ? h('div', { style: { fontSize: 12, color: C.sub, marginTop: 10 } }, notice) : null,
+            h(
+              'div',
+              { style: { flex: 1, minWidth: 0, padding: '4px 0 12px' } },
+              activeBlock ? activeBlock.items : null,
+            ),
           )
         }
 

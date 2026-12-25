@@ -5,7 +5,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { authorizeProject, projectStatus } from '../host/project.js'
-import { DEFAULT_CONFIG, MEMORY_BRANCH, git, revParse } from '../host/core.js'
+import { DEFAULT_CONFIG, MEMORY_BRANCH, git, loadConfig, revParse } from '../host/core.js'
 import { branchTip, cleanupAll, isolateHome, makeRepo, read, readJsonFile, tmpDir, treeFiles } from './helpers.mjs'
 
 let home
@@ -25,16 +25,17 @@ describe('authorizeProject', () => {
     assert.equal(result.branch, MEMORY_BRANCH)
 
     const config = await readJsonFile(path.join(root, '.pdsh', 'config.json'))
-    assert.equal(config.enabled, true)
-    assert.equal(config.injectEnabled, true)
-    assert.ok(typeof config.injectTokenCap === 'number')
-    // the scaffolded file is the whole default set, not a hand-copied subset
-    for (const key of Object.keys(DEFAULT_CONFIG)) {
-      assert.ok(key in config, `scaffolded config is missing ${key}`)
-    }
-    assert.equal(config.autoContinue, DEFAULT_CONFIG.autoContinue)
-    assert.equal(config.autoContinue, true)
+    // 覆盖层种子：文件只存显式覆盖，默认值由 loadConfig 分层供给
+    //（老契约「脚手架写满全量默认」会把全局默认整片盖住，已废）。
+    assert.equal(config.configLayer, 2)
     assert.ok(config.createdAt)
+    assert.equal(config.injectTokenCap, undefined, 'defaults live in DEFAULT_CONFIG, not the snapshot')
+    const effective = await loadConfig(root)
+    for (const key of Object.keys(DEFAULT_CONFIG)) {
+      assert.ok(key in effective, `effective config is missing ${key}`)
+    }
+    assert.equal(effective.autoContinue, DEFAULT_CONFIG.autoContinue)
+    assert.equal(effective.autoContinue, true)
 
     assert.equal(await revParse(root, `refs/heads/${MEMORY_BRANCH}`) === head, false, 'branch moved past HEAD')
     const files = await treeFiles(root, MEMORY_BRANCH)

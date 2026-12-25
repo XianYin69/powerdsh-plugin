@@ -7,7 +7,7 @@
 
 `powerdsh` is a DSH plugin (bundle) with two faces:
 
-- a **host face** registering 47 tools (all `pdsh_*`) plus one `/pdsh/api` route (58 actions);
+- a **host face** registering 48 tools (all `pdsh_*`) plus one `/pdsh/api` route (58 actions);
 - a **client face** providing the right-sidebar **PowerDSH panel** (board + meeting room views), a composer toggle, a status bar, and settings sections.
 
 ## What it solves
@@ -49,7 +49,7 @@ Two things are deliberately separate:
 
 | Capability | Comes from | Changes with preset? |
 |---|---|---|
-| The 47 `pdsh_*` tools, `/pdsh/api`, injected sections | the host row `powerdsh` (profile-level bundle) | **No** — present in every preset |
+| The 48 `pdsh_*` tools, `/pdsh/api`, injected sections | the host row `powerdsh` (profile-level bundle) | **No** — present in every preset |
 | Built-in rows such as fs / todo / subagent / skill / present | the agent preset | Yes — the preset decides which are mounted |
 
 So the preset does not "unlock pdsh"; it supplies the **complement** that makes pdsh useful:
@@ -110,6 +110,7 @@ All tools are registered on the host; consult the source in `host/surface.js` fo
 | `pdsh_budget` | Real budget gate (all limits off by default, `0` = unlimited): `status`/`check`/`grant`/`ledger`. Compares turn tokens / model calls / estimated yuan against three limits; any limit reached returns `stop:true` plus a decision-card payload ready for `pdsh_issue`. Ledger at `<DSH_HOME>/powerdsh/budget.json`; amounts are local estimates, not a bill. |
 | `pdsh_links` | Read-only bidirectional memory links: parses explicit `[[node-id]]` / `[[node-id|label]]` references in node bodies into forward/backward links and graph data. `graph`/`backlinks`/`digest`/`render`; missing targets are `broken` (no edge), self-references skipped. |
 | `pdsh_runbook` | Failure → runbook distillation (off by default, `runbookEnabled`): `capture`/`find`/`list`/`get`/`update`/`ingest`/`delete`. Repeated failure fingerprints accumulate until `runbookMinHits`, then a troubleshooting entry is distilled under `.pdsh/runbooks/`; `ingest` backfills from the process timeline idempotently by cursor. |
+| `pdsh_ui_studio` | **Capability boost: LLM UI build & verification** (off by default, no screenshots): renders a structured JSON spec into target-framework source via deterministic code — `render` = `html` (default) / `qml` (Qt Quick) / `flutter` (Dart) / `tkinter` (Python), one spec to many targets — then verifies with framework-neutral structural rules and optional DOM/a11y checks. Only the `html` target evaluates live DOM/a11y over CDP when `dom=true`; still no screenshots. |
 
 ## Answer visualizations (`pdsh` fence → card)
 

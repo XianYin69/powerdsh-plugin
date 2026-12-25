@@ -2,7 +2,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import {
-  DEFAULT_CONFIG,
   MEMORY_BRANCH,
   PDSH_DIR,
   PROJECT_STUB,
@@ -33,9 +32,10 @@ async function scaffold(root) {
     await fs.mkdir(path.join(dir, sub), { recursive: true })
   }
   if (!(await exists(configPath(root)))) {
-    // One source of truth: the scaffolded file is the full default set, so a
-    // project never silently inherits a knob nobody wrote down.
-    await writeJson(configPath(root), { ...DEFAULT_CONFIG, createdAt: nowIso() })
+    // 覆盖层种子：文件只存「本项目显式改过的键」。默认值由 DEFAULT_CONFIG 供给、
+    // 全局默认（~/.dsh/powerdsh/config.json）透下来；写满全量默认快照的老种子
+    // 会把全局层整片盖住——「设置改一次只落一个项目」的另一半根源。
+    await writeJson(configPath(root), { configLayer: 2, createdAt: nowIso() })
   }
   const projectDoc = path.join(dir, 'PROJECT.md')
   if (!(await exists(projectDoc))) {

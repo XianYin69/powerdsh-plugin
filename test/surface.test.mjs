@@ -110,7 +110,7 @@ describe('authorize -> memory -> config over HTTP', () => {
     assert.equal(authorized.status, 200)
     assert.equal(authorized.json.ok, true)
     assert.ok(authorized.json.snapshot.commit)
-    assert.equal(await readJsonFile(path.join(root, '.pdsh', 'config.json')).then((c) => c.enabled), true)
+    assert.equal(await readJsonFile(path.join(root, '.pdsh', 'config.json')).then((c) => c.configLayer), 2, 'seed is an overrides-only layer')
 
     const state = await call('state')
     assert.equal(state.json.projects.length, 1)
@@ -236,6 +236,64 @@ describe('authorize -> memory -> config over HTTP', () => {
     const clamped = await call('config.save', { method: 'POST', body: { root, injectTokenCap: 5 } })
     assert.equal(clamped.status, 200)
     assert.equal(clamped.json.config.injectTokenCap, 900, 'a cap below 200 is ignored, not persisted')
+  })
+})
+
+describe('config layering (DEFAULT ← 全局 ← 项目)', () => {
+  test('a global save reaches projects and never freezes into the project file', async () => {
+    const { root } = await makeRepo({ name: 'layer-global' })
+    await authorizeProject(root)
+    const saved = await call('config.save', { method: 'POST', body: { root, scope: 'global', soundVolume: 0.9 } })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.json.scope, 'global')
+    assert.equal(saved.json.config.soundVolume, 0.9)
+    const globalFile = await readJsonFile(path.join(home, 'powerdsh', 'config.json'))
+    assert.equal(globalFile.soundVolume, 0.9)
+    // 全局保存不碰项目文件：种子文件里本来就没有这个键，也不许被固化进去
+    const projectFile = await readJsonFile(path.join(root, '.pdsh', 'config.json'))
+    assert.equal(projectFile.soundVolume, undefined)
+    const state = await call('state', { query: { root } })
+    assert.equal(state.json.status.config.soundVolume, 0.9, 'the project follows the global default')
+  })
+
+  test('an explicit project override wins over the global default', async () => {
+    const { root } = await makeRepo({ name: 'layer-override' })
+    await authorizeProject(root)
+    await call('config.save', { method: 'POST', body: { root, scope: 'global', soundVolume: 0.9 } })
+    const mine = await call('config.save', { method: 'POST', body: { root, soundVolume: 0.2 } })
+    assert.equal(mine.json.scope, 'project')
+    const state = await call('state', { query: { root } })
+    assert.equal(state.json.status.config.soundVolume, 0.2, 'project beats global')
+    const projectFile = await readJsonFile(path.join(root, '.pdsh', 'config.json'))
+    assert.equal(projectFile.soundVolume, 0.2)
+    assert.equal(projectFile.configLayer, 2, 'project saves mark the file as an overrides-only layer')
+  })
+
+  test('the global layer never ships enabled/autoAuthorize down to projects', async () => {
+    const { root } = await makeRepo({ name: 'layer-deny' })
+    await authorizeProject(root)
+    const saved = await call('config.save', { method: 'POST', body: { root, scope: 'global', enabled: false, autoAuthorize: false } })
+    assert.equal(saved.status, 200)
+    const globalFile = await readJsonFile(path.join(home, 'powerdsh', 'config.json'))
+    assert.equal(globalFile.enabled, false)
+    assert.equal(globalFile.autoAuthorize, false)
+    const state = await call('state', { query: { root } })
+    assert.equal(state.json.status.config.enabled, true, 'enabled stays per-scope')
+    assert.equal(state.json.status.config.autoAuthorize, true)
+  })
+
+  test('a legacy full-snapshot project file is read as a diff, so global defaults shine through', async () => {
+    const { root } = await makeRepo({ name: 'layer-legacy' })
+    await authorizeProject(root)
+    await call('config.save', { method: 'POST', body: { root, scope: 'global', soundVolume: 0.9 } })
+    // 把项目文件改回老脚手架形状：全量默认快照（无 configLayer 标记）
+    const { DEFAULT_CONFIG } = await import('../host/core.js')
+    await fs.writeFile(
+      path.join(root, '.pdsh', 'config.json'),
+      JSON.stringify({ ...DEFAULT_CONFIG, createdAt: '2026-01-01T00:00:00.000Z' }, null, 2),
+    )
+    const state = await call('state', { query: { root } })
+    assert.equal(state.json.status.config.soundVolume, 0.9, 'default-valued snapshot keys do not shadow the global layer')
   })
 })
 

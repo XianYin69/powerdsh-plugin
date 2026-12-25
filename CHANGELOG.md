@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.5.28 — 网络漫游蒸馏落点改全局记忆 + 垃圾内容闸门
+
+- **为什么**：`roamRound` 用 `upsertNode(root, …)` 把漫游采集节点写进项目记忆，打开哪个工作区就污染哪个；机械抽取对每个命中都写节点、无质量闸门，CSDN 抓站文、电商类目页等垃圾内容成批入记忆。
+- **落点全局化**：漫游蒸馏节点改写 `GLOBAL_SCOPE`（`~/.dsh/powerdsh/nodes`，与 `pdsh_global_distill` 同一落点），不进任何工作区；roam 台账（seen/搜索种子/当日预算计数/深挖队列）也搬到 `~/.dsh/powerdsh/roam.json`——漫游是用户级附加功能，与工作区无关，顺带修掉「每个项目一份预算、一份 seen 互不知道」。首次运行回落读旧项目台账一次，迁移当天不丢预算计数（防双花）。
+- **垃圾闸门（宁缺勿滥）**：`scoreHit` 从排序变准入——种子词命中比例低于 `roamMinScore`（默认 0.5），或有效文本（正文摘录，缺正文用搜索摘要）短于 `roamMinBodyChars`（默认 300）的命中**只记 seen 不写节点**；新增 `debug.gated` 记账被拦数量。`mechanicalRoamNode` 的 summary 保留「外部网页漫游采集」标记（auto-consolidate 的 `LEDGER_SUMMARY_RE` 兜底依赖）。
+- **全局注入去噪**：`injectText` 新增 `options.excludeRoamLedger`——summary 带漫游采集标记的节点不进注入目录（检索仍可召回），全局注入侧开启，不挤占真记忆的目录位；项目注入行为不变。
+- **深挖指令改落点**：`DEEP_DIVE_NOTE` 显式指定「用 `pdsh_global_distill` 写全局记忆」，堵住深挖新会话用 `pdsh_distill` 写回项目记忆的污染路径。
+- **种子派生**：项目索引 + 全局索引合并派生（项目优先，种子贴当前工作区话题、产出跨项目）；`roamStatus` 新增 `storePath` / `minScore` / `minBodyChars`；设置页「网络漫游」新增「垃圾闸门」行（分数≥/文本≥字），zh/en 内联字典与 `locale/*.json` 同步。
+- **测试**：`test/roam.test.mjs` +`isolateHome`（台账全局化后测试必须隔离 DSH_HOME，防止把测试台账写进真实全局目录、测试间互相污染预算）；新增「落点与垃圾闸门」5 用例（闸门拦截/放行且写全局、台账迁移防双花、深挖指令落点、status 闸门线）；`test/memory.test.mjs` 新增 excludeRoamLedger 用例。全量 1195 pass / 0 fail，accept 156 PASS。
+
 ## 0.5.27 — 配置分层合并：DEFAULT ← 全局默认 ← 项目覆盖
 
 - **为什么**：配置按项目分存（每项目一份 `.pdsh/config.json`），设置页只写当前会话的项目根；切到别的项目就像「配置丢失」。服务端早有 `scope=global` 通道（写 `~/.dsh/powerdsh/config.json`），但客户端从不使用，且全局配置不进会话注入链路。

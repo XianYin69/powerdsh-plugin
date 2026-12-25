@@ -185,6 +185,8 @@ export const DEFAULT_CONFIG = {
   roamMaxBytesPerPage: 64 * 1024, // 单次抓正文的字节上限；超出的部分断流丢弃
   roamRequestsPerDay: 40, // 每日请求预算
   roamBytesPerDay: 2 * 1024 * 1024, // 每日抓取字节预算
+  roamMinScore: 0.5, // 垃圾闸门：种子词在标题+摘要里的命中比例低于此不写节点
+  roamMinBodyChars: 300, // 垃圾闸门：有效文本（正文摘录或搜索摘要）短于此不写节点
   roamDeepEnabled: false, // 深挖总开关（交给 Agent 深读，会花模型钱；默认关）
   roamDeepBudgetPerDay: 3, // 深挖每日条数（独立于搜索/抓取预算的花费上限）
   // ── 能力增强：大模型 UI 制作与验证（默认关，结构化 → 代码 → DOM/a11y 验证）──

@@ -1073,7 +1073,7 @@ window.__ModuleLoader__.load({
       'settings.craftPotetoHint': '土豆姐组：只注入 60 个 skill 的索引；开=注入索引并指引模型用 pdsh_file 读完整原文，关=不注入。',
       'settings.craftBudget': '手艺提示词预算（tokens）',
       'settings.craftBudgetHint': '索引片段的 token 上限；超出的 skill 不进索引（原文仍在 prompts/ 里，用 pdsh_file 读）。',
-      'settings.roamEnabled': '网络漫游（自动采集并蒸馏到记忆）',
+      'settings.roamEnabled': '网络漫游（自动采集并蒸馏到全局记忆）',
       'settings.roamEnabledHint': '常驻循环：自己找话题（从记忆标签/标题派生种子，冷启动用兜底技术词）→ 搜 → 抓正文 → 机械抽取写记忆节点，不花模型钱。默认关；打开就自己跑，不用填查询词。',
       'settings.roamSeeds': '额外种子词（可选）',
       'settings.roamSeedsPlaceholder': '留空即可；想补充话题时每行一个词',
@@ -1094,7 +1094,11 @@ window.__ModuleLoader__.load({
       'settings.roamDeepBudget': '每日深挖条数',
       'settings.roamDeepBudgetHint': '每天最多投出几条深挖任务（独立于搜索/抓取预算）。',
       'settings.roamStatus': '漫游状态',
-      'settings.roamStatusHint': '今日预算余量、写了几条节点、深挖用了几条、还有几条待派。',
+      'settings.roamStatusHint': '今日预算余量、写了几条节点、深挖用了几条、还有几条待派。产出与台账都在全局记忆（~/.dsh/powerdsh），不进任何工作区。',
+      'settings.roamGate': '垃圾闸门',
+      'settings.roamGateHint': '相关性分数或有效文本低于线的命中只记 seen 不写节点；写出的节点进全局记忆，检索可见但不占注入目录。',
+      'settings.roamMinScoreShort': '分数≥',
+      'settings.roamMinBodyShort': '文本≥字',
       'settings.roamRunNow': '立即漫游一轮',
       'settings.roamDeepNow': '派深挖',
       'settings.roamRan': '已跑一轮（结果看上方状态）',
@@ -1553,7 +1557,7 @@ window.__ModuleLoader__.load({
       'settings.craftPotetoHint': 'poteto group: injects only the 60 skill index entries; on = index + a pdsh_file read-the-full-text directive, off = nothing.',
       'settings.craftBudget': 'Craft prompt budget (tokens)',
       'settings.craftBudgetHint': 'Token cap for the index fragments; skills beyond it stay in prompts/ (read via pdsh_file).',
-      'settings.roamEnabled': 'Web roam (auto-collect and distill into memory)',
+      'settings.roamEnabled': 'Web roam (auto-collect and distill into global memory)',
       'settings.roamEnabledHint': 'A resident loop that picks its own topics (seeds derived from memory tags/titles, with fallback tech words on a cold start) → search → fetch page text → mechanically extract memory nodes. No model cost. Off by default; once on it runs itself, no query set needed.',
       'settings.roamSeeds': 'Extra seeds (optional)',
       'settings.roamSeedsPlaceholder': 'Leave empty; one extra topic per line if you want',
@@ -1574,7 +1578,11 @@ window.__ModuleLoader__.load({
       'settings.roamDeepBudget': 'Daily deep dives',
       'settings.roamDeepBudgetHint': 'Max deep-dive tasks dispatched per day (independent of the search/fetch budget).',
       'settings.roamStatus': 'Roam status',
-      'settings.roamStatusHint': 'Today’s budget left, nodes written, deep dives used, and how many are queued.',
+      'settings.roamStatusHint': 'Today’s budget left, nodes written, deep dives used, and how many are queued. Output and ledger live in global memory (~/.dsh/powerdsh), never inside a workspace.',
+      'settings.roamGate': 'Junk gate',
+      'settings.roamGateHint': 'Hits below the score/length bar are only marked seen, never written (quality over quantity); written nodes go to global memory — searchable, but excluded from the injected digest.',
+      'settings.roamMinScoreShort': 'Score ≥',
+      'settings.roamMinBodyShort': 'Text ≥ chars',
       'settings.roamRunNow': 'Roam one round now',
       'settings.roamDeepNow': 'Dispatch deep dives',
       'settings.roamRan': 'One round done (see status above)',
@@ -5047,6 +5055,20 @@ window.__ModuleLoader__.load({
                       }, { width: 72 }),
                       h('span', { style: { fontSize: 11, color: C.sub } }, 'MB'),
                     ), t('settings.roamBudgetHint')),
+                    row(t('settings.roamGate'), h(
+                      'div',
+                      { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.roamMinScoreShort')),
+                      numberInput(String(config.roamMinScore === undefined ? 0.5 : config.roamMinScore), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) saveConfig({ roamMinScore: parsed })
+                      }, { width: 64 }),
+                      h('span', { style: { fontSize: 11, color: C.sub } }, t('settings.roamMinBodyShort')),
+                      numberInput(String(config.roamMinBodyChars === undefined ? 300 : config.roamMinBodyChars), function (value) {
+                        var parsed = Number(value)
+                        if (Number.isFinite(parsed) && parsed >= 0) saveConfig({ roamMinBodyChars: Math.floor(parsed) })
+                      }, { width: 64 }),
+                    ), t('settings.roamGateHint')),
                     row(t('settings.roamDeep'), h(
                       'div',
                       { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },

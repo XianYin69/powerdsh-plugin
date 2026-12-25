@@ -10,7 +10,7 @@
  *   6) 深挖：只有显式开启且预算内才排队，投递后扣预算、清队列，不重复投；
  *   7) 深挖投递走 schedule 或 sessionController，不碰用户当前会话。
  */
-import { after, describe, test } from 'node:test'
+import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -24,6 +24,7 @@ import {
   deliverDeepDive,
   dispatchDeepDives,
   fetchCappedText,
+  isSeen,
   markSeen,
   markSearched,
   mechanicalRoamNode,
@@ -32,13 +33,21 @@ import {
   nextSeeds,
   readRoamStore,
   renderDeepDirective,
+  roamPath,
   roamRound,
   roamStatus,
   seedsFromIndex,
   takeDeepDives,
   writeRoamStore,
 } from '../host/roam.js'
-import { cleanupAll, makeRepo } from './helpers.mjs'
+import { GLOBAL_SCOPE } from '../host/core.js'
+import { cleanupAll, isolateHome, makeRepo } from './helpers.mjs'
+
+// 台账落点在全局（~/.dsh/powerdsh/roam.json），测试必须把 DSH_HOME 指到临时目录，
+// 否则会把测试数据写进用户真实全局台账、还会互相污染预算计数。
+before(async () => {
+  await isolateHome()
+})
 
 after(cleanupAll)
 
@@ -123,6 +132,7 @@ describe('漫游：话题自己找（不需要查询词）', () => {
   })
 
   test('开了就自己跑：不需要任何查询词配置', async () => {
+    await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
     const fetchImpl = fakeFetch((url) => (url.includes('bing.com') ? { body: rss([]) } : { body: '' }))
     const result = await roamRound({
@@ -150,6 +160,7 @@ describe('漫游：预算', () => {
   })
 
   test('请求预算到线：整轮跳过，一个请求都不发', async () => {
+    await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
     const store = chargeBudget(normalizeRoamStore({}), { requests: 40, day: dayKey(at()) })
     await writeRoamStore(repo, store, { now: at() })
@@ -190,6 +201,7 @@ describe('漫游：一轮采集', () => {
   }
 
   test('搜索 → 抓正文 → 机械抽取写节点，带来源与不可信标注', async () => {
+    await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
     const fetchImpl = fakeFetch(handler)
     const written = []
@@ -201,6 +213,9 @@ describe('漫游：一轮采集', () => {
         roamFetchDepth: 1,
         roamMaxHitsPerSeed: 2,
         roamDeepEnabled: false,
+        // 流程契约测试关掉垃圾闸门（假数据天然低于线）；闸门本身单独测。
+        roamMinScore: 0,
+        roamMinBodyChars: 0,
       },
       fetchImpl,
       at: at(),
@@ -227,9 +242,10 @@ describe('漫游：一轮采集', () => {
   })
 
   test('看过的 URL 不重复抓、不重复写', async () => {
+    await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
     const fetchImpl = fakeFetch(handler)
-    const config = { roamEnabled: true, roamSeeds: 'rust async cancellation', roamFetchDepth: 1, roamMaxHitsPerSeed: 2 }
+    const config = { roamEnabled: true, roamSeeds: 'rust async cancellation', roamFetchDepth: 1, roamMaxHitsPerSeed: 2, roamMinScore: 0, roamMinBodyChars: 0 }
     let count = 0
     const writeNode = async () => {
       count += 1
@@ -243,6 +259,7 @@ describe('漫游：一轮采集', () => {
   })
 
   test('没有命中时不写节点、不编内容', async () => {
+    await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
     const fetchImpl = fakeFetch((url) => (url.includes('bing.com') ? { body: rss([]) } : { body: '' }))
     const written = []
@@ -262,6 +279,7 @@ describe('漫游：一轮采集', () => {
   })
 
   test('单个查询词失败不拖垮整轮', async () => {
+    await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
     const fetchImpl = fakeFetch((url) => {
       if (url.includes('bing.com')) return new Error('network down')
@@ -292,6 +310,7 @@ describe('漫游：深挖', () => {
   })
 
   test('深挖总开关关着：不排队', async () => {
+    await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
     const rss = `<?xml version="1.0"?><rss><channel><item><title>rust</title><link>https://example.com/a</link><description>rust</description></item></channel></rss>`
     const fetchImpl = fakeFetch((url) => (url.includes('bing.com') ? { body: rss } : { body: '<p>text</p>' }))
@@ -307,6 +326,7 @@ describe('漫游：深挖', () => {
   })
 
   test('深挖开关开着：排队、投递、扣预算、清队列、不重复投', async () => {
+    await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
     const rss = `<?xml version="1.0"?><rss><channel><item><title>rust</title><link>https://example.com/a</link><description>rust</description></item></channel></rss>`
     const fetchImpl = fakeFetch((url) => (url.includes('bing.com') ? { body: rss } : { body: '<p>text</p>' }))
@@ -522,5 +542,93 @@ describe('漫游：单次抓正文限长（防止打穿字节预算）', () => {
     const out = await fetchCappedText(fake, 'https://e.com/forbidden', { maxBytes: 100 })
     assert.equal(out.text, '')
     assert.equal(out.bytes, 0)
+  })
+})
+
+describe('漫游：落点与垃圾闸门（产出归全局记忆，不进工作区）', () => {
+  const bigHandler = (url) => {
+    if (url.includes('bing.com')) {
+      return {
+        body: rss([
+          { title: 'Rust async cancellation', link: 'https://example.com/rust', description: 'structured concurrency guide' },
+        ]),
+      }
+    }
+    return { body: `<html><body><p>${'Rust async cancellation means dropping the future stops the task. '.repeat(10)}</p></body></html>` }
+  }
+
+  test('垃圾闸门：分数或有效文本低于线只记 seen，不写节点', async () => {
+    await isolateHome()
+    const { root: repo } = await makeRepo()
+    // 正文只有 60 来个字符：默认 roamMinBodyChars=300 下被拦
+    const shortHandler = (url) => (url.includes('bing.com')
+      ? { body: rss([{ title: 'Rust async cancellation', link: 'https://example.com/rust', description: 'structured concurrency guide' }]) }
+      : { body: '<html><body><p>Rust async cancellation means dropping the future stops the task.</p></body></html>' })
+    const fetchImpl = fakeFetch(shortHandler)
+    const config = { roamEnabled: true, roamSeeds: 'rust async cancellation', roamFetchDepth: 1, roamMaxHitsPerSeed: 2 }
+    const result = await roamRound({
+      root: repo,
+      config,
+      fetchImpl,
+      at: at(),
+      indexEntries: [],
+      writeNode: async () => ({ action: 'created', id: 'should-not-write' }),
+    })
+    assert.equal(result.debug.nodes, 0, '低质量命中不写节点')
+    assert.ok(result.debug.gated >= 1, '闸门拦下的命中数要记账')
+    assert.ok(isSeen(result.store, 'https://example.com/rust'), '但 seen 要记，防止重复抓')
+  })
+
+  test('闸门放行：分数与正文都过线才写，且写进全局记忆', async () => {
+    await isolateHome()
+    const { root: repo } = await makeRepo()
+    const written = []
+    const result = await roamRound({
+      root: repo,
+      config: { roamEnabled: true, roamSeeds: 'rust async cancellation', roamFetchDepth: 1, roamMaxHitsPerSeed: 2 },
+      fetchImpl: fakeFetch(bigHandler),
+      at: at(),
+      indexEntries: [],
+      writeNode: async (root, node, taskId) => {
+        written.push({ root, node, taskId })
+        return { action: 'created', id: 'n1' }
+      },
+    })
+    assert.equal(result.debug.nodes, 1)
+    assert.equal(written.length, 1)
+    assert.equal(written[0].root, GLOBAL_SCOPE, '写节点落全局作用域，不是项目根')
+    assert.equal(written[0].taskId, 'roam')
+    assert.match(written[0].node.summary, /外部网页漫游采集/, 'summary 保留台账标记（LEDGER_SUMMARY_RE 兜底依赖）')
+  })
+
+  test('台账落全局：writeRoamStore 写 DSH_HOME/powerdsh/roam.json，旧项目台账回落读取', async () => {
+    await isolateHome()
+    const { root: repo } = await makeRepo()
+    await writeRoamStore(repo, chargeBudget(normalizeRoamStore({}), { requests: 7, day: dayKey(at()) }), { now: at() })
+    // 全局台账已存在：读到的就是它，不再回落项目
+    const globalStore = await readRoamStore(repo, { now: at() })
+    assert.equal(globalStore.counters.requests, 7)
+    // 新项目没有全局台账时回落读旧项目台账（迁移当天不丢预算）
+    await isolateHome()
+    const legacyRoot = (await makeRepo({ name: 'legacy' })).root
+    await fs.mkdir(path.join(legacyRoot, '.pdsh'), { recursive: true })
+    await fs.writeFile(path.join(legacyRoot, '.pdsh', 'roam.json'), JSON.stringify({ counters: { day: dayKey(at()), requests: 5, bytes: 123 } }))
+    const migrated = await readRoamStore(legacyRoot, { now: at() })
+    assert.equal(migrated.counters.requests, 5, '旧项目台账的当日计数被继承，防双花')
+    assert.equal(migrated.counters.bytes, 123)
+    assert.equal(roamPath(GLOBAL_SCOPE), path.join(process.env.DSH_HOME, 'powerdsh', 'roam.json'), '台账路径解析到全局目录')
+  })
+
+  test('深挖指令显式指定 pdsh_global_distill，不写项目记忆', () => {
+    const directive = renderDeepDirective({ url: 'https://e.com/a', title: 'T', query: 'q', seq: 1 })
+    assert.match(directive, /pdsh_global_distill/)
+    assert.match(directive, /全局记忆/)
+  })
+
+  test('roamStatus 报告台账路径与闸门线', () => {
+    const status = roamStatus(normalizeRoamStore({}), { roamMinScore: 0.6, roamMinBodyChars: 200 })
+    assert.equal(status.minScore, 0.6)
+    assert.equal(status.minBodyChars, 200)
+    assert.match(status.storePath, /powerdsh\/roam\.json$/)
   })
 })

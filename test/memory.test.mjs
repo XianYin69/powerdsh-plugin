@@ -262,3 +262,34 @@ describe('renderExport (one markdown file for the whole store)', () => {
     assert.match(text, /- 涉及任务：1/)
   })
 })
+
+describe('injectText 的 excludeRoamLedger：漫游采集节点不进注入目录', () => {
+  test('默认不过滤；开启后漫游台账节点退出目录但仍可检索', async () => {
+    const { root } = await makeRepo()
+    await writeNode(root, {
+      title: '某条真知识',
+      summary: '这是正经蒸馏出来的结论',
+      tags: ['知识'],
+      body: '正文',
+    }, 'task-001')
+    await writeNode(root, {
+      title: 'CSDN 抓站文章',
+      summary: '某某教程（外部网页漫游采集，来源 https://blog.csdn.net/x）',
+      tags: ['漫游'],
+      body: '正文',
+    }, 'roam')
+    await buildIndex(root)
+
+    // compact 目录只显示 id + 摘要：用摘要词断言（标题会被 slug 化省略）。
+    const plain = await injectText(root, 2000, { compact: true, slim: false })
+    assert.match(plain, /正经蒸馏出来的结论/)
+    assert.match(plain, /某某教程/)
+
+    const filtered = await injectText(root, 2000, { compact: true, slim: false, excludeRoamLedger: true })
+    assert.match(filtered, /正经蒸馏出来的结论/, '真知识仍在目录')
+    assert.doesNotMatch(filtered, /某某教程/, '漫游台账节点退出注入目录')
+
+    const hits = await search(root, 'CSDN')
+    assert.ok(hits.length >= 1, '检索仍然可召回')
+  })
+})

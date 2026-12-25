@@ -493,6 +493,12 @@ export async function injectText(root, capTokens, options = {}) {
   if (options.filterStale === true) {
     raw = raw.filter((entry) => !(entry.stale === true || String(entry.stale ?? '').trim()))
   }
+  // 漫游采集的节点不进注入目录：它们是外部网页的过程线索（summary 带「外部网页漫游采集」，
+  // 与 auto-consolidate 的 LEDGER_SUMMARY_RE 同源），不是可蒸馏的知识；检索仍可召回，
+  // 只是不要挤占全局注入目录里真记忆的位置。全局注入侧显式开启。
+  if (options.excludeRoamLedger === true) {
+    raw = raw.filter((entry) => !/外部网页漫游采集/u.test(String(entry.summary ?? '')))
+  }
   if (!raw.length) return ''
   // 目录瘦身（确定性）：同标题只留最新一条，再按 injectMaxEntries 截断。
   // 只跟节点集合有关，不跟当前提问有关，所以前缀不会每轮漂。

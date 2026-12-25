@@ -189,7 +189,26 @@ async function resolveSo360Url(item, { fetchImpl, timeoutMs, resolve = true }) {
 }
 
 async function searchNative(query, { fetchImpl, timeoutMs, resolveRedirects }) {
-  // 主路：360 搜索——实测在本机覆盖完整多词查询，不做「取第一个词」的降级。
+  // 主路：Bing RSS——结果质量与出处干净度优先（用户拍板：360 混杂国内低质内容）。
+  // 已知代价：Bing 可能对多词查询降级；360 作兜底补覆盖率，不再是主路。
+  let cause = null
+  const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss`
+  try {
+    const response = await fetchImpl(bingUrl, {
+      headers: { 'user-agent': UA, accept: 'application/rss+xml, application/xml, text/xml' },
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (response.ok) {
+      const sources = parseRss(await response.text())
+      if (sources.length) {
+        return { sources: sources.slice(0, MAX_SOURCES), answer: '', provider: 'bing-rss' }
+      }
+    }
+  } catch (error) {
+    cause = error
+    /* 主路失败走兜底 */
+  }
+  // 兜底：360 搜索——覆盖完整多词查询，不做「取第一个词」的降级。
   const soUrl = `https://www.so.com/s?q=${encodeURIComponent(query)}`
   try {
     const res = await fetchImpl(soUrl, {
@@ -205,17 +224,11 @@ async function searchNative(query, { fetchImpl, timeoutMs, resolveRedirects }) {
         return { sources: resolved.slice(0, MAX_SOURCES), answer: '', provider: 'so360' }
       }
     }
-  } catch {
-    /* 主路失败走兜底 */
+  } catch (error) {
+    cause = cause ?? error
+    /* 兜底也失败，走最后的报错 */
   }
-  // 兜底：Bing RSS。注意它会把多词查询降级成单词，所以只在 360 完全没结果时用。
-  const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss`
-  const response = await fetchImpl(url, {
-    headers: { 'user-agent': UA, accept: 'application/rss+xml, application/xml, text/xml' },
-    signal: AbortSignal.timeout(timeoutMs),
-  })
-  if (!response.ok) throw new Error(`search ${response.status} for ${query}`)
-  return { sources: parseRss(await response.text()), answer: '', provider: 'bing-rss' }
+  throw new Error(`search failed for ${query} (bing-rss + so360 both empty): ${cause?.message ?? 'no results'}`)
 }
 
 export async function searchOnce(query, { fetchImpl = fetch, web = null, timeoutMs = 20_000, resolveRedirects = true } = {}) {

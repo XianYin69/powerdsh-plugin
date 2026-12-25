@@ -134,7 +134,10 @@ describe('漫游：话题自己找（不需要查询词）', () => {
   test('开了就自己跑：不需要任何查询词配置', async () => {
     await isolateHome() // 台账在全局，每个测试用独立 DSH_HOME 互不污染
     const { root: repo } = await makeRepo()
-    const fetchImpl = fakeFetch((url) => (url.includes('bing.com') ? { body: rss([]) } : { body: '' }))
+    // 主路是 Bing RSS：给一条命中，验证种子自动派生、请求真实发出、searched 记账。
+    const fetchImpl = fakeFetch((url) => (url.includes('bing.com')
+      ? { body: rss([{ title: 'Rust learning', link: 'https://example.com/rust', description: 'rust note' }]) }
+      : { body: '' }))
     const result = await roamRound({
       root: repo,
       config: { roamEnabled: true, roamSeedsPerRound: 2 },
@@ -142,7 +145,7 @@ describe('漫游：话题自己找（不需要查询词）', () => {
       at: at(),
       indexEntries: [{ tags: ['rust'], title: 'Rust 学习' }],
     })
-    assert.equal(result.skipped, true)
+    assert.equal(result.skipped, false)
     assert.equal(result.debug.seeds, 2)
     assert.ok(fetchImpl.calls.length >= 1, '真的发了请求')
     assert.ok(result.store.searched && Object.keys(result.store.searched).length >= 1, '搜过的种子记下来了')
